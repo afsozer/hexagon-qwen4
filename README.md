@@ -16,36 +16,15 @@ No Qualcomm Hexagon SDK, no `llama.cpp`, no Gradle, and no root are required. Th
 
 A 33.8 GB sparse MoE + Engram model cannot live entirely in 12 GB mobile RAM. `hexagon-qwen4` splits both compute and memory across every hardware unit on Snapdragon 8 Elite concurrently:
 
-```
-                         ┌───────────────────────────────────────┐
-                         │   Hexa Android App / CLI (ARM64 C)    │
-                         │  HTTP+SSE · Split Checkpoints · ViT   │
-                         └──────────────────┬────────────────────┘
-                                            │
-              ┌─────────────────────────────┴─────────────────────────────┐
-              ▼                                                           ▼
-┌─────────────────────────────────────────┐ ┌─────────────────────────────────────────┐
-│    Qualcomm Hexagon v79 NPU (DSP)       │ │    8x Oryon CPU (ARMv8.4 i8mm + bf16)   │
-│  6x HVX-128B @ 2.11 GHz · 8 MB VTCM     │ │  Auto-Adaptive Dual-Chip Split          │
-│  • Zero-spill Q4 GEMM & Fused mHC       │ │  • 4-Query Union-Block Sparse FlashAttn │
-│  • Fused VTCM Macro-MoE & Shared Expert │ │  • Chunkwise WY Gated DeltaNet (C=64)   │
-│  • 50% Row-Split Top-48 LM Head + MTP   │ │  • 50% NEON Split-Plane Q6S LM Head     │
-└──────────────────┬──────────────────────┘ └──────────────────┬──────────────────────┘
-                   │ Zero-copy rpcmem (DMA-BUF)                │ Lock-free work stealing
-                   ▼                                           ▼
-┌─────────────────────────────────────────┐ ┌─────────────────────────────────────────┐
-│       Two-Tier W-TinyLFU Cache          │ │        UFS 4.0 Storage (O_DIRECT)       │
-│  Tier-1: ~2.0 GB rpcmem (NPU + CPU)     │ │  • 4-Thread Pure-IO Expert Streaming    │
-│  Tier-2: Elastic Host-RAM (LMK-aware)   │ │  • Speculative Prefetch & Engram Reads  │
-│  KV: 20 KiB Asymmetric g64 Pages        │ │  • Unlinked Crash-Safe .kvswap Spill    │
-└─────────────────────────────────────────┘ └─────────────────────────────────────────┘
-```
+![hexagon-qwen4 Dual-Chip Snapdragon 8 Elite Architecture](docs/assets/arch-overview.png)
 
 ---
 
 ## Measured Benchmarks
 
 Measured on **Honor Magic7 Pro** (Snapdragon 8 Elite SM8750, 12 GB LPDDR5X, UFS 4.0) and **MacBook Pro M5** (32 GB, CPU-only without Metal/GPU).
+
+![Snapdragon 8 Elite Optimization Progression](docs/assets/benchmarks.png)
 
 ### Hardware Comparison
 
@@ -59,7 +38,7 @@ Measured on **Honor Magic7 Pro** (Snapdragon 8 Elite SM8750, 12 GB LPDDR5X, UFS 
 | Vision Encoder (`256x448`, 112 tok) | **1.07 s** warm / 1.20 s cold | 1.07 s | **0.54 s** |
 | 64K / 128K KV Cache Footprint | **420.6 MiB** / **841.3 MiB** | 420.6 / 841.3 MiB | 420.6 / 841.3 MiB |
 
-*Notes on thermal states: 2K and 4K NPU benchmarks ran with Prime cores at `1.96 GHz`. The 16K soak ran under sustained passive chassis throttling (`1.02 GHz` Prime / `1.36 GHz` Performance), where sparse attention held completely flat across chunks 4K through 16K (`11.7-12.2 s` per 2K chunk) and Hexagon v79 offloaded `1.94M` routed expert-tokens with `0.19-0.25 s` sync wait. An extended 28.6K `.kvswap` soak evicted `8,790` cold pages (`171.7 MiB`) onto `f2fs` while holding `1,014-1,283 MB` free RAM and left zero orphan files even across an abrupt connection drop.*
+*Notes on thermal states: 2K and 4K NPU benchmarks ran with Prime cores at `1.96 GHz`. The 16K soak ran under sustained passive chassis throttling (`1.02 GHz` Prime / `1.36 GHz` Performance), where sparse attention held completely flat across chunks 6K through 16K (`11.69-12.43 s` per 2K chunk) and Hexagon v79 offloaded `1.94M` routed expert-tokens with `0.19-0.25 s` sync wait. An extended 28.6K `.kvswap` soak evicted `8,790` cold pages (`171.7 MiB`) onto `f2fs` while holding `1,014-1,283 MB` free RAM and left zero orphan files even across an abrupt connection drop.*
 
 ### Snapdragon 8 Elite Optimization Progression
 
@@ -87,6 +66,9 @@ Rather than treating the NPU as a synchronous accelerator while 8 Oryon cores si
 - **Anti-Windup Adaptive Balance:** Tracks per-operator CPU, DSP, and sync-wait timings and shifts token shares automatically across cold (`4.32 GHz`) and thermally capped (`1.02-1.96 GHz`) CPU clocks, reducing dense sync wait to `0.19-0.34 s` per 2K chunk.
 
 ### 128K Context on 12 GB RAM
+
+![128K Context and 33.8 GB Weights in 12 GB RAM](docs/assets/memory-kv-soak.png)
+
 - **Asymmetric `g64` Paged KV:** Packs 32 tokens per `20 KiB` page using symmetric INT8 for rotary keys (`K_rot64`) and zero-shuffle half-split affine INT4 (`g64`) for `K_nope192` and `V256` (`Q*K` cosine `0.999509`, attention output cosine `0.996684`), cutting KV footprint `4.1x` vs INT8 (`420.6 MiB` at 64K, `841.3 MiB` at 128K).
 - **Sparse QSA + Union-Block FlashAttention:** Uses flat contiguous INT8 block keys (`132 B/block`) to select top-512 blocks while always pinning the initial sink block and last 64 local tokens. Prefill groups 4 queries into union blocks and computes 2-head x 2-key ARMv8.4 `vmmlaq_s32` dot products with vectorized NEON `exp`.
 - **Chunkwise WY DeltaNet (`C=64`):** Uses overflow-safe cumulative log-decay (`G[t] <= 0`) algebraic WY chunking with 4x4 NEON GEMM and register-resident forward substitution (`max_Y_err = 3.2e-7`, `max_S_err = 1.4e-6`), keeping FP16 state accurate across 16K+ tokens.
@@ -103,6 +85,8 @@ The native 4-bit Qwen4 MTP drafter (`29.7 MB` dense on NPU, 256/256 RAM-pinned e
 ---
 
 ## Build & Run
+
+![Zero-SDK LLVM Pipeline and 665 KB Standalone APK](docs/assets/zero-sdk-apk.png)
 
 ### Prerequisites
 
