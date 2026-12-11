@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="hexa_bg">#100F0F</color>
+    <color name="hexa_surface">#1C1B1A</color>
+    <color name="hexa_user_bg">#282726</color>
+    <color name="hexa_border">#282726</color>
+    <color name="hexa_ink">#F2F0E5</color>
+    <color name="hexa_ink_secondary">#CECDC3</color>
+    <color name="hexa_ink_muted">#878580</color>
+    <color name="hexa_accent">#DA702C</color>
+    <color name="hexa_accent_ink">#100F0F</color>
+    <color name="hexa_code_bg">#222120</color>
+    <color name="hexa_danger">#D14D41</color>
+    <color name="hexa_sheet_scrim">#80000000</color>
+</resources>

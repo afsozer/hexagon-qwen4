@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer precision hexagon (center 54,54, radius 27, pointy-top) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#DA702C"
+        android:strokeWidth="3.6"
+        android:strokeLineJoin="round"
+        android:pathData="M54,27 L77.38,40.5 L77.38,67.5 L54,81 L30.62,67.5 L30.62,40.5 Z" />
+    <!-- Inner nested hexagon (radius 13.5, subtle geometric echo) -->
+    <path
+        android:fillColor="#DA702C"
+        android:fillAlpha="0.16"
+        android:strokeColor="#F2F0E5"
+        android:strokeAlpha="0.88"
+        android:strokeWidth="2.2"
+        android:strokeLineJoin="round"
+        android:pathData="M54,40.5 L65.69,47.25 L65.69,60.75 L54,67.5 L42.31,60.75 L42.31,47.25 Z" />
+    <!-- Center silicon dot -->
+    <path
+        android:fillColor="#DA702C"
+        android:pathData="M54,51 A3,3 0 1,0 54,57 A3,3 0 1,0 54,51 Z" />
+</vector>
