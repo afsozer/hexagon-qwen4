@@ -30,23 +30,30 @@ public final class SessionStore {
         public String text;
         public String think;
         public double tokS;
+        public double loopTAvg;
         public String imagePath;
         public String toolLog;
 
         public Message(boolean isUser, String text, String think, double tokS) {
-            this(isUser, text, think, tokS, null, null);
+            this(isUser, text, think, tokS, null, null, 0.0);
         }
 
         public Message(boolean isUser, String text, String think, double tokS, String imagePath) {
-            this(isUser, text, think, tokS, imagePath, null);
+            this(isUser, text, think, tokS, imagePath, null, 0.0);
         }
 
         public Message(boolean isUser, String text, String think, double tokS,
                        String imagePath, String toolLog) {
+            this(isUser, text, think, tokS, imagePath, toolLog, 0.0);
+        }
+
+        public Message(boolean isUser, String text, String think, double tokS,
+                       String imagePath, String toolLog, double loopTAvg) {
             this.isUser = isUser;
             this.text = text != null ? text : "";
             this.think = think != null ? think : "";
             this.tokS = tokS;
+            this.loopTAvg = loopTAvg;
             this.imagePath = imagePath;
             this.toolLog = toolLog != null ? toolLog : "";
         }
@@ -185,6 +192,7 @@ public final class SessionStore {
                 o.put("t", m.text);
                 o.put("th", m.think);
                 o.put("s", m.tokS);
+                if (m.loopTAvg > 1.01) o.put("lt", m.loopTAvg);
                 if (m.imagePath != null) o.put("img", m.imagePath);
                 if (m.toolLog != null && !m.toolLog.isEmpty()) o.put("tl", m.toolLog);
                 arr.put(o);
@@ -216,7 +224,8 @@ public final class SessionStore {
                     o.optString("th", ""),
                     o.optDouble("s", 0.0),
                     o.has("img") ? o.optString("img", null) : null,
-                    o.optString("tl", "")
+                    o.optString("tl", ""),
+                    o.optDouble("lt", 0.0)
                 ));
             }
         } catch (Exception ignored) {

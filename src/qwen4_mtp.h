@@ -54,8 +54,9 @@ typedef struct {
     int32_t seed_tok;
     float seed_margin;
     float margin_thr;    /* adaptive K=1 <-> K=0 logit margin gate (0 = always K>=1) */
-    float k2_margin_thr; /* adaptive K=2 gate on seed_margin (default 2.5f) */
-    float k2_second_thr; /* adaptive K=2 gate on 2nd draft margin (default 1.2f) */
+    float k2_margin_thr; /* adaptive K=2 gate on seed_margin (default 1.8f stock) */
+    float k2_second_thr; /* adaptive K=2 gate on 2nd draft margin (default 0.8f stock) */
+    int user_thr_override; /* 1 if CLI explicitly set --mtp-margin / --k2-margin */
     float ema_accept;
     float seed_H[Q4_CD];
 
@@ -1048,17 +1049,35 @@ static void mtp_seed_from_prefill(q4_model_t *m, q4_mtp_t *mtp, const int32_t *i
 /* One full lossless MTP speculative round (K drafts = 1..3, greedy verify + adaptive K=1 <-> K=0 gate).
  * Returns number of newly committed tokens (1 .. K+1) written into out_toks[].
  * `cur_tok` is updated to the final committed bonus token for the next round! */
+static inline void mtp_eff_thresholds(const q4_model_t *m, const q4_mtp_t *mtp,
+                                      float *out_m, float *out_k2_m1, float *out_k2_m2) {
+    if (!mtp->user_thr_override && m->loop.loaded && m->loop.mode != Q4_LOOP_OFF) {
+        /* Loop-aware MTP thresholds: skip marginal drafts and gate B=3 verify more strictly
+         * since rejected drafts multiply core-loop work by 2-3x. */
+        *out_m     = 0.80f;
+        *out_k2_m1 = 3.0f;
+        *out_k2_m2 = 1.6f;
+    } else {
+        *out_m     = mtp->margin_thr;
+        *out_k2_m1 = mtp->k2_margin_thr;
+        *out_k2_m2 = mtp->k2_second_thr;
+    }
+}
+
 static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
                                        int32_t *cur_tok, int32_t *out_toks,
                                        float *verify_logits, float *verify_H) {
     if (K < 1) K = 1;
     if (K > mtp->snaps.n_snaps) K = mtp->snaps.n_snaps;
 
-    /* Adaptive K=0 <-> K=1 <-> K=2 Gate:
-     * - seed_margin < margin_thr (0.4): skip to fast B=1 (K=0)
-     * - K >= 2 && seed_margin < k2_margin_thr (2.5): cap this round to eff_K=1 (B=2)
-     * - K >= 2 && seed_margin >= k2_margin_thr: draft 2nd token and keep eff_K=2 only if its margin >= k2_second_thr! */
-    if (mtp->has_seed && mtp->margin_thr > 0.0f && mtp->seed_margin < mtp->margin_thr) {
+    float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f;
+    mtp_eff_thresholds(m, mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2);
+
+    /* Adaptive K=0 <-> K=1 <-> K=2 Gate (auto-tightened when loop mode != OFF):
+     * - seed_margin < eff_margin: skip to fast B=1 (K=0)
+     * - K >= 2 && seed_margin < eff_k2_m1: cap this round to eff_K=1 (B=2)
+     * - K >= 2 && seed_margin >= eff_k2_m1: draft 2nd token and keep eff_K=2 only if margin >= eff_k2_m2 */
+    if (mtp->has_seed && eff_margin > 0.0f && mtp->seed_margin < eff_margin) {
         double tv0 = now_s();
         q4_forward_token_h(m, *cur_tok, verify_logits, verify_H, 0);
         int32_t bonus_tok = q4_model_argmax(m, 0, verify_logits, NULL);
@@ -1078,7 +1097,7 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     }
 
     int eff_K = K;
-    if (eff_K >= 2 && mtp->k2_margin_thr > 0.0f && mtp->seed_margin < mtp->k2_margin_thr) {
+    if (eff_K >= 2 && eff_k2_m1 > 0.0f && mtp->seed_margin < eff_k2_m1) {
         eff_K = 1;
     }
 
@@ -1109,7 +1128,7 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
         float d_margin = 10.0f;
         int32_t d_tok = 0;
         mtp_draft_argmax(m, mtp, x_d, verify_logits, &d_tok, &d_margin);
-        if (n_draft == 1 && mtp->k2_second_thr > 0.0f && d_margin < mtp->k2_second_thr) {
+        if (n_draft == 1 && eff_k2_m2 > 0.0f && d_margin < eff_k2_m2) {
             /* Second draft uncertain -> trim tentative MTP step and verify K=1 (B=2) instead of B=3! */
             mtp->pos--;
             int rel_end = mtp->pos - mtp->kv_base;
@@ -1151,6 +1170,7 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     }
     out_toks[accepted] = bonus_tok;
     int n_emitted = accepted + 1;
+    q4_loop_commit_batch_stats(&m->loop, n_emitted);
 
     /* 4. Exact 0-ULP Lazy-Replay rollback of main model if accepted < K */
     if (accepted < K) {

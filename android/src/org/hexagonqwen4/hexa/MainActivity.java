@@ -56,6 +56,7 @@ public class MainActivity extends Activity {
     private static final String KEY_WEB = "tool_web";
     private static final String KEY_FILES = "tool_files";
     private static final String KEY_SHELL = "tool_shell";
+    private static final String KEY_LOOP_MODE = "loop_mode";
     private static final String KEY_LAST_SESSION = "last_session";
     private static final int REQ_PICK_DOC = 101;
     private static final int MAX_TOOL_ROUNDS = 6;
@@ -113,6 +114,8 @@ public class MainActivity extends Activity {
     private boolean prefWeb = true;
     private boolean prefFiles = true;
     private boolean prefShell = true;
+    private String prefLoopMode = "off";
+    private volatile boolean loopBootSynced = false;
     private long lastRenderMs = 0;
 
     @Override
@@ -293,6 +296,8 @@ public class MainActivity extends Activity {
         prefWeb   = sp.getBoolean(KEY_WEB, true);
         prefFiles = sp.getBoolean(KEY_FILES, true);
         prefShell = sp.getBoolean(KEY_SHELL, true);
+        String lm = sp.getString(KEY_LOOP_MODE, "off");
+        prefLoopMode = ("auto".equals(lm) || "t3".equals(lm)) ? lm : "off";
     }
 
     private void savePrefs() {
@@ -302,6 +307,7 @@ public class MainActivity extends Activity {
             .putBoolean(KEY_WEB, prefWeb)
             .putBoolean(KEY_FILES, prefFiles)
             .putBoolean(KEY_SHELL, prefShell)
+            .putString(KEY_LOOP_MODE, prefLoopMode)
             .apply();
     }
 
@@ -631,11 +637,19 @@ public class MainActivity extends Activity {
     private void refreshStatus(Runnable after) {
         ioExec.execute(() -> {
             HexaClient.Status st = client.getStatus();
+            if (st.reachable && st.loopAvailable && !loopBootSynced && !st.busy) {
+                loopBootSynced = true;
+                if (!prefLoopMode.equals(st.loopMode)) {
+                    client.postSimple("/v1/loop", "{\"mode\":\"" + prefLoopMode + "\"}");
+                    st = client.getStatus();
+                }
+            }
+            final HexaClient.Status finalSt = st;
             main.post(() -> {
-                lastStatus = st;
-                if (!st.reachable) {
+                lastStatus = finalSt;
+                if (!finalSt.reachable) {
                     showBanner("Local engine offline", true);
-                } else if (st.loading) {
+                } else if (finalSt.loading) {
                     showBanner("Loading model...", false);
                 } else {
                     showBanner(null, false);
@@ -840,6 +854,7 @@ public class MainActivity extends Activity {
                 boolean roundReset = isFirstTurn;
                 String roundSys = systemPrompt;
                 double finalTokS = 0.0;
+                double finalLoopTAvg = 0.0;
                 String errorMsg = null;
 
                 for (int round = 0; round < MAX_TOOL_ROUNDS && !stopRequested; round++) {
@@ -850,6 +865,7 @@ public class MainActivity extends Activity {
                     final List<String> roundCalls = new ArrayList<>();
                     final String[] roundErr = new String[]{null};
                     final double[] roundTokS = new double[]{0.0};
+                    final double[] roundLoopTAvg = new double[]{0.0};
 
                     client.streamChat(sid, roundSys, nextRole, nextMsg,
                         roundImgB64, roundImgW, roundImgH,
@@ -938,6 +954,11 @@ public class MainActivity extends Activity {
                             }
 
                             @Override
+                            public void onLoopMeta(String loopMode, double loopTAvg) {
+                                if (loopTAvg > 1.01) roundLoopTAvg[0] = loopTAvg;
+                            }
+
+                            @Override
                             public void onDone(int tokens, double tokS, int pos, long memAvailMb) {
                                 if (curTcBuf.length() > 0) {
                                     roundCalls.add(curTcBuf.toString().trim());
@@ -953,6 +974,7 @@ public class MainActivity extends Activity {
                         });
 
                     if (roundTokS[0] > 0.05) finalTokS = roundTokS[0];
+                    if (roundLoopTAvg[0] > 1.01) finalLoopTAvg = roundLoopTAvg[0];
                     if (roundErr[0] != null) {
                         errorMsg = roundErr[0];
                         break;
@@ -1024,6 +1046,7 @@ public class MainActivity extends Activity {
                 asstMsg.think = thinkBuf.toString().trim();
                 asstMsg.toolLog = toolLogBuf.toString().trim();
                 asstMsg.tokS = finalTokS;
+                asstMsg.loopTAvg = finalLoopTAvg;
                 sessionStore.saveMessages(sid, turnMsgs);
 
                 main.post(() -> {
@@ -1404,7 +1427,13 @@ public class MainActivity extends Activity {
         }
         av.footer.setVisibility(View.VISIBLE);
         if (msg.tokS > 0.05) {
-            av.meta.setText(String.format(Locale.US, "%.1f tok/s", msg.tokS));
+            if (msg.loopTAvg > 1.01) {
+                av.meta.setText(String.format(Locale.US, "%.1f tok/s · %.1fx", msg.tokS, msg.loopTAvg));
+            } else {
+                av.meta.setText(String.format(Locale.US, "%.1f tok/s", msg.tokS));
+            }
+        } else if (msg.loopTAvg > 1.01) {
+            av.meta.setText(String.format(Locale.US, "%.1fx", msg.loopTAvg));
         } else {
             av.meta.setText("");
         }
@@ -1526,6 +1555,20 @@ public class MainActivity extends Activity {
         mtpSw.setChecked(lastStatus.mtp);
         mtpRow.addView(mtpSw);
         body.addView(mtpRow, bottomMarginLp(dp(16)));
+
+        // 2c. Looped sidecar selector (visible when qwen4_loop.bin is present)
+        LinearLayout loopBlock = new LinearLayout(this);
+        loopBlock.setOrientation(LinearLayout.VERTICAL);
+        loopBlock.addView(makeSheetLabel("Loop"));
+        LinearLayout loopRow = makeSegmentedContainer();
+        TextView btnLoopOff  = makeSegmentButton("Off");
+        TextView btnLoopAuto = makeSegmentButton("Auto");
+        TextView btnLoopT3   = makeSegmentButton("3x");
+        loopRow.addView(btnLoopOff,  new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        loopRow.addView(btnLoopAuto, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        loopRow.addView(btnLoopT3,   new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        loopBlock.addView(loopRow, bottomMarginLp(dp(16)));
+        body.addView(loopBlock);
 
         // 3. Sampling style (temp)
         body.addView(makeSheetLabel("Sampling"));
@@ -1667,6 +1710,20 @@ public class MainActivity extends Activity {
 
         Runnable paintInfo = () -> {
             paintMode.run();
+            loopBlock.setVisibility(lastStatus.loopAvailable ? View.VISIBLE : View.GONE);
+            if (lastStatus.loopAvailable) {
+                String activeLm = lastStatus.reachable ? lastStatus.loopMode : prefLoopMode;
+                boolean lmAuto = "auto".equals(activeLm);
+                boolean lmT3   = "t3".equals(activeLm);
+                styleSegment(btnLoopOff,  !lmAuto && !lmT3);
+                styleSegment(btnLoopAuto, lmAuto);
+                styleSegment(btnLoopT3,   lmT3);
+                boolean loopEn = lastStatus.reachable && !generating;
+                float loopAlpha = loopEn ? 1.0f : 0.45f;
+                btnLoopOff.setEnabled(loopEn);  btnLoopOff.setAlpha(loopAlpha);
+                btnLoopAuto.setEnabled(loopEn); btnLoopAuto.setAlpha(loopAlpha);
+                btnLoopT3.setEnabled(loopEn);   btnLoopT3.setAlpha(loopAlpha);
+            }
             mtpSw.setOnCheckedChangeListener(null);
             mtpSw.setChecked(lastStatus.mtp);
             mtpSw.setEnabled(lastStatus.reachable && !generating);
@@ -1710,6 +1767,20 @@ public class MainActivity extends Activity {
         };
         btn4.setOnClickListener(switchMode);
         btn8.setOnClickListener(switchMode);
+
+        View.OnClickListener switchLoop = v -> {
+            if (generating || !lastStatus.reachable) return;
+            String lm = (v == btnLoopT3) ? "t3" : ((v == btnLoopAuto) ? "auto" : "off");
+            prefLoopMode = lm;
+            savePrefs();
+            ioExec.execute(() -> {
+                client.postSimple("/v1/loop", "{\"mode\":\"" + lm + "\"}");
+                refreshStatus(paintInfo);
+            });
+        };
+        btnLoopOff.setOnClickListener(switchLoop);
+        btnLoopAuto.setOnClickListener(switchLoop);
+        btnLoopT3.setOnClickListener(switchLoop);
 
         unloadBtn.setOnClickListener(v -> {
             if (generating) return;

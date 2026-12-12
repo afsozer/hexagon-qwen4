@@ -46,6 +46,7 @@ typedef struct {
     int  busy;
     int  busy_kind; /* 0=idle, 1=chat, 2=title */
     int  mtp_wanted;
+    int  loop_mode; /* Q4_LOOP_OFF/AUTO/T2/T3 (persisted across idle unload/reload) */
     q4_model_t model;
     q4_mtp_t   mtp;
     float *logits;   /* 2 * Q4_VOCAB floats (supports B=2 MTP verify) */
@@ -505,11 +506,12 @@ static void q4_model_free(q4_model_t *m) {
     if (m->fd_embed >= 0) close(m->fd_embed);
     if (m->fd_engram >= 0) close(m->fd_engram);
 
-    /* Free tokenizer */
+    /* Free tokenizer & optional looped sidecar */
     free(m->tok.blob);
     free(m->tok.off);
     free(m->tok.len);
     free(m->tok.ht_ids);
+    q4_loop_destroy(&m->loop);
 
     memset(m, 0, sizeof(*m));
     m->fd_embed = m->fd_engram = m->dense.fd = m->experts.fd_direct = m->experts.fd_normal = -1;
@@ -534,6 +536,19 @@ static int srv_ensure_loaded_locked(void) {
         expert_cache_attach_tier2(&g_srv.model.experts,
                                   g_srv.standalone_npu ? 512 : 1024,
                                   g_srv.standalone_npu ? 1000 : 750);
+        char lpath[512];
+        snprintf(lpath, sizeof(lpath), "%s/qwen4_loop.bin", g_srv.dir);
+        if (access(lpath, R_OK) == 0) {
+            if (q4_loop_load(&g_srv.model.loop, lpath, g_srv.model.layers) == 0) {
+                g_srv.model.loop.mode = g_srv.loop_mode;
+                g_srv.model.loop.prompt_tail_w = 1;
+                HEXA_LOG("[HEXA-SRV] Loop sidecar loaded (%.1f MiB, core=L%d..%d, T=%d, tau=%.3f/%.3f)",
+                         (double)g_srv.model.loop.mmap_sz / (1024.0 * 1024.0),
+                         g_srv.model.loop.core_start, g_srv.model.loop.core_end - 1,
+                         g_srv.model.loop.num_passes,
+                         g_srv.model.loop.tau_p1, g_srv.model.loop.tau_p2);
+            }
+        }
     }
     pthread_mutex_lock(&g_srv.mu);
     g_srv.loading = 0;
@@ -995,7 +1010,11 @@ static int srv_apply_system_prompt(q4_model_t *m, const char *sys_prompt, int th
     float *sys_H = use_mtp_sys ? (float *)malloc((size_t)n_sys_tail * Q4_CD * sizeof(float)) : NULL;
     if (!sys_H) use_mtp_sys = 0;
 
+    /* Always prefill cached system prompt at pure T=1 so sys_*.q4st is 100% mode-agnostic across off/auto/t3 */
+    int saved_loop_mode = m->loop.mode;
+    m->loop.mode = Q4_LOOP_OFF;
     q4_prefill_chunked_vis_ex(m, sids, ns, NULL, g_srv.logits, sys_H, n_sys_tail, &g_srv.abort_gen, NULL, NULL);
+    m->loop.mode = saved_loop_mode;
 
     if (!atomic_load(&g_srv.abort_gen)) {
         if (use_mtp_sys) {
@@ -1049,6 +1068,9 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     int think = json_get_bool(body, "think", 0);
     int reset = json_get_bool(body, "reset", 0);
     float temp = (float)json_get_num(body, "temp", 0.6);
+    char loop_mode_str[16] = {0};
+    int has_loop_mode = (json_get_string(body, "loop_mode", loop_mode_str, sizeof(loop_mode_str)) > 0);
+    int loop_ephemeral = json_get_bool(body, "loop_ephemeral", 0);
     /* max_tokens <= 0 means unbounded (stopped only by EOS/IM_END, user abort, or KV max_seq) */
     int max_tokens = (int)json_get_num(body, "max_tokens", 0);
     if (max_tokens <= 0 || max_tokens > 131072) max_tokens = 131072;
@@ -1204,6 +1226,16 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     int need_turn_sep = (m->state.pos > 0);
     int want_sys = (!need_turn_sep && ((!think) || (sys_prompt && sys_prompt[0] != 0)));
     int had_prev_turn = (!is_tool_role && !reset && m->state.pos > 0);
+    int req_lm = has_loop_mode ? q4_loop_mode_parse(loop_mode_str) : g_srv.loop_mode;
+    if (has_loop_mode && !loop_ephemeral) {
+        g_srv.loop_mode = req_lm;
+    }
+    if (m->loop.loaded) {
+        m->loop.mode = req_lm;
+        m->loop.prompt_tail_w = 1;
+        m->loop.stat_tokens = m->loop.stat_p1 = m->loop.stat_p2 = m->loop.stat_p3 = 0;
+        m->loop.stat_sidecar_s = 0.0;
+    }
     pthread_mutex_unlock(&g_srv.mu);
 
     /* Ensure pre-turn checkpoint exists on disk for Turn 2+ (before mutating KV), and clear stale .prev on Turn 1.
@@ -1461,12 +1493,15 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         SRV_EMIT_TOKEN(tok);
 
         if (use_mtp && !stop_gen) {
+            float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f;
+            mtp_eff_thresholds(m, &g_srv.mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2);
+
             /* F1a Lossless Dynamic K=0 / K=1 / K=2 Speculative Decoding (exact for greedy & temp > 0!) */
             while (!stop_gen && generated < max_tokens) {
                 if (atomic_load(&g_srv.abort_gen) || m->state.pos + 5 >= m->state.max_seq) break;
 
-                /* K=0 gate: skip verify when drafter margin is below threshold (0.40f) */
-                if (g_srv.mtp.margin_thr > 0.0f && g_srv.mtp.seed_margin < g_srv.mtp.margin_thr) {
+                /* K=0 gate: skip verify when drafter margin is below effective threshold */
+                if (eff_margin > 0.0f && g_srv.mtp.seed_margin < eff_margin) {
                     q4_forward_token_h(m, tok, g_srv.logits, g_srv.verify_H, 0);
                     int32_t next_t = srv_sample_token_m(m, 0, g_srv.logits, temp, recent, n_recent);
                     SRV_EMIT_TOKEN(next_t);
@@ -1486,9 +1521,9 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 int K = 1;
                 g_srv.mtp.round_appended = 0;
 
-                /* Dynamic K=2 (B=3 verify) on high-confidence drafts (seed_margin >= 2.5f)! */
+                /* Dynamic K=2 (B=3 verify) on high-confidence drafts (auto-tightened in loop modes) */
                 if (g_srv.mtp.snaps.n_snaps >= 2 &&
-                    g_srv.mtp.k2_margin_thr > 0.0f && g_srv.mtp.seed_margin >= g_srv.mtp.k2_margin_thr &&
+                    eff_k2_m1 > 0.0f && g_srv.mtp.seed_margin >= eff_k2_m1 &&
                     drafts[0] != Q4_TOK_EOS && drafts[0] != Q4_TOK_IM_END &&
                     drafts[0] != Q4_TOK_THINK_E && drafts[0] != Q4_TOK_TOOL_CALL_E &&
                     generated + 2 < max_tokens) {
@@ -1498,7 +1533,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                     float m1 = 0.0f;
                     int32_t d1 = 0;
                     mtp_draft_argmax(m, &g_srv.mtp, x_d1, g_srv.logits, &d1, &m1);
-                    if (m1 >= g_srv.mtp.k2_second_thr) {
+                    if (m1 >= eff_k2_m2) {
                         drafts[1] = d1;
                         K = 2;
                     } else {
@@ -1548,6 +1583,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                             g_srv.mtp.rounds++;
                             g_srv.mtp.total_drafts += (uint64_t)K;
                             g_srv.mtp.total_accepted += (uint64_t)accepted;
+                            q4_loop_commit_batch_stats(&m->loop, k + 1);
                             early_stop = 1;
                             break;
                         }
@@ -1565,6 +1601,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 }
 
                 SRV_EMIT_TOKEN(bonus_tok);
+                q4_loop_commit_batch_stats(&m->loop, accepted + 1);
                 tok = bonus_tok;
 
                 /* Sync MTP cache cleanly with accepted + bonus_tok and generate next round's seed_tok */
@@ -1677,12 +1714,20 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     g_srv.busy = 0;
     g_srv.busy_kind = 0;
     int cur_pos = m->state.pos;
+    int active_lm = (m->loop.loaded) ? m->loop.mode : Q4_LOOP_OFF;
+    uint64_t lp_toks = m->loop.stat_tokens;
+    uint64_t lp_p1 = m->loop.stat_p1, lp_p2 = m->loop.stat_p2, lp_p3 = m->loop.stat_p3;
+    double lp_t_avg = (lp_toks > 0) ? ((double)(lp_p1 + 2 * lp_p2 + 3 * lp_p3) / (double)lp_toks) : 1.0;
+    if (m->loop.loaded) m->loop.mode = g_srv.loop_mode;
     pthread_mutex_unlock(&g_srv.mu);
 
-    char done_ev[256];
+    char done_ev[384];
     snprintf(done_ev, sizeof(done_ev),
-             "data: {\"done\":true,\"tokens\":%d,\"tok_s\":%.2f,\"pos\":%d,\"mem_avail_mb\":%ld}\n\n",
-             generated, tok_s, cur_pos, get_mem_avail_mb());
+             "data: {\"done\":true,\"tokens\":%d,\"tok_s\":%.2f,\"pos\":%d,\"mem_avail_mb\":%ld,"
+             "\"loop_mode\":\"%s\",\"loop_t_avg\":%.2f,\"loop_p1\":%llu,\"loop_p2\":%llu,\"loop_p3\":%llu}\n\n",
+             generated, tok_s, cur_pos, get_mem_avail_mb(),
+             q4_loop_mode_str(active_lm), lp_t_avg,
+             (unsigned long long)lp_p1, (unsigned long long)lp_p2, (unsigned long long)lp_p3);
     send_all(cfd, done_ev, strlen(done_ev));
 }
 
@@ -1734,6 +1779,7 @@ static void handle_title_req(int cfd, const char *body) {
         return;
     }
     q4_state_t saved_st = m->state;
+    m->loop.mode = Q4_LOOP_OFF;
     m->state = tmp_st;
     g_srv.discard_saved_state = 0;
     pthread_mutex_unlock(&g_srv.mu);
@@ -1813,6 +1859,7 @@ static void handle_title_req(int cfd, const char *body) {
     pthread_mutex_lock(&g_srv.mu);
     q4_state_t finished_tmp = m->state;
     m->state = saved_st;
+    if (m->loop.loaded) m->loop.mode = g_srv.loop_mode;
     if (g_srv.discard_saved_state) {
         q4_state_reset(&m->state, m->layers);
         q4_mtp_reset(&g_srv.mtp);
@@ -1920,9 +1967,12 @@ static void *client_thread(void *arg) {
 #endif
         int qsa_active = (pos >= (Q4_QSA_TOPK * Q4_QSA_BLOCK + Q4_QSA_BLOCK));
         int standalone = g_srv.standalone_npu;
-        char vpath[512];
+        char vpath[512], lpath[512];
         snprintf(vpath, sizeof(vpath), "%s/qwen4_vision.bin", g_srv.dir);
         int vision_ready = (access(vpath, R_OK) == 0);
+        snprintf(lpath, sizeof(lpath), "%s/qwen4_loop.bin", g_srv.dir);
+        int loop_available = loaded ? g_srv.model.loop.loaded : (access(lpath, R_OK) == 0);
+        int loop_mode = loop_available ? g_srv.loop_mode : Q4_LOOP_OFF;
         double lts = g_srv.last_tok_s;
         int t1_slots = loaded ? g_srv.model.experts.n_tier1 : 0;
         int t2_slots = loaded ? (g_srv.model.experts.n_slots - g_srv.model.experts.n_tier1) : 0;
@@ -1941,16 +1991,18 @@ static void *client_thread(void *arg) {
         snprintf(st_id, sizeof(st_id), "%s", g_srv.active_state_id);
         pthread_mutex_unlock(&g_srv.mu);
 
-        char js[1280];
+        char js[1408];
         snprintf(js, sizeof(js),
             "{\"ok\":true,\"loaded\":%s,\"loading\":%s,\"busy\":%s,\"mode\":\"%s\",\"mtp\":%s,"
             "\"mtp_accept\":%.1f,\"npu_ready\":%s,\"standalone_npu\":%s,\"qsa_active\":%s,\"vision_ready\":%s,"
+            "\"loop_available\":%s,\"loop_mode\":\"%s\","
             "\"state_id\":\"%s\",\"tok_s\":%.2f,\"pos\":%d,\"max_seq\":%d,\"cache_hit\":%.1f,\"mem_avail_mb\":%ld,"
             "\"t1_slots\":%d,\"t2_slots\":%d,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\"}",
             loaded ? "true" : "false", loading ? "true" : "false", busy ? "true" : "false",
             is_q4 ? "4bit" : "8bit", mtp_on ? "true" : "false",
             mtp_acc, npu_ready ? "true" : "false", standalone ? "true" : "false",
             qsa_active ? "true" : "false", vision_ready ? "true" : "false",
+            loop_available ? "true" : "false", q4_loop_mode_str(loop_mode),
             st_id, lts, pos, g_srv.max_seq, hit_pct, get_mem_avail_mb(),
             t1_slots, t2_slots, kvswap_pages, spec_hit_rate, adp_str);
         send_json_resp(cfd, 200, js);
@@ -2154,6 +2206,24 @@ static void *client_thread(void *arg) {
         pthread_mutex_unlock(&g_srv.mu);
         char js[64];
         snprintf(js, sizeof(js), "{\"mtp\":%s}", mtp_on ? "true" : "false");
+        send_json_resp(cfd, 200, js);
+    } else if (strncmp(req, "POST /v1/loop", 13) == 0) {
+        char lm_str[16] = "off";
+        json_get_string(body, "mode", lm_str, sizeof(lm_str));
+        int req_lm = q4_loop_mode_parse(lm_str);
+        pthread_mutex_lock(&g_srv.mu);
+        g_srv.loop_mode = req_lm;
+        if (g_srv.loaded && !g_srv.busy && g_srv.model.loop.loaded) {
+            g_srv.model.loop.mode = req_lm;
+        }
+        char lpath[512];
+        snprintf(lpath, sizeof(lpath), "%s/qwen4_loop.bin", g_srv.dir);
+        int loop_avail = g_srv.loaded ? g_srv.model.loop.loaded : (access(lpath, R_OK) == 0);
+        int eff_lm = loop_avail ? g_srv.loop_mode : Q4_LOOP_OFF;
+        pthread_mutex_unlock(&g_srv.mu);
+        char js[96];
+        snprintf(js, sizeof(js), "{\"loop_available\":%s,\"loop_mode\":\"%s\"}",
+                 loop_avail ? "true" : "false", q4_loop_mode_str(eff_lm));
         send_json_resp(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/unload", 15) == 0) {
         atomic_store(&g_srv.abort_gen, 1);

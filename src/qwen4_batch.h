@@ -28,6 +28,7 @@ typedef struct {
     float  la_replay_a[Q4_LAYERS][Q4_MTP_MAX_SNAPS][Q4_LA_HV];
     float  la_replay_b[Q4_LAYERS][Q4_MTP_MAX_SNAPS][Q4_LA_HV];
     float qsa_pending_k[Q4_MTP_MAX_SNAPS][Q4_FA_NUM][Q4_QSA_BLOCK][Q4_QSA_HD];
+    int32_t qsa_blk_pos3d[Q4_MTP_MAX_SNAPS][Q4_FA_NUM][3];
 } q4_mtp_snaps_t;
 
 static void q4_mtp_snaps_init(q4_mtp_snaps_t *sn, const layer_weights_t *layers, int n_snaps) {
@@ -165,7 +166,90 @@ static void q4_mtp_restore_snap(q4_state_t *st, const layer_weights_t *layers, c
     if (pool) cpu_pool_run(pool, la_replay_worker, &rc);
     else la_replay_worker(0, 1, &rc);
     memcpy(st->qsa_pending_k, sn->qsa_pending_k[snap_idx], sizeof(st->qsa_pending_k));
+    memcpy(st->qsa_blk_pos3d, sn->qsa_blk_pos3d[snap_idx], sizeof(st->qsa_blk_pos3d));
     st->pos = new_pos;
+}
+
+/* Replay Core GDN layers (cs..ce-1) for `n_steps` Pass-0 tokens into dst_S[l] (for 0-ULP MTP B>=2 loop) */
+typedef struct {
+    q4_state_f16_t **dst_S;
+    const layer_weights_t *layers;
+    const q4_mtp_snaps_t *sn;
+    int cs, ce, n_steps;
+} la_replay_core_ctx_t;
+
+static void la_replay_core_worker(int tid, int nt, void *vctx) {
+    const la_replay_core_ctx_t *c = (const la_replay_core_ctx_t *)vctx;
+    const int n_steps = c->n_steps;
+    int la_layers[Q4_LAYERS], total_jobs = 0;
+    for (int l = c->cs; l < c->ce; l++) {
+        if (!c->layers[l].is_full_attn) la_layers[total_jobs++] = l;
+    }
+    int total_heads = total_jobs * Q4_LA_HV;
+    for (int job = tid; job < total_heads; job += nt) {
+        int l  = la_layers[job / Q4_LA_HV];
+        int hv = job % Q4_LA_HV;
+        int hk = hv >> 1;
+        const layer_weights_t *lw = &c->layers[l];
+        float A_exp = -expf(bf16_to_f32(lw->la_A_log[hv]));
+        float dt_b  = bf16_to_f32(lw->la_dt_bias[hv]);
+        float betas[Q4_MTP_MAX_SNAPS], decays[Q4_MTP_MAX_SNAPS];
+        for (int t = 0; t < n_steps; t++) {
+            betas[t]  = sigmoid_f(c->sn->la_replay_b[l][t][hv]);
+            decays[t] = expf(A_exp * softplus_f(c->sn->la_replay_a[l][t][hv] + dt_b));
+        }
+        const float *qkv_base = c->sn->la_replay_qkv[l];
+        const q4_state_f16_t *S_in  = c->sn->la_S_prev[l] + (size_t)hv * Q4_LA_DV * Q4_LA_DK;
+        q4_state_f16_t       *S_out = c->dst_S[l]         + (size_t)hv * Q4_LA_DV * Q4_LA_DK;
+        float row[Q4_LA_DK] __attribute__((aligned(64)));
+        for (int dv = 0; dv < Q4_LA_DV; dv++) {
+            const q4_state_f16_t *Sr_in  = S_in  + dv * Q4_LA_DK;
+            q4_state_f16_t       *Sr_out = S_out + dv * Q4_LA_DK;
+#if defined(__aarch64__)
+            for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                float16x8_t h8 = vld1q_f16(Sr_in + dk);
+                vst1q_f32(row + dk,     vcvt_f32_f16(vget_low_f16(h8)));
+                vst1q_f32(row + dk + 4, vcvt_f32_f16(vget_high_f16(h8)));
+            }
+#else
+            for (int dk = 0; dk < Q4_LA_DK; dk++) row[dk] = Sr_in[dk];
+#endif
+            for (int t = 0; t < n_steps; t++) {
+                const float *kh = qkv_base + (size_t)t * Q4_LA_QKV_DIM + 2048 + hk * Q4_LA_DK;
+                const float *vh = qkv_base + (size_t)t * Q4_LA_QKV_DIM + 4096 + hv * Q4_LA_DV;
+                float decay = decays[t], beta = betas[t];
+#if defined(__aarch64__)
+                float32x4_t vdec = vdupq_n_f32(decay), vmem0 = vdupq_n_f32(0.0f), vmem1 = vdupq_n_f32(0.0f);
+                for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                    float32x4_t s0 = vmulq_f32(vld1q_f32(row + dk),     vdec);
+                    float32x4_t s1 = vmulq_f32(vld1q_f32(row + dk + 4), vdec);
+                    vst1q_f32(row + dk, s0); vst1q_f32(row + dk + 4, s1);
+                    vmem0 = vfmaq_f32(vmem0, s0, vld1q_f32(kh + dk));
+                    vmem1 = vfmaq_f32(vmem1, s1, vld1q_f32(kh + dk + 4));
+                }
+                float kv_mem = vaddvq_f32(vaddq_f32(vmem0, vmem1));
+                float delta = (vh[dv] - kv_mem) * beta;
+                float32x4_t vdel = vdupq_n_f32(delta);
+                for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                    vst1q_f32(row + dk,     vfmaq_f32(vld1q_f32(row + dk),     vdel, vld1q_f32(kh + dk)));
+                    vst1q_f32(row + dk + 4, vfmaq_f32(vld1q_f32(row + dk + 4), vdel, vld1q_f32(kh + dk + 4)));
+                }
+#else
+                float kv_mem = 0.0f;
+                for (int dk = 0; dk < Q4_LA_DK; dk++) { row[dk] *= decay; kv_mem += row[dk] * kh[dk]; }
+                float delta = (vh[dv] - kv_mem) * beta;
+                for (int dk = 0; dk < Q4_LA_DK; dk++) row[dk] += delta * kh[dk];
+#endif
+            }
+#if defined(__aarch64__)
+            for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                vst1q_f16(Sr_out + dk, vcombine_f16(vcvt_f16_f32(vld1q_f32(row + dk)), vcvt_f16_f32(vld1q_f32(row + dk + 4))));
+            }
+#else
+            for (int dk = 0; dk < Q4_LA_DK; dk++) Sr_out[dk] = row[dk];
+#endif
+        }
+    }
 }
 
 /* Optional Vision Embedding Injection Descriptor (single image per turn, extensible) */
@@ -2602,6 +2686,248 @@ static void run_linear_attn_batch(q4_model_t *m, int l, const float *x_all, int 
     run_linear_attn_batch_ex(m, l, x_all, B, out_all, sn, 0);
 }
 
+/* Single-pass read-only causal DeltaNet worker for batched commit_p1 loop passes (B_act = 2..4):
+ * Reads sn->la_S_prev[l] ONCE into L1 registers, computes exact per-token causal readout for each
+ * active b in act_b[] without mutating S_prev/la_S/la_conv, advancing L1 row via Pass-0 replay! */
+typedef struct {
+    const layer_weights_t *lw;
+    const q4_mtp_snaps_t  *sn;
+    int l;
+    int B_act;
+    int act_b[4];
+    const float *conv_all;
+    const float *z_all;
+    const float *a_all;
+    const float *b_all;
+    float *y_norm_all;
+} deltanet_loop_p1_ctx_t;
+
+static void deltanet_loop_p1_batch_worker(int tid, int nt, void *vctx) {
+    const deltanet_loop_p1_ctx_t *c = (const deltanet_loop_p1_ctx_t *)vctx;
+    const layer_weights_t *lw = c->lw;
+    const int l = c->l, B_act = c->B_act;
+    const int max_b = c->act_b[B_act - 1];
+    const float *rep_qkv = c->sn->la_replay_qkv[l];
+
+    for (int hv = tid; hv < Q4_LA_HV; hv += nt) {
+        int hk = hv >> 1;
+        float A_exp = -expf(bf16_to_f32(lw->la_A_log[hv]));
+        float dt_b  = bf16_to_f32(lw->la_dt_bias[hv]);
+
+        float act_dec[4], act_bet[4];
+        for (int k = 0; k < B_act; k++) {
+            act_dec[k] = expf(A_exp * softplus_f(c->a_all[(size_t)k * Q4_LA_HV + hv] + dt_b));
+            act_bet[k] = sigmoid_f(c->b_all[(size_t)k * Q4_LA_HV + hv]);
+        }
+        float rep_dec[Q4_MTP_MAX_SNAPS], rep_bet[Q4_MTP_MAX_SNAPS];
+        for (int t = 0; t < max_b; t++) {
+            rep_dec[t] = expf(A_exp * softplus_f(c->sn->la_replay_a[l][t][hv] + dt_b));
+            rep_bet[t] = sigmoid_f(c->sn->la_replay_b[l][t][hv]);
+        }
+
+        const q4_state_f16_t *S_in = c->sn->la_S_prev[l] + (size_t)hv * Q4_LA_DV * Q4_LA_DK;
+        float row[Q4_LA_DK] __attribute__((aligned(64)));
+        float yh[4][Q4_LA_DV];
+        float ss[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (int dv = 0; dv < Q4_LA_DV; dv++) {
+            const q4_state_f16_t *Sr_in = S_in + dv * Q4_LA_DK;
+#if defined(__aarch64__)
+            for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                float16x8_t h8 = vld1q_f16(Sr_in + dk);
+                vst1q_f32(row + dk,     vcvt_f32_f16(vget_low_f16(h8)));
+                vst1q_f32(row + dk + 4, vcvt_f32_f16(vget_high_f16(h8)));
+            }
+#else
+            for (int dk = 0; dk < Q4_LA_DK; dk++) row[dk] = Sr_in[dk];
+#endif
+            int ki = 0;
+            for (int b = 0; b <= max_b; b++) {
+                if (ki < B_act && c->act_b[ki] == b) {
+                    const float *ck = c->conv_all + (size_t)ki * Q4_LA_QKV_DIM;
+                    const float *qh = ck + hk * Q4_LA_DK;
+                    const float *kh = ck + 2048 + hk * Q4_LA_DK;
+                    const float *vh = ck + 4096 + hv * Q4_LA_DV;
+                    float dec = act_dec[ki], bet = act_bet[ki];
+#if defined(__aarch64__)
+                    float32x4_t vdec = vdupq_n_f32(dec);
+                    float32x4_t vmem0 = vdupq_n_f32(0.0f), vmem1 = vdupq_n_f32(0.0f);
+                    float32x4_t vq0 = vdupq_n_f32(0.0f), vq1 = vdupq_n_f32(0.0f);
+                    float32x4_t vkq0 = vdupq_n_f32(0.0f), vkq1 = vdupq_n_f32(0.0f);
+                    for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                        float32x4_t s0 = vmulq_f32(vld1q_f32(row + dk),     vdec);
+                        float32x4_t s1 = vmulq_f32(vld1q_f32(row + dk + 4), vdec);
+                        float32x4_t k0 = vld1q_f32(kh + dk), k1 = vld1q_f32(kh + dk + 4);
+                        float32x4_t q0 = vld1q_f32(qh + dk), q1 = vld1q_f32(qh + dk + 4);
+                        vmem0 = vfmaq_f32(vmem0, s0, k0);
+                        vmem1 = vfmaq_f32(vmem1, s1, k1);
+                        vq0   = vfmaq_f32(vq0,   s0, q0);
+                        vq1   = vfmaq_f32(vq1,   s1, q1);
+                        vkq0  = vfmaq_f32(vkq0,  k0, q0);
+                        vkq1  = vfmaq_f32(vkq1,  k1, q1);
+                    }
+                    float kv_mem = vaddvq_f32(vaddq_f32(vmem0, vmem1));
+                    float delta  = (vh[dv] - kv_mem) * bet;
+                    float yv     = vaddvq_f32(vaddq_f32(vq0, vq1)) + delta * vaddvq_f32(vaddq_f32(vkq0, vkq1));
+#else
+                    float kv_mem = 0.0f, sq_dot = 0.0f, kq_dot = 0.0f;
+                    for (int dk = 0; dk < Q4_LA_DK; dk++) {
+                        float sd = row[dk] * dec;
+                        kv_mem += sd * kh[dk];
+                        sq_dot += sd * qh[dk];
+                        kq_dot += kh[dk] * qh[dk];
+                    }
+                    float delta = (vh[dv] - kv_mem) * bet;
+                    float yv = sq_dot + delta * kq_dot;
+#endif
+                    yh[ki][dv] = yv;
+                    ss[ki] += yv * yv;
+                    ki++;
+                }
+                if (b < max_b) {
+                    const float *rk = rep_qkv + (size_t)b * Q4_LA_QKV_DIM + 2048 + hk * Q4_LA_DK;
+                    const float *rv = rep_qkv + (size_t)b * Q4_LA_QKV_DIM + 4096 + hv * Q4_LA_DV;
+                    float rdec = rep_dec[b], rbet = rep_bet[b];
+#if defined(__aarch64__)
+                    float32x4_t vdec = vdupq_n_f32(rdec), vmem0 = vdupq_n_f32(0.0f), vmem1 = vdupq_n_f32(0.0f);
+                    for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                        float32x4_t s0 = vmulq_f32(vld1q_f32(row + dk),     vdec);
+                        float32x4_t s1 = vmulq_f32(vld1q_f32(row + dk + 4), vdec);
+                        vst1q_f32(row + dk, s0); vst1q_f32(row + dk + 4, s1);
+                        vmem0 = vfmaq_f32(vmem0, s0, vld1q_f32(rk + dk));
+                        vmem1 = vfmaq_f32(vmem1, s1, vld1q_f32(rk + dk + 4));
+                    }
+                    float kv_mem = vaddvq_f32(vaddq_f32(vmem0, vmem1));
+                    float delta  = (rv[dv] - kv_mem) * rbet;
+                    float32x4_t vdel = vdupq_n_f32(delta);
+                    for (int dk = 0; dk < Q4_LA_DK; dk += 8) {
+                        vst1q_f32(row + dk,     vfmaq_f32(vld1q_f32(row + dk),     vdel, vld1q_f32(rk + dk)));
+                        vst1q_f32(row + dk + 4, vfmaq_f32(vld1q_f32(row + dk + 4), vdel, vld1q_f32(rk + dk + 4)));
+                    }
+#else
+                    float kv_mem = 0.0f;
+                    for (int dk = 0; dk < Q4_LA_DK; dk++) { row[dk] *= rdec; kv_mem += row[dk] * rk[dk]; }
+                    float delta = (rv[dv] - kv_mem) * rbet;
+                    for (int dk = 0; dk < Q4_LA_DK; dk++) row[dk] += delta * rk[dk];
+#endif
+                }
+            }
+        }
+
+        for (int k = 0; k < B_act; k++) {
+            float inv_rms = 1.0f / sqrtf(ss[k] / (float)Q4_LA_DV + Q4_EPS);
+            float *yo = c->y_norm_all + (size_t)k * Q4_LA_Z_DIM + hv * Q4_LA_DV;
+            const float *zh = c->z_all + (size_t)k * Q4_LA_Z_DIM + hv * Q4_LA_DV;
+#if defined(__aarch64__)
+            float32x4_t vinv = vdupq_n_f32(inv_rms);
+            for (int dv = 0; dv < Q4_LA_DV; dv += 4) {
+                uint16x4_t bw = vld1_u16(lw->la_norm + dv);
+                float32x4_t wn = vreinterpretq_f32_u32(vshll_n_u16(bw, 16));
+                float32x4_t yv = vmulq_f32(vmulq_f32(vld1q_f32(yh[k] + dv), vinv), wn);
+                vst1q_f32(yo + dv, vmulq_f32(yv, fast_sigmoidq_f32(vld1q_f32(zh + dv))));
+            }
+#else
+            for (int dv = 0; dv < Q4_LA_DV; dv++) {
+                yo[dv] = (yh[k][dv] * inv_rms * bf16_to_f32(lw->la_norm[dv])) * sigmoid_f(zh[dv]);
+            }
+#endif
+        }
+    }
+}
+
+static void run_linear_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_all, int B_act,
+                                          const int *act_b, const q4_mtp_snaps_t *sn, float *out_all) {
+    const layer_weights_t *lw = &m->layers[l];
+    f2a_dec_scr_t *ds = ensure_dec_scratch();
+    float    *qkv_all    = ds->qkv;
+    float    *z_all      = ds->z;
+    float    *conv_all   = ds->conv;
+    float    *y_norm_all = ds->y_norm;
+    xq_cpu_t *xqs        = ds->xqs;
+    float a_all[4 * Q4_LA_HV], b_all[4 * Q4_LA_HV];
+
+    double tp0 = now_s();
+#ifdef __ANDROID__
+    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->la_qkv.w_va && lw->la_qkv.bits == 4) {
+        npu_submit_q4_gemm1(&m->npu, &lw->la_qkv, x_all, B_act);
+        quantize_x_batch(x_all, B_act, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_z, x_all, xqs, B_act, z_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_a, x_all, xqs, B_act, a_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_b, x_all, xqs, B_act, b_all);
+        npu_finish_q4_gemm1(&m->npu, Q4_LA_QKV_DIM, B_act, qkv_all);
+    } else
+#endif
+    {
+        quantize_x_batch_par(&m->pool, x_all, B_act, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_qkv, x_all, xqs, B_act, qkv_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_z,   x_all, xqs, B_act, z_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_a,   x_all, xqs, B_act, a_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_b,   x_all, xqs, B_act, b_all);
+    }
+    double tp1 = now_s();
+    m->p_la_proj_s += tp1 - tp0;
+
+    const uint16_t *cw = lw->la_conv;
+    const float q_scale = 1.0f / sqrtf((float)Q4_LA_DK);
+    for (int k = 0; k < B_act; k++) {
+        int b = act_b[k];
+        const float *cs_in = (b == 0) ? m->loop.pre_la_conv[l] : sn->la_conv[b - 1][l];
+        const float *qkv = qkv_all + (size_t)k * Q4_LA_QKV_DIM;
+        float *co = conv_all + (size_t)k * Q4_LA_QKV_DIM;
+#if defined(__aarch64__)
+        for (int c = 0; c < Q4_LA_QKV_DIM; c += 4) {
+            float r0 = bf16_to_f32(cw[(c+0)*4+0])*cs_in[0*Q4_LA_QKV_DIM+c+0] + bf16_to_f32(cw[(c+0)*4+1])*cs_in[1*Q4_LA_QKV_DIM+c+0]
+                     + bf16_to_f32(cw[(c+0)*4+2])*cs_in[2*Q4_LA_QKV_DIM+c+0] + bf16_to_f32(cw[(c+0)*4+3])*qkv[c+0];
+            float r1 = bf16_to_f32(cw[(c+1)*4+0])*cs_in[0*Q4_LA_QKV_DIM+c+1] + bf16_to_f32(cw[(c+1)*4+1])*cs_in[1*Q4_LA_QKV_DIM+c+1]
+                     + bf16_to_f32(cw[(c+1)*4+2])*cs_in[2*Q4_LA_QKV_DIM+c+1] + bf16_to_f32(cw[(c+1)*4+3])*qkv[c+1];
+            float r2 = bf16_to_f32(cw[(c+2)*4+0])*cs_in[0*Q4_LA_QKV_DIM+c+2] + bf16_to_f32(cw[(c+2)*4+1])*cs_in[1*Q4_LA_QKV_DIM+c+2]
+                     + bf16_to_f32(cw[(c+2)*4+2])*cs_in[2*Q4_LA_QKV_DIM+c+2] + bf16_to_f32(cw[(c+2)*4+3])*qkv[c+2];
+            float r3 = bf16_to_f32(cw[(c+3)*4+0])*cs_in[0*Q4_LA_QKV_DIM+c+3] + bf16_to_f32(cw[(c+3)*4+1])*cs_in[1*Q4_LA_QKV_DIM+c+3]
+                     + bf16_to_f32(cw[(c+3)*4+2])*cs_in[2*Q4_LA_QKV_DIM+c+3] + bf16_to_f32(cw[(c+3)*4+3])*qkv[c+3];
+            float tmp4[4] = { r0, r1, r2, r3 };
+            vst1q_f32(co + c, fast_siluq_f32(vld1q_f32(tmp4)));
+        }
+#else
+        for (int c = 0; c < Q4_LA_QKV_DIM; c++) {
+            float r = bf16_to_f32(cw[c * 4 + 0]) * cs_in[0 * Q4_LA_QKV_DIM + c]
+                    + bf16_to_f32(cw[c * 4 + 1]) * cs_in[1 * Q4_LA_QKV_DIM + c]
+                    + bf16_to_f32(cw[c * 4 + 2]) * cs_in[2 * Q4_LA_QKV_DIM + c]
+                    + bf16_to_f32(cw[c * 4 + 3]) * qkv[c];
+            co[c] = silu_f(r);
+        }
+#endif
+        for (int hk = 0; hk < Q4_LA_HK; hk++) {
+            la_l2norm_head(co + hk * Q4_LA_DK, co + 2048 + hk * Q4_LA_DK, q_scale);
+        }
+    }
+
+    deltanet_loop_p1_ctx_t dc;
+    dc.lw = lw; dc.sn = sn; dc.l = l; dc.B_act = B_act;
+    for (int k = 0; k < B_act; k++) dc.act_b[k] = act_b[k];
+    dc.conv_all = conv_all; dc.z_all = z_all; dc.a_all = a_all; dc.b_all = b_all; dc.y_norm_all = y_norm_all;
+    cpu_pool_run(&m->pool, deltanet_loop_p1_batch_worker, &dc);
+    double tp2 = now_s();
+    m->p_la_state_s += tp2 - tp1;
+
+#ifdef __ANDROID__
+    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->la_out.w_va && lw->la_out.bits == 4) {
+        if (m->npu_gemm_out) {
+            npu_submit_q4_gemm1(&m->npu, &lw->la_out, y_norm_all, B_act);
+            npu_finish_q4_gemm1(&m->npu, Q4_D, B_act, out_all);
+        } else {
+            npu_submit_gemv1(&m->npu, &lw->la_out, y_norm_all);
+            if (B_act == 2) qmat_gemv_cpu(&m->pool, &lw->la_out, y_norm_all + Q4_LA_Z_DIM, out_all + Q4_D);
+            else qmat_gemm_cpu(&m->pool, &lw->la_out, y_norm_all + Q4_LA_Z_DIM, B_act - 1, out_all + Q4_D);
+            npu_finish_gemv1(&m->npu, Q4_D, out_all);
+        }
+    } else
+#endif
+    {
+        qmat_gemm_cpu(&m->pool, &lw->la_out, y_norm_all, B_act, out_all);
+    }
+    m->p_la_proj_s += now_s() - tp2;
+}
+
 /* Adaptive GQA-Grouped Causal Multi-Token INT8 Paged Full Attention (with Native QSA Sparse 32K!)
  * Shares each contiguous K/V load across 2/4/8 Q heads while saturating all 8 Oryon cores! */
 typedef struct {
@@ -3540,6 +3866,7 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
                                 qsa_qk_all + (size_t)b * (Q4_QSA_HQ + 1) * Q4_QSA_HD + Q4_QSA_HQ * Q4_QSA_HD);
                 if (sn && b < sn->n_snaps) {
                     memcpy(sn->qsa_pending_k[b][fi], m->state.qsa_pending_k[fi], sizeof(m->state.qsa_pending_k[fi]));
+                    memcpy(sn->qsa_blk_pos3d[b][fi], m->state.qsa_blk_pos3d[fi], sizeof(m->state.qsa_blk_pos3d[fi]));
                 }
             }
         }
@@ -3573,6 +3900,7 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
                                 qsa_qk_all + (size_t)b * (Q4_QSA_HQ + 1) * Q4_QSA_HD + Q4_QSA_HQ * Q4_QSA_HD);
                 if (sn && b < sn->n_snaps) {
                     memcpy(sn->qsa_pending_k[b][fi], m->state.qsa_pending_k[fi], sizeof(m->state.qsa_pending_k[fi]));
+                    memcpy(sn->qsa_blk_pos3d[b][fi], m->state.qsa_blk_pos3d[fi], sizeof(m->state.qsa_blk_pos3d[fi]));
                 }
             }
         }
@@ -3628,6 +3956,120 @@ static void run_full_attn_batch_ex(q4_model_t *m, int l, const float *x_all, int
 static void run_full_attn_batch(q4_model_t *m, int l, const float *x_all, int B, int base_pos,
                                 float *out_all, q4_mtp_snaps_t *sn) {
     run_full_attn_batch_ex(m, l, x_all, B, base_pos, NULL, out_all, sn);
+}
+
+/* Batched Q/K/V/O projections + causally isolated commit_p1 Full-Attn/QSA readout for loop passes (B_act = 2..4) */
+static void run_full_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_all, int B_act,
+                                        int orig_pos, const int *act_b,
+                                        const float pre_qsa_pending[Q4_QSA_BLOCK][Q4_QSA_HD],
+                                        const int pre_qsa_pos3d[3],
+                                        const q4_mtp_snaps_t *sn,
+                                        const q4_loop_qsa_tok_snap_t p1_qsa_all[4][Q4LP_MAX_MIXERS],
+                                        int qi, float *out_all) {
+    const layer_weights_t *lw = &m->layers[l];
+    const int has_qsa = (lw->qsa_q_norm != NULL && lw->qsa_k_norm != NULL && lw->qsa_qk.w != NULL);
+    f2a_dec_scr_t *ds = ensure_dec_scratch();
+    float *qg_all     = ds->qg;
+    float *k_all      = ds->k;
+    float *v_all      = ds->v;
+    float *qsa_qk_all = has_qsa ? ds->qsa_qk : NULL;
+    xq_cpu_t *xqs     = ds->xqs;
+
+    double tf0 = now_s();
+#ifdef __ANDROID__
+    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->fa_q.w_va && lw->fa_q.bits == 4) {
+        npu_submit_q4_gemm1(&m->npu, &lw->fa_q, x_all, B_act);
+        quantize_x_batch(x_all, B_act, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_k, x_all, xqs, B_act, k_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_v, x_all, xqs, B_act, v_all);
+        if (has_qsa) qmat_gemm_cpu_preq(&m->pool, &lw->qsa_qk, x_all, xqs, B_act, qsa_qk_all);
+        npu_finish_q4_gemm1(&m->npu, Q4_FA_HQ * Q4_FA_HD * 2, B_act, qg_all);
+    } else
+#endif
+    {
+        quantize_x_batch_par(&m->pool, x_all, B_act, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_q, x_all, xqs, B_act, qg_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_k, x_all, xqs, B_act, k_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_v, x_all, xqs, B_act, v_all);
+        if (has_qsa) qmat_gemm_cpu_preq(&m->pool, &lw->qsa_qk, x_all, xqs, B_act, qsa_qk_all);
+    }
+    double tf1 = now_s();
+    m->p_fa_proj_s += tf1 - tf0;
+
+    float *q_all    = ds->q;
+    float *gate_all = ds->gate;
+    float *o_in_all = ds->o_in;
+    int fi = lw->fa_idx;
+    float k_tmp[Q4_FA_HD];
+    int32_t sel_blk[Q4_QSA_TOPK];
+
+    for (int k = 0; k < B_act; k++) {
+        int b = act_b[k];
+        int pos = orig_pos + b;
+        int pt = pos + m->state.rope_delta;
+        const float *qgb = qg_all + (size_t)k * Q4_FA_HQ * Q4_FA_HD * 2;
+        float *qk    = q_all    + (size_t)k * Q4_FA_HQ * Q4_FA_HD;
+        float *gatek = gate_all + (size_t)k * Q4_FA_HQ * Q4_FA_HD;
+        for (int h = 0; h < Q4_FA_HQ; h++) {
+            const float *src = qgb + h * 512;
+            float *qd = qk + (size_t)h * Q4_FA_HD;
+            rmsnorm_0centered(src, lw->fa_q_norm, Q4_FA_HD, Q4_FA_HD, qd);
+            apply_partial_rope_3d(qd, pt, pt, pt, m->state.rope_inv_freq);
+            memcpy(gatek + (size_t)h * Q4_FA_HD, src + Q4_FA_HD, Q4_FA_HD * sizeof(float));
+        }
+        kv_page_t *page = q4_kv_ensure_page(&m->state, fi, pos / Q4_KV_PAGE_TOKENS);
+        int off = pos % Q4_KV_PAGE_TOKENS;
+        const float *kb = k_all + (size_t)k * Q4_FA_HKV * Q4_FA_HD;
+        const float *vb = v_all + (size_t)k * Q4_FA_HKV * Q4_FA_HD;
+        for (int kv = 0; kv < Q4_FA_HKV; kv++) {
+            rmsnorm_0centered(kb + kv * Q4_FA_HD, lw->fa_k_norm, Q4_FA_HD, Q4_FA_HD, k_tmp);
+            apply_partial_rope_3d(k_tmp, pt, pt, pt, m->state.rope_inv_freq);
+            kv_store_k_asym_g64(page, kv, off, k_tmp);
+            kv_store_v_asym_g64(page, kv, off, vb + kv * Q4_FA_HD);
+        }
+        int32_t *sel_ptr = NULL;
+        if (has_qsa) {
+            if (b == 0) {
+                memcpy(m->state.qsa_pending_k[fi], pre_qsa_pending, sizeof(m->state.qsa_pending_k[fi]));
+                memcpy(m->state.qsa_blk_pos3d[fi], pre_qsa_pos3d, sizeof(m->state.qsa_blk_pos3d[fi]));
+            } else {
+                memcpy(m->state.qsa_pending_k[fi], sn->qsa_pending_k[b - 1][fi], sizeof(m->state.qsa_pending_k[fi]));
+                memcpy(m->state.qsa_blk_pos3d[fi], sn->qsa_blk_pos3d[b - 1][fi], sizeof(m->state.qsa_blk_pos3d[fi]));
+            }
+            const float *qsa_k = qsa_qk_all + (size_t)k * (Q4_QSA_HQ + 1) * Q4_QSA_HD;
+            qsa_push_key_3d(&m->state, lw, fi, pos, pt, pt, pt, qsa_k + Q4_QSA_HQ * Q4_QSA_HD);
+            if (((pos + 1) / Q4_QSA_BLOCK) > Q4_QSA_TOPK) {
+                qsa_batch_sel_ctx_t sc = { &m->state, lw, fi, pos, 1, NULL, qsa_k, sel_blk };
+                cpu_pool_run(&m->pool, qsa_batch_sel_worker, &sc);
+                sel_ptr = sel_blk;
+            }
+        }
+        fa_batch_ctx_t fc = { &m->state, fi, pos, 1, qk, gatek, sel_ptr,
+                              o_in_all + (size_t)k * Q4_FA_HQ * Q4_FA_HD };
+        cpu_pool_run(&m->pool, fa_batch_worker, &fc);
+        /* Immediately restore token b's clean Pass-0 KV/QSA slot before token b+1! */
+        q4_loop_qsa_snap_restore(&m->state, &p1_qsa_all[b][qi]);
+    }
+    double tf2 = now_s();
+    m->p_fa_attn_s += tf2 - tf1;
+
+#ifdef __ANDROID__
+    if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->fa_o.w_va && lw->fa_o.bits == 4) {
+        if (m->npu_gemm_out) {
+            npu_submit_q4_gemm1(&m->npu, &lw->fa_o, o_in_all, B_act);
+            npu_finish_q4_gemm1(&m->npu, Q4_D, B_act, out_all);
+        } else {
+            npu_submit_gemv1(&m->npu, &lw->fa_o, o_in_all);
+            if (B_act == 2) qmat_gemv_cpu(&m->pool, &lw->fa_o, o_in_all + Q4_FA_HQ * Q4_FA_HD, out_all + Q4_D);
+            else qmat_gemm_cpu(&m->pool, &lw->fa_o, o_in_all + Q4_FA_HQ * Q4_FA_HD, B_act - 1, out_all + Q4_D);
+            npu_finish_gemv1(&m->npu, Q4_D, out_all);
+        }
+    } else
+#endif
+    {
+        qmat_gemm_cpu(&m->pool, &lw->fa_o, o_in_all, B_act, out_all);
+    }
+    m->p_fa_proj_s += now_s() - tf2;
 }
 
 /* ---------------- Grouped-by-Expert Batched MoE (Prefill & MTP Verify) ---------------- */
@@ -3937,7 +4379,7 @@ static void spec_pure_io_worker(int tid, int nt, void *vctx) {
 static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int B) {
     g_spec_io.active = 0;
     int P = g_spec_p;
-    if (P <= 0 || l < 1 || B < 2 || B > 4 || !m->experts.key_to_slot) return;
+    if (P <= 0 || l < 1 || B < 1 || B > 4 || !m->experts.key_to_slot) return;
     if (P > Q4_SPEC_MAX) P = Q4_SPEC_MAX;
     ensure_batch_scratch();
 
@@ -3966,7 +4408,7 @@ static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int
     float lg_all[4 * Q4_N_EXPERTS];
     bf16_gemm_par(&m->pool, lw->mlp_gate, Q4_N_EXPERTS, Q4_D, x_proxy, B, lg_all);
 
-    /* Gate strictly to uncached experts ranked in top-10 of at least one token b -> zero UFS waste on warm layers! */
+    /* Gate strictly to uncached top-8 experts (cuts 9th-10th cold tail without starving 256-expert softmax!) */
     float cand_score[Q4_N_EXPERTS];
     memset(cand_score, 0, sizeof(cand_score));
     for (int b = 0; b < B; b++) {
@@ -3976,7 +4418,7 @@ static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int
         float se = 0.0f;
         for (int i = 0; i < Q4_N_EXPERTS; i++) { lg[i] = expf(lg[i] - ml); se += lg[i]; }
         float inv_se = 1.0f / se;
-        for (int k = 0; k < 10; k++) {
+        for (int k = 0; k < Q4_TOP_K; k++) {
             int best = -1; float bv = -1.0f;
             for (int i = 0; i < Q4_N_EXPERTS; i++) if (lg[i] > bv) { bv = lg[i]; best = i; }
             if (best < 0 || bv <= 0.0f) break;
@@ -4289,7 +4731,9 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
 
     for (int u = 0; u < n_uniq; u++) {
         int key = l * Q4_N_EXPERTS + uexps[u].exp_id;
-        ec_touch_freq(ec, key, uexps[u].n_toks);
+        if (ec_mark_seen_in_step(ec, l, uexps[u].exp_id)) {
+            ec_touch_freq(ec, key, uexps[u].n_toks);
+        }
         int slot = ec->key_to_slot[key];
         if (slot >= 0) {
             ec->hits += (uint64_t)uexps[u].n_toks;
@@ -4568,12 +5012,12 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
     int sh_on_npu = 0;
 
 #ifdef __ANDROID__
-    if (m->npu.enabled && ec->npu_backed && B >= 2 && B <= 4) {
+    if (m->npu.enabled && ec->npu_backed && B >= 1 && B <= 4) {
         /* F2a-1: Fold 4-bit g64 shared_expert as Expert #0 + ALL deduplicated Tier-1 HITs into ONE Q4_OP_MOE_Q4_BATCH! */
         q4_moe_batch_exp_t npu_exps[Q4_MOE_BATCH_MAX_EXP];
         slot_loc_t npu_locs[Q4_MOE_BATCH_MAX_EXP];
         uint8_t    npu_dirty[Q4_MOE_BATCH_MAX_EXP];
-        int        n_npu = 0, n_npu_pairs = 0;
+        int        n_npu = 0, n_npu_pairs = 0, n_dirty_tx = 0;
 
         if (lw->sh_exp_va != 0u && lw->sh_exp_gate.group_size == 64) {
             double ts_g0 = now_s();
@@ -4599,8 +5043,12 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
             if (uexps[u].is_miss) continue;
             const uniq_exp_t *ue = &uexps[u];
             int slot = ue->cache_slot;
+            uint8_t is_dirty = (slot >= 0 && ec->slot_dirty) ? ec->slot_dirty[slot] : 0;
+            /* Keep total dspqueue tx buffers (1 io_buf + n_dirty_tx) <= 32 (DSP rx_bufs[32] limit) */
             if (slot >= 0 && slot < ec->n_tier1 &&
-                n_npu < Q4_MOE_BATCH_MAX_EXP && n_npu_pairs + ue->n_toks <= Q4_MOE_BATCH_MAX_PAIRS) {
+                n_npu < Q4_MOE_BATCH_MAX_EXP &&
+                n_npu_pairs + ue->n_toks <= Q4_MOE_BATCH_MAX_PAIRS &&
+                n_dirty_tx + (int)is_dirty <= 31) {
                 q4_moe_batch_exp_t me;
                 me.exp_va   = ec->slots[slot].dsp_va;
                 me.tok_mask = 0u;
@@ -4612,8 +5060,11 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
                 }
                 npu_exps[n_npu]  = me;
                 npu_locs[n_npu]  = ec->slots[slot];
-                npu_dirty[n_npu] = ec->slot_dirty ? ec->slot_dirty[slot] : 0;
-                if (ec->slot_dirty) ec->slot_dirty[slot] = 0;
+                npu_dirty[n_npu] = is_dirty;
+                if (is_dirty) {
+                    ec->slot_dirty[slot] = 0;
+                    n_dirty_tx++;
+                }
                 n_npu++;
                 n_npu_pairs += ue->n_toks;
             } else {
@@ -4914,6 +5365,8 @@ static void q4_forward_batch_ex(q4_model_t *m, const int32_t *toks, int B,
         return;
     }
     m->has_top48 = 0;
+    ec_step_reset_seen(&m->experts);
+    memset(m->loop.last_batch_passes, 0, sizeof(m->loop.last_batch_passes));
 
     if (B <= 4) ple_prefetch_start_batch(m, toks, B);
 
@@ -4935,8 +5388,36 @@ static void q4_forward_batch_ex(q4_model_t *m, const int32_t *toks, int B,
         for (int s = 0; s < Q4_C; s++) memcpy(H_all + (size_t)b * Q4_CD + s * Q4_D, e, Q4_D * sizeof(float));
     }
 
+    const int use_loop_b = (m->loop.loaded && m->loop.mode != Q4_LOOP_OFF &&
+                            B >= 2 && B <= 4 && !has_vis && !pos3d && sn != NULL);
+    float loop_anchor[4 * Q4_CD];
+    float pre_qsa_pending[Q4LP_MAX_MIXERS][Q4_QSA_BLOCK][Q4_QSA_HD];
+    int   pre_qsa_pos3d[Q4LP_MAX_MIXERS][3];
+    int   core_qsa_fi[Q4LP_MAX_MIXERS];
+    int   n_core_qsa = 0;
+    if (use_loop_b) {
+        for (int l = m->loop.core_start; l < m->loop.core_end; l++) {
+            if (m->layers[l].is_full_attn && n_core_qsa < Q4LP_MAX_MIXERS) {
+                core_qsa_fi[n_core_qsa++] = m->layers[l].fa_idx;
+            }
+        }
+    }
+
     for (int l = 0; l < Q4_LAYERS; l++) {
         if (l == 1) run_ple_engram_batch(m, toks, B, H_all, sn);
+        if (use_loop_b && l == m->loop.core_start) {
+            memcpy(loop_anchor, H_all, (size_t)B * Q4_CD * sizeof(float));
+            for (int cl = m->loop.core_start; cl < m->loop.core_end; cl++) {
+                if (!m->layers[cl].is_full_attn) {
+                    memcpy(m->loop.pre_la_conv[cl], m->state.la_conv[cl], (size_t)3 * Q4_LA_QKV_DIM * sizeof(float));
+                }
+            }
+            for (int qi = 0; qi < n_core_qsa; qi++) {
+                int fi = core_qsa_fi[qi];
+                memcpy(pre_qsa_pending[qi], m->state.qsa_pending_k[fi], sizeof(pre_qsa_pending[qi]));
+                memcpy(pre_qsa_pos3d[qi], m->state.qsa_blk_pos3d[fi], sizeof(pre_qsa_pos3d[qi]));
+            }
+        }
 
         double td0 = now_s();
         double th0 = td0;
@@ -5002,6 +5483,247 @@ static void q4_forward_batch_ex(q4_model_t *m, const int32_t *toks, int B,
 #else
                 for (int d = 0; d < Q4_D; d++) Hs[d] += w * yb[d];
 #endif
+            }
+        }
+
+        /* 0-ULP Bit-Exact commit_p1 Core Extra Passes for MTP verify (B=2..4) at L27 exit! */
+        if (use_loop_b && l == m->loop.core_end - 1) {
+            q4_loop_t *lp = &m->loop;
+            const int cs = lp->core_start, ce = lp->core_end;
+            float syn1_b[4];
+            int need_extra[4] = {0, 0, 0, 0}, any_extra = 0;
+            for (int b = 0; b < B; b++) {
+                syn1_b[b] = q4_loop_syndrome_l27(H_all + (size_t)b * Q4_CD, lp->hc_count, lp->hidden_size);
+                need_extra[b] = (lp->mode == Q4_LOOP_AUTO) ? (syn1_b[b] > lp->tau_p1) : 1;
+                if (need_extra[b]) any_extra = 1;
+            }
+            if (!any_extra) {
+                for (int b = 0; b < B; b++) {
+                    lp->last_batch_passes[b] = 1;
+                    if (m->loop_syn_log) {
+                        fprintf(stderr, "  [LOOP pos=%d] T=1 syn1=%.6f syn2=-1.000000\n",
+                                m->state.pos + b, syn1_b[b]);
+                    }
+                }
+            } else {
+                const int orig_pos = m->state.pos;
+                const int max_passes = (lp->mode == Q4_LOOP_T2) ? 2 : lp->num_passes;
+                q4_loop_qsa_tok_snap_t p1_qsa_all[4][Q4LP_MAX_MIXERS];
+                float p1_qsa_pending_end[Q4LP_MAX_MIXERS][Q4_QSA_BLOCK][Q4_QSA_HD];
+                int   p1_qsa_pos3d_end[Q4LP_MAX_MIXERS][3];
+                for (int b = 0; b < B; b++) {
+                    for (int qi = 0; qi < n_core_qsa; qi++) {
+                        q4_loop_qsa_snap_save(&m->state, core_qsa_fi[qi], orig_pos + b, &p1_qsa_all[b][qi]);
+                    }
+                }
+                for (int qi = 0; qi < n_core_qsa; qi++) {
+                    int fi = core_qsa_fi[qi];
+                    memcpy(p1_qsa_pending_end[qi], m->state.qsa_pending_k[fi], sizeof(p1_qsa_pending_end[qi]));
+                    memcpy(p1_qsa_pos3d_end[qi], m->state.qsa_blk_pos3d[fi], sizeof(p1_qsa_pos3d_end[qi]));
+                }
+
+                /* Batched commit_p1 Core Extra Passes (B_act >= 2 uses full NPU GEMM/MoE-batch + x_proxy UFS prefetch!) */
+                float s_0_all[4 * Q4_CD], s_prev_all[4 * Q4_CD], H_act[4 * Q4_CD];
+                memcpy(s_0_all, H_all, (size_t)B * Q4_CD * sizeof(float));
+                memcpy(s_prev_all, H_all, (size_t)B * Q4_CD * sizeof(float));
+
+                int act_b[4], n_act = 0;
+                for (int b = 0; b < B; b++) {
+                    if (!need_extra[b]) {
+                        lp->last_batch_passes[b] = 1;
+                        if (m->loop_syn_log) {
+                            fprintf(stderr, "  [LOOP pos=%d] T=1 syn1=%.6f syn2=-1.000000\n",
+                                    orig_pos + b, syn1_b[b]);
+                        }
+                    } else {
+                        act_b[n_act++] = b;
+                    }
+                }
+
+                int replayed_b = -1;
+                float syn2_b[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+                int cl_to_qi[Q4_LAYERS];
+                for (int i = 0; i < Q4_LAYERS; i++) cl_to_qi[i] = -1;
+                for (int qi = 0; qi < n_core_qsa; qi++) {
+                    for (int cl = cs; cl < ce; cl++) {
+                        if (m->layers[cl].is_full_attn && m->layers[cl].fa_idx == core_qsa_fi[qi]) {
+                            cl_to_qi[cl] = qi;
+                        }
+                    }
+                }
+
+                for (int p = 1; p < max_passes && n_act > 0; p++) {
+                    if (n_act == 1) {
+                        int b = act_b[0];
+                        float *Hb = H_all + (size_t)b * Q4_CD;
+                        const float *anc_b = loop_anchor + (size_t)b * Q4_CD;
+                        float *sp_b = s_prev_all + (size_t)b * Q4_CD;
+                        if (b > 0 && replayed_b != b) {
+                            la_replay_core_ctx_t rc = { lp->pre_la_S, m->layers, sn, cs, ce, b };
+                            cpu_pool_run(&m->pool, la_replay_core_worker, &rc);
+                            replayed_b = b;
+                        }
+                        m->state.pos = orig_pos + b;
+                        for (int qi = 0; qi < n_core_qsa; qi++) {
+                            int fi = core_qsa_fi[qi];
+                            if (b == 0) {
+                                memcpy(m->state.qsa_pending_k[fi], pre_qsa_pending[qi], sizeof(pre_qsa_pending[qi]));
+                                memcpy(m->state.qsa_blk_pos3d[fi], pre_qsa_pos3d[qi], sizeof(pre_qsa_pos3d[qi]));
+                            } else {
+                                memcpy(m->state.qsa_pending_k[fi], sn->qsa_pending_k[b - 1][fi], sizeof(m->state.qsa_pending_k[fi]));
+                                memcpy(m->state.qsa_blk_pos3d[fi], sn->qsa_blk_pos3d[b - 1][fi], sizeof(m->state.qsa_blk_pos3d[fi]));
+                            }
+                        }
+                        double ts0 = now_s();
+                        q4_loop_workspace_entry(&m->pool, lp, p, anc_b, sp_b, Hb);
+                        lp->stat_sidecar_s += now_s() - ts0;
+                        float tmp_Hn[Q4_CD], tmp_x[Q4_D], tmp_y[Q4_D], tmp_inj[Q4_C];
+                        for (int cl = cs; cl < ce; cl++) {
+                            if (lp->layer_to_mixer[cl] >= 0) {
+                                double tm0 = now_s();
+                                q4_loop_mixer(&m->pool, lp, p, cl, Hb, sp_b);
+                                lp->stat_sidecar_s += now_s() - tm0;
+                            }
+                            const float *cv_b = (b == 0) ? lp->pre_la_conv[cl] : sn->la_conv[b - 1][cl];
+                            const q4_state_f16_t *S_b = (b == 0) ? sn->la_S_prev[cl] : lp->pre_la_S[cl];
+                            q4_run_layer_tok_ex(m, cl, Hb, tmp_Hn, tmp_x, tmp_y, tmp_inj, 2, cv_b, S_b);
+                        }
+                        for (int qi = 0; qi < n_core_qsa; qi++) {
+                            q4_loop_qsa_snap_restore(&m->state, &p1_qsa_all[b][qi]);
+                        }
+                        memcpy(sp_b, Hb, Q4_CD * sizeof(float));
+                    } else {
+                        /* n_act >= 2: Full Batched NPU + Deduplicated MoE + x_proxy Speculative UFS Prefetch! */
+                        for (int k = 0; k < n_act; k++) {
+                            int b = act_b[k];
+                            double ts0 = now_s();
+                            q4_loop_workspace_entry(&m->pool, lp, p,
+                                                    loop_anchor + (size_t)b * Q4_CD,
+                                                    s_prev_all + (size_t)b * Q4_CD,
+                                                    H_act + (size_t)k * Q4_CD);
+                            lp->stat_sidecar_s += now_s() - ts0;
+                        }
+                        for (int cl = cs; cl < ce; cl++) {
+                            if (lp->layer_to_mixer[cl] >= 0) {
+                                double tm0 = now_s();
+                                for (int k = 0; k < n_act; k++) {
+                                    q4_loop_mixer(&m->pool, lp, p, cl,
+                                                  H_act + (size_t)k * Q4_CD,
+                                                  s_prev_all + (size_t)act_b[k] * Q4_CD);
+                                }
+                                lp->stat_sidecar_s += now_s() - tm0;
+                            }
+                            double td0 = now_s();
+                            double th0 = td0;
+#ifdef __ANDROID__
+                            if (g_spec_p > 0 && m->npu.enabled && m->npu.dense_npu &&
+                                m->layers[cl].attn_hc.down.w_va && m->layers[cl].attn_hc.down.bits == 4 &&
+                                m->layers[cl].attn_hc.up.w_va && m->layers[cl].attn_hc.up.bits == 4 &&
+                                m->layers[cl].attn_hc.inject.w_va) {
+                                for (int k = 0; k < n_act; k++) {
+                                    rmsnorm_0centered(H_act + (size_t)k * Q4_CD, m->layers[cl].attn_hc.hc_norm,
+                                                      Q4_CD, Q4_D, Hn_all + (size_t)k * Q4_CD);
+                                }
+                                npu_submit_hc_collapse_batch(&m->npu, &m->layers[cl].attn_hc, Hn_all, n_act, 1);
+                                x_proxy_prefetch_start(m, cl, H_act, n_act);
+                                npu_finish_hc_collapse_batch(&m->npu, n_act, x_in_all, inj_all);
+                            } else
+#endif
+                            {
+                                hc_collapse_batch(m, &m->layers[cl].attn_hc, H_act, n_act, Hn_all, x_in_all, inj_all);
+                                if (g_spec_p > 0) x_proxy_prefetch_start(m, cl, H_act, n_act);
+                            }
+                            m->p_hc_s += now_s() - th0;
+
+                            if (!m->layers[cl].is_full_attn) {
+                                run_linear_attn_batch_loop_p1(m, cl, x_in_all, n_act, act_b, sn, y_sub);
+                            } else {
+                                int qi = cl_to_qi[cl];
+                                run_full_attn_batch_loop_p1(m, cl, x_in_all, n_act, orig_pos, act_b,
+                                                            pre_qsa_pending[qi], pre_qsa_pos3d[qi],
+                                                            sn, p1_qsa_all, qi, y_sub);
+                            }
+                            for (int k = 0; k < n_act; k++) {
+                                float *Hk = H_act + (size_t)k * Q4_CD;
+                                const float *yk = y_sub + (size_t)k * Q4_D;
+                                for (int s = 0; s < Q4_C; s++) {
+                                    float w = inj_all[k * Q4_C + s];
+                                    float *Hs = Hk + s * Q4_D;
+#if defined(__aarch64__)
+                                    float32x4_t vw = vdupq_n_f32(w);
+                                    for (int d = 0; d < Q4_D; d += 8) {
+                                        vst1q_f32(Hs + d,     vfmaq_f32(vld1q_f32(Hs + d),     vw, vld1q_f32(yk + d)));
+                                        vst1q_f32(Hs + d + 4, vfmaq_f32(vld1q_f32(Hs + d + 4), vw, vld1q_f32(yk + d + 4)));
+                                    }
+#else
+                                    for (int d = 0; d < Q4_D; d++) Hs[d] += w * yk[d];
+#endif
+                                }
+                            }
+                            th0 = now_s();
+                            hc_collapse_batch(m, &m->layers[cl].mlp_hc, H_act, n_act, Hn_all, x_in_all, inj_all);
+                            m->p_hc_s += now_s() - th0;
+                            m->dense_compute_s += now_s() - td0;
+
+                            run_moe_mlp_batch(m, cl, x_in_all, n_act, y_sub);
+
+                            for (int k = 0; k < n_act; k++) {
+                                float *Hk = H_act + (size_t)k * Q4_CD;
+                                const float *yk = y_sub + (size_t)k * Q4_D;
+                                for (int s = 0; s < Q4_C; s++) {
+                                    float w = inj_all[k * Q4_C + s];
+                                    float *Hs = Hk + s * Q4_D;
+#if defined(__aarch64__)
+                                    float32x4_t vw = vdupq_n_f32(w);
+                                    for (int d = 0; d < Q4_D; d += 8) {
+                                        vst1q_f32(Hs + d,     vfmaq_f32(vld1q_f32(Hs + d),     vw, vld1q_f32(yk + d)));
+                                        vst1q_f32(Hs + d + 4, vfmaq_f32(vld1q_f32(Hs + d + 4), vw, vld1q_f32(yk + d + 4)));
+                                    }
+#else
+                                    for (int d = 0; d < Q4_D; d++) Hs[d] += w * yk[d];
+#endif
+                                }
+                            }
+                        }
+                        for (int k = 0; k < n_act; k++) {
+                            int b = act_b[k];
+                            memcpy(H_all + (size_t)b * Q4_CD, H_act + (size_t)k * Q4_CD, Q4_CD * sizeof(float));
+                            memcpy(s_prev_all + (size_t)b * Q4_CD, H_act + (size_t)k * Q4_CD, Q4_CD * sizeof(float));
+                        }
+                    }
+
+                    /* Per-token early exit after Pass 1 (or finalize on last pass) */
+                    int next_act[4], n_next = 0;
+                    for (int k = 0; k < n_act; k++) {
+                        int b = act_b[k];
+                        float *Hb = H_all + (size_t)b * Q4_CD;
+                        int done_tok = (p == max_passes - 1);
+                        if (lp->mode == Q4_LOOP_AUTO && p == 1) {
+                            syn2_b[b] = q4_loop_syndrome_l27(Hb, lp->hc_count, lp->hidden_size);
+                            if (syn2_b[b] <= lp->tau_p2) done_tok = 1;
+                        }
+                        if (done_tok) {
+                            if (lp->loop_cd_omega > 0.0f) {
+                                q4_loop_apply_cd(lp, Hb, s_0_all + (size_t)b * Q4_CD, lp->loop_cd_omega);
+                            }
+                            lp->last_batch_passes[b] = (uint8_t)(p + 1);
+                            if (m->loop_syn_log) {
+                                fprintf(stderr, "  [LOOP pos=%d] T=%d syn1=%.6f syn2=%.6f\n",
+                                        orig_pos + b, p + 1, syn1_b[b], syn2_b[b]);
+                            }
+                        } else {
+                            next_act[n_next++] = b;
+                        }
+                    }
+                    n_act = n_next;
+                    for (int k = 0; k < n_act; k++) act_b[k] = next_act[k];
+                }
+                m->state.pos = orig_pos;
+                for (int qi = 0; qi < n_core_qsa; qi++) {
+                    int fi = core_qsa_fi[qi];
+                    memcpy(m->state.qsa_pending_k[fi], p1_qsa_pending_end[qi], sizeof(p1_qsa_pending_end[qi]));
+                    memcpy(m->state.qsa_blk_pos3d[fi], p1_qsa_pos3d_end[qi], sizeof(p1_qsa_pos3d_end[qi]));
+                }
             }
         }
     }
@@ -5923,6 +6645,46 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
                                             q4_prefill_progress_fn progress_cb, void *progress_ud) {
     int n_tail = (tail_H_out && tail_cap > 0) ? ((n_ids < tail_cap) ? n_ids : tail_cap) : 0;
     int tail_start = n_ids - n_tail;
+
+    /* Prompt-Split (W=1) / Tail-Split (W>1) / Uniform (W=0) hook for commit_p1 Looped mode:
+     * keeps fast 58.56 tok/s macro-batch prefill intact on the prefix and runs trailing text
+     * tokens through the exact single-token looped path! */
+    if (m->loop.loaded && m->loop.mode != Q4_LOOP_OFF && n_ids > 0) {
+        int vis_end = 0;
+        for (int v = 0; v < n_vis; v++) {
+            if (vis_arr && vis_arr[v].emb && vis_arr[v].n_vis > 0) {
+                int ve = vis_arr[v].start_idx + vis_arr[v].n_vis;
+                if (ve > vis_end) vis_end = ve;
+            }
+        }
+        int max_text_tail = n_ids - vis_end;
+        int n_loop_tail = (m->loop.prompt_tail_w <= 0) ? max_text_tail : m->loop.prompt_tail_w;
+        if (n_loop_tail > max_text_tail) n_loop_tail = max_text_tail;
+        if (n_loop_tail < 0) n_loop_tail = 0;
+        if (n_loop_tail > 0) {
+            int n_fast = n_ids - n_loop_tail;
+            q4_loop_mode_t saved_mode = m->loop.mode;
+            if (n_fast > 0) {
+                m->loop.mode = Q4_LOOP_OFF;
+                int fast_tail_n = (tail_H_out && n_fast > tail_start) ? (n_fast - tail_start) : 0;
+                q4_prefill_chunked_vis_multi_ex(
+                    m, ids, n_fast, vis_arr, n_vis, NULL,
+                    fast_tail_n > 0 ? tail_H_out : NULL, fast_tail_n,
+                    abort_flag, progress_cb, progress_ud);
+                m->loop.mode = saved_mode;
+            }
+            for (int i = n_fast; i < n_ids; i++) {
+                if (abort_flag && atomic_load(abort_flag)) break;
+                float *h_dst = (tail_H_out && i >= tail_start) ? (tail_H_out + (size_t)(i - tail_start) * Q4_CD) : NULL;
+                float *lg_dst = (i == n_ids - 1) ? last_logits : NULL;
+                q4_forward_token_h(m, ids[i], lg_dst, h_dst, 0);
+            }
+            if (progress_cb && !(abort_flag && atomic_load(abort_flag))) {
+                progress_cb(n_ids, n_ids, progress_ud);
+            }
+            return;
+        }
+    }
     int (*pos3d)[3] = NULL;
     int delta_add = 0;
     int has_vis = q4_vis_has_any(vis_arr, n_vis);

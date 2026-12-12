@@ -34,13 +34,15 @@ public final class HexaClient {
         public final boolean standaloneNpu;
         public final boolean qsaActive;
         public final boolean visionReady;
+        public final boolean loopAvailable;
+        public final String loopMode;
         public final String stateId;
 
         public Status(boolean reachable, boolean loaded, boolean loading, boolean busy,
                       String mode, double tokS, int pos, int maxSeq, double cacheHit,
                       long memAvailMb, boolean mtp, double mtpAccept,
                       boolean npuReady, boolean standaloneNpu, boolean qsaActive,
-                      boolean visionReady, String stateId) {
+                      boolean visionReady, boolean loopAvailable, String loopMode, String stateId) {
             this.reachable = reachable;
             this.loaded = loaded;
             this.loading = loading;
@@ -57,12 +59,14 @@ public final class HexaClient {
             this.standaloneNpu = standaloneNpu;
             this.qsaActive = qsaActive;
             this.visionReady = visionReady;
+            this.loopAvailable = loopAvailable;
+            this.loopMode = (loopMode != null && !loopMode.isEmpty()) ? loopMode : "off";
             this.stateId = stateId != null ? stateId : "";
         }
 
         public static Status offline() {
             return new Status(false, false, false, false, "4bit", 0, 0, 131072, 0, 0,
-                true, 0, false, false, false, false, "");
+                true, 0, false, false, false, false, false, "off", "");
         }
     }
 
@@ -73,6 +77,7 @@ public final class HexaClient {
         void onText(String chunk);
         void onToolCallChunk(String chunk);
         void onToolCallEnd();
+        default void onLoopMeta(String loopMode, double loopTAvg) {}
         void onDone(int tokens, double tokS, int pos, long memAvailMb);
         void onError(String message);
     }
@@ -104,6 +109,8 @@ public final class HexaClient {
                 j.optBoolean("standalone_npu", false),
                 j.optBoolean("qsa_active", false),
                 j.optBoolean("vision_ready", false),
+                j.optBoolean("loop_available", false),
+                j.optString("loop_mode", "off"),
                 j.optString("state_id", "")
             );
         } catch (Exception e) {
@@ -259,6 +266,11 @@ public final class HexaClient {
                     }
                     if (ev.optBoolean("done", false)) {
                         gotDone = true;
+                        double ltAvg = ev.optDouble("loop_t_avg", 0.0);
+                        String lMode = ev.optString("loop_mode", "off");
+                        if (ltAvg > 1.01) {
+                            listener.onLoopMeta(lMode, ltAvg);
+                        }
                         listener.onDone(
                             ev.optInt("tokens", 0),
                             ev.optDouble("tok_s", 0.0),
