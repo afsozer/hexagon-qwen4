@@ -180,20 +180,41 @@ def pack_engram(st: SafetensorsReader, out_path: Path):
         return
     t0 = time.time()
     print(f"[engram] Packing 128 shards x {rows_per_shard} rows x 80 B ({expected_sz/1e9:.3f} GB) -> {out_path}...")
-    import numpy as np
-    with open(out_path, "wb") as f:
+    c_candidates = [
+        os.environ.get("PACK_ENGRAM_BIN", ""),
+        str(REPO_ROOT / "build" / "pack_engram_fast"),
+        str(REPO_ROOT / "scripts" / "pack_engram_fast"),
+        str(REPO_ROOT / "pack_engram_fast"),
+    ]
+    c_bin = next((p for p in c_candidates if p and os.path.isfile(p) and os.access(p, os.X_OK)), None)
+    if c_bin:
+        import subprocess
+        lines = []
         for sh in range(128):
             pref = f"language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.{sh}"
-            w = np.frombuffer(st.read_bytes(f"{pref}.weight"), dtype=np.uint8).reshape(rows_per_shard, 64)
-            s = np.frombuffer(st.read_bytes(f"{pref}.scales"), dtype=np.uint8).reshape(rows_per_shard, 8)
-            b = np.frombuffer(st.read_bytes(f"{pref}.biases"), dtype=np.uint8).reshape(rows_per_shard, 8)
-            out = np.empty((rows_per_shard, 80), dtype=np.uint8)
-            out[:, :64] = w
-            out[:, 64:72] = s
-            out[:, 72:80] = b
-            f.write(out.tobytes())
-            if (sh + 1) % 32 == 0 or sh == 0:
-                print(f"  shard {sh+1}/128 ({time.time()-t0:.1f}s)")
+            wp, wds, w0, w1, _, _ = st.index[f"{pref}.weight"]
+            sp, sds, s0, s1, _, _ = st.index[f"{pref}.scales"]
+            bp, bds, b0, b1, _, _ = st.index[f"{pref}.biases"]
+            assert (w1 - w0) == rows_per_shard * 64
+            assert (s1 - s0) == rows_per_shard * 8
+            assert (b1 - b0) == rows_per_shard * 8
+            lines.append(f"{wp}\t{wds + w0}\t{sp}\t{sds + s0}\t{bp}\t{bds + b0}\n")
+        subprocess.run([c_bin, str(out_path)], input="".join(lines).encode("utf-8"), check=True)
+    else:
+        import numpy as np
+        with open(out_path, "wb") as f:
+            for sh in range(128):
+                pref = f"language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.{sh}"
+                w = np.frombuffer(st.read_bytes(f"{pref}.weight"), dtype=np.uint8).reshape(rows_per_shard, 64)
+                s = np.frombuffer(st.read_bytes(f"{pref}.scales"), dtype=np.uint8).reshape(rows_per_shard, 8)
+                b = np.frombuffer(st.read_bytes(f"{pref}.biases"), dtype=np.uint8).reshape(rows_per_shard, 8)
+                out = np.empty((rows_per_shard, 80), dtype=np.uint8)
+                out[:, :64] = w
+                out[:, 64:72] = s
+                out[:, 72:80] = b
+                f.write(out.tobytes())
+                if (sh + 1) % 32 == 0 or sh == 0:
+                    print(f"  shard {sh+1}/128 ({time.time()-t0:.1f}s)")
     assert out_path.stat().st_size == expected_sz
     print(f"[engram] Done in {time.time()-t0:.1f}s ({expected_sz/1e9:.3f} GB)")
 

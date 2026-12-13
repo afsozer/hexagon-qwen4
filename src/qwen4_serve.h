@@ -467,7 +467,7 @@ static void q4_state_reset(q4_state_t *st, const layer_weights_t *layers) {
 
 static void q4_model_free(q4_model_t *m) {
     io_pool_destroy();
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     npu_shutdown(&m->npu);
 #endif
     cpu_pool_destroy(&m->pool);
@@ -1962,7 +1962,7 @@ static void *client_thread(void *arg) {
         double mtp_acc = (loaded && g_srv.mtp.total_drafts > 0)
             ? (100.0 * (double)g_srv.mtp.total_accepted / (double)g_srv.mtp.total_drafts) : 0.0;
         int npu_ready = 0;
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
         npu_ready = (loaded && g_srv.model.npu.enabled);
 #endif
         int qsa_active = (pos >= (Q4_QSA_TOPK * Q4_QSA_BLOCK + Q4_QSA_BLOCK));
@@ -1981,7 +1981,7 @@ static void *client_thread(void *arg) {
         double spec_hit_rate = (loaded && g_srv.model.spec_launched > 0)
             ? (100.0 * (double)g_srv.model.spec_hits / (double)g_srv.model.spec_launched) : 0.0;
         char adp_str[48] = "";
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
         if (loaded) {
             snprintf(adp_str, sizeof(adp_str), "%.0f/%.0f/%.0f/%.0f",
                      g_adapt_hc_inj.pct, g_adapt_hc_no.pct, g_adapt_la_qkv.pct, g_adapt_faq_c1.pct);

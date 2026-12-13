@@ -22,13 +22,17 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(Q4_LINUX_NPU)
+#define Q4_HAS_HEXAGON_NPU 1
+#endif
+
+#if defined(__linux__)
 #include <limits.h>
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #endif
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
 #include <dlfcn.h>
 #include "q4_npu_cmd.h"
 #ifdef HEXA_JNI_LIB
@@ -145,7 +149,7 @@ static double now_s(void) {
 }
 
 static long get_mem_avail_mb(void) {
-#ifdef __ANDROID__
+#if defined(__linux__)
     FILE *f = fopen("/proc/meminfo", "r");
     if (!f) return 4096;
     char line[128];
@@ -187,7 +191,7 @@ static inline void cpu_relax(void) {
 }
 
 static inline void futex_wait_u32(_Atomic uint32_t *addr, uint32_t expected) {
-#ifdef __ANDROID__
+#if defined(__linux__)
     syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
 #else
     (void)addr; (void)expected;
@@ -196,7 +200,7 @@ static inline void futex_wait_u32(_Atomic uint32_t *addr, uint32_t expected) {
 }
 
 static inline void futex_wake_all(_Atomic uint32_t *addr) {
-#ifdef __ANDROID__
+#if defined(__linux__)
     syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
 #else
     (void)addr;
@@ -274,8 +278,8 @@ static void cpu_pool_destroy(cpu_pool_t *p) {
     for (int t = 1; t < p->nt; t++) pthread_join(p->th[t], NULL);
 }
 
-/* ---------------- Hexagon v79 NPU v2.1 Context (Android Only) ---------------- */
-#ifdef __ANDROID__
+/* ---------------- Hexagon NPU v2.1 Context (Android & Linux aarch64, Linux port by @mingyeye MIT) ---------------- */
+#ifdef Q4_HAS_HEXAGON_NPU
 #define CDSP_DOMAIN_ID 3
 #define DSPRPC_CONTROL_UNSIGNED_MODULE 2
 #define NPU_MAX_CHUNKS 32
@@ -400,22 +404,38 @@ static void npu_flush_chunk_to_dsp(npu_ctx_t *npu, const npu_chunk_t *c) {
     npu_dq_call(npu, &cmd, &b, 1);
 }
 
+#ifdef __ANDROID__
 static char g_npu_skel_dir[512] = "/data/local/tmp";
+#else
+static char g_npu_skel_dir[512] = "";
+#endif
 
 static int npu_init(npu_ctx_t *npu, const char *skel_dir) {
     memset(npu, 0, sizeof(*npu));
     if (skel_dir && skel_dir[0]) {
         char envbuf[1024];
+#ifdef __ANDROID__
         snprintf(envbuf, sizeof(envbuf), "%s;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp", skel_dir);
+#else
+        const char *old_adsp = getenv("ADSP_LIBRARY_PATH");
+        if (old_adsp && old_adsp[0])
+            snprintf(envbuf, sizeof(envbuf), "%s;%s", skel_dir, old_adsp);
+        else
+            snprintf(envbuf, sizeof(envbuf), "%s", skel_dir);
+#endif
         setenv("ADSP_LIBRARY_PATH", envbuf, 1);
         setenv("DSP_LIBRARY_PATH", envbuf, 1);
     }
 #ifdef HEXA_JNI_LIB
     npu->lib = dlopen("libcdsprpc.so", RTLD_NOW);
     if (!npu->lib) npu->lib = dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW);
-#else
+#elif defined(__ANDROID__)
     npu->lib = dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW);
     if (!npu->lib) npu->lib = dlopen("libcdsprpc.so", RTLD_NOW);
+#else
+    npu->lib = dlopen("libcdsprpc.so.1", RTLD_NOW);
+    if (!npu->lib) npu->lib = dlopen("libcdsprpc.so", RTLD_NOW);
+    if (!npu->lib) npu->lib = dlopen("/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1", RTLD_NOW);
 #endif
     if (!npu->lib) { HEXA_LOG("NPU dlopen failed: %s", dlerror()); return -1; }
     int (*sess_ctrl)(uint32_t, void *, uint32_t) = dlsym(npu->lib, "remote_session_control");
@@ -673,7 +693,7 @@ static inline void repack_q6p_row(const uint32_t *src_row, uint32_t *dst_row) {
     }
 }
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
 static int load_lm_permutation(dense_file_t *df, const char *dir) {
     int32_t *short_ids = NULL;
     uint32_t v_short = 0;
@@ -1167,6 +1187,7 @@ typedef struct {
     uint32_t chunk_off;
 } slot_loc_t;
 
+#define Q4_MAX_T2_CHUNKS 96 /* up to 6 GiB elastic Tier-2 Host-RAM chunks (64 MiB each) */
 typedef struct {
     int fd_direct;
     int fd_normal;
@@ -1175,8 +1196,8 @@ typedef struct {
     int n_slots;
     int n_tier1;           /* 0..n_tier1-1 = Tier-1 rpcmem (NPU); n_tier1..n_slots-1 = Tier-2 Host-RAM (CPU) */
     int max_slots_cap;     /* allocated capacity of slots/slot_key/slot_lru/slot_dirty */
-    uint8_t *t2_chunks[32];/* 64 MiB 4KB-aligned elastic Host-RAM chunks (shrinkable via plain free()!) */
-    int t2_chunk_slots[32];
+    uint8_t *t2_chunks[Q4_MAX_T2_CHUNKS];/* 64 MiB 4KB-aligned elastic Host-RAM chunks (shrinkable via plain free()!) */
+    int t2_chunk_slots[Q4_MAX_T2_CHUNKS];
     int n_t2_chunks;
     int32_t *slot_key;
     uint64_t *slot_lru;
@@ -1249,7 +1270,7 @@ static inline int ec_pick_victim_range(const expert_cache_t *ec, int lo, int hi,
 }
 
 static int expert_cache_init(expert_cache_t *ec, const char *path, int cache_mb
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
                              , npu_ctx_t *npu
 #endif
 ) {
@@ -1265,7 +1286,7 @@ static int expert_cache_init(expert_cache_t *ec, const char *path, int cache_mb
     for (int i = 0; i < Q4_LAYERS * Q4_N_EXPERTS; i++) ec->key_to_slot[i] = -1;
     ec->key_freq = (uint8_t *)calloc(Q4_LAYERS * Q4_N_EXPERTS, 1);
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (npu && npu->enabled) {
         ec->npu_backed = 1;
         for (int b = 0; b < 8; b++) {
@@ -1289,7 +1310,7 @@ static int expert_cache_init(expert_cache_t *ec, const char *path, int cache_mb
         if (target_mb < 0) target_mb = 0;
 
         int max_t1 = (int)(((size_t)target_mb * 1024ULL * 1024ULL) / Q4_EXPERT_STRIDE) + 256;
-        int cap = max_t1 + 1024; /* headroom for up to ~1.7 GB elastic Tier-2 Host-RAM slots */
+        int cap = max_t1 + 3584; /* headroom for up to ~6 GiB elastic Tier-2 Host-RAM slots */
         ec->slots = (slot_loc_t *)calloc((size_t)cap, sizeof(slot_loc_t));
         ec->max_slots_cap = cap;
         int rem_mb = target_mb;
@@ -1348,7 +1369,7 @@ static void expert_cache_attach_tier2(expert_cache_t *ec, int max_t2_mb, int min
     const int per_chunk = (int)(chunk_sz / Q4_EXPERT_STRIDE); /* 37 slots per 64 MiB chunk */
     long init_avail = get_mem_avail_mb();
     int added_mb = 0, added_slots = 0;
-    while (added_mb + 64 <= max_t2_mb && ec->n_t2_chunks < 32 &&
+    while (added_mb + 64 <= max_t2_mb && ec->n_t2_chunks < Q4_MAX_T2_CHUNKS &&
            ec->n_slots + per_chunk <= ec->max_slots_cap) {
         /* Account for lazy demand-paged posix_memalign so MemAvail stays >= min_avail_mb even at 100% fill! */
         long cur_avail = get_mem_avail_mb();
@@ -1397,11 +1418,34 @@ static void expert_cache_shrink_tier2(expert_cache_t *ec, int keep_chunks) {
     }
 }
 
-/* ---------------- Quantized Affine GEMV Kernels (ARMv8.4 USDOT + FP32 Fallback) ---------------- */
+/* ---------------- Quantized Affine GEMV Kernels (ARMv8.6 USDOT / ARMv8.2 SDOT + FP32 Fallback) ---------------- */
+/* ARMv8.2 DOTPROD fallback inspired by @mingyeye's zenodante/hexagon-qwen4-v75 (MIT); zero overhead on i8mm. */
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+#define Q4_HAS_ARM_DOT 1
+#define q4_usdot_u4_6(acc, wu, xs) vusdotq_s32((acc), (wu), (xs))
+#define q4_usdot_u8(acc, wu, xs)   vusdotq_s32((acc), (wu), (xs))
+#define q4_u8_bias(xq_ptr, g)      ((int32_t)0)
+#elif defined(__ARM_FEATURE_DOTPROD)
+#define Q4_HAS_ARM_DOT 1
+static inline int32x4_t q4_usdot_u4_6(int32x4_t acc, uint8x16_t wu, int8x16_t xs) {
+    /* wu lanes are in [0, 63] <= 127: reinterpreting as int8 is bit-exact. */
+    return vdotq_s32(acc, vreinterpretq_s8_u8(wu), xs);
+}
+static inline int32x4_t q4_usdot_u8(int32x4_t acc, uint8x16_t wu, int8x16_t xs) {
+    /* (int8_t)(wu ^ 0x80) == (int)wu - 128; add 128 * xq->sq[g] at group reduction. */
+    int8x16_t ws = vreinterpretq_s8_u8(veorq_u8(wu, vdupq_n_u8(0x80)));
+    return vdotq_s32(acc, ws, xs);
+}
+#define q4_u8_bias(xq_ptr, g)      ((xq_ptr)->sq[(g)] << 7)
+#endif
+
 typedef struct {
     int8_t q[Q4_CD];
     float  sc[Q4_CD / 64];
     float  sx[Q4_CD / 64];
+#if defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_MATMUL_INT8)
+    int32_t sq[Q4_CD / 64];
+#endif
     int    gs;
 } xq_cpu_t;
 
@@ -1432,6 +1476,10 @@ static void quantize_x_cpu(const float *x, int K, int gs, xq_cpu_t *xq) {
         int8_t *qg = xq->q + g * gs;
 #if defined(__aarch64__)
         float32x4_t vinv = vdupq_n_f32(inv_sc);
+#if defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_MATMUL_INT8)
+        int32x4_t vsq = vdupq_n_s32(0);
+        const int8x16_t vones = vdupq_n_s8(1);
+#endif
         for (int i = 0; i < gs; i += 16) {
             int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xg + i +  0), vinv));
             int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xg + i +  4), vinv));
@@ -1439,8 +1487,15 @@ static void quantize_x_cpu(const float *x, int K, int gs, xq_cpu_t *xq) {
             int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xg + i + 12), vinv));
             int16x8_t s01 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
             int16x8_t s23 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
-            vst1q_s8(qg + i, vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23)));
+            int8x16_t qv = vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23));
+            vst1q_s8(qg + i, qv);
+#if defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_MATMUL_INT8)
+            vsq = vdotq_s32(vsq, qv, vones);
+#endif
         }
+#if defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_MATMUL_INT8)
+        xq->sq[g] = vaddvq_s32(vsq);
+#endif
 #else
         for (int i = 0; i < gs; i++) {
             int iv = (int)lrintf(xg[i] * inv_sc);
@@ -1472,16 +1527,16 @@ static void gemv_q8_slice(int tid, int nt, void *vctx) {
         const uint16_t *sr = m->s + (size_t)r * (size_t)ng;
         const uint16_t *br = m->b + (size_t)r * (size_t)ng;
         float acc = 0.0f;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
         for (int g = 0; g < ng; g++) {
             const uint8_t *wg = wr + g * gs;
             const int8_t  *qg = xq->q + g * gs;
             int32x4_t vd0 = vdupq_n_s32(0), vd1 = vdupq_n_s32(0);
             for (int i = 0; i < gs; i += 32) {
-                vd0 = vusdotq_s32(vd0, vld1q_u8(wg + i),      vld1q_s8(qg + i));
-                vd1 = vusdotq_s32(vd1, vld1q_u8(wg + i + 16), vld1q_s8(qg + i + 16));
+                vd0 = q4_usdot_u8(vd0, vld1q_u8(wg + i),      vld1q_s8(qg + i));
+                vd1 = q4_usdot_u8(vd1, vld1q_u8(wg + i + 16), vld1q_s8(qg + i + 16));
             }
-            int32_t dot = vaddvq_s32(vaddq_s32(vd0, vd1));
+            int32_t dot = vaddvq_s32(vaddq_s32(vd0, vd1)) + q4_u8_bias(xq, g);
             acc += (bf16_to_f32(sr[g]) * xq->sc[g]) * (float)dot + bf16_to_f32(br[g]) * xq->sx[g];
         }
 #else
@@ -1509,7 +1564,7 @@ static void gemv_q4_g64_slice(int tid, int nt, void *vctx) {
         const uint16_t *sr = m->s + (size_t)r * (size_t)ng;
         const uint16_t *br = m->b + (size_t)r * (size_t)ng;
         float acc = 0.0f;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
         const uint8x16_t mask0f = vdupq_n_u8(0x0f);
         for (int g = 0; g < ng; g++) {
             const uint8_t *wg = wr + g * 32;
@@ -1517,10 +1572,10 @@ static void gemv_q4_g64_slice(int tid, int nt, void *vctx) {
             uint8x16_t r0v = vld1q_u8(wg), r1v = vld1q_u8(wg + 16);
             uint8x16x2_t z0 = vzipq_u8(vandq_u8(r0v, mask0f), vshrq_n_u8(r0v, 4));
             uint8x16x2_t z1 = vzipq_u8(vandq_u8(r1v, mask0f), vshrq_n_u8(r1v, 4));
-            int32x4_t vd0 = vusdotq_s32(vdupq_n_s32(0), z0.val[0], vld1q_s8(qg +  0));
-            int32x4_t vd1 = vusdotq_s32(vdupq_n_s32(0), z0.val[1], vld1q_s8(qg + 16));
-            vd0 = vusdotq_s32(vd0, z1.val[0], vld1q_s8(qg + 32));
-            vd1 = vusdotq_s32(vd1, z1.val[1], vld1q_s8(qg + 48));
+            int32x4_t vd0 = q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(qg +  0));
+            int32x4_t vd1 = q4_usdot_u4_6(vdupq_n_s32(0), z0.val[1], vld1q_s8(qg + 16));
+            vd0 = q4_usdot_u4_6(vd0, z1.val[0], vld1q_s8(qg + 32));
+            vd1 = q4_usdot_u4_6(vd1, z1.val[1], vld1q_s8(qg + 48));
             int32_t dot = vaddvq_s32(vaddq_s32(vd0, vd1));
             acc += (bf16_to_f32(sr[g]) * xq->sc[g]) * (float)dot + bf16_to_f32(br[g]) * xq->sx[g];
         }
@@ -1552,7 +1607,7 @@ static void gemv_q6_g64_slice(int tid, int nt, void *vctx) {
         const uint16_t *sr = m->s + (size_t)r * (size_t)ng;
         const uint16_t *br = m->b + (size_t)r * (size_t)ng;
         float acc = 0.0f;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
         for (int g = 0; g < ng; g++) {
             const uint32_t *wg = wr + g * 12;
             const int8_t *qg = xq->q + g * 64;
@@ -1568,7 +1623,7 @@ static void gemv_q6_g64_slice(int tid, int nt, void *vctx) {
                 u[10] = (uint8_t)(((w1 >> 28) | (w2 << 4)) & 63u); u[11] = (uint8_t)((w2 >>  2) & 63u);
                 u[12] = (uint8_t)((w2 >>  8) & 63u); u[13] = (uint8_t)((w2 >> 14) & 63u);
                 u[14] = (uint8_t)((w2 >> 20) & 63u); u[15] = (uint8_t)((w2 >> 26) & 63u);
-                vd = vusdotq_s32(vd, vld1q_u8(u), vld1q_s8(qg + k * 16));
+                vd = q4_usdot_u4_6(vd, vld1q_u8(u), vld1q_s8(qg + k * 16));
             }
             int32_t dot = vaddvq_s32(vd);
             acc += (bf16_to_f32(sr[g]) * xq->sc[g]) * (float)dot + bf16_to_f32(br[g]) * xq->sx[g];
@@ -1599,7 +1654,7 @@ static void gemv_q6_g64_slice(int tid, int nt, void *vctx) {
 
 static void qmat_gemv_cpu(cpu_pool_t *pool, const qmat_t *m, const float *x, float *y) {
     xq_cpu_t xq;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
     quantize_x_cpu(x, m->in_dim, m->group_size, &xq);
 #endif
     gemv_ctx_t ctx = { m, x, &xq, y };
@@ -1660,7 +1715,7 @@ static void lm_cpu_q6s_top48_worker(int tid, int nt, void *vctx) {
         th[b] = -1e30f; mi[b] = 0;
     }
 
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
     const uint8x16_t m0f = vdupq_n_u8(0x0f);
     const uint8x16_t m03 = vdupq_n_u8(0x03);
     const uint8x16_t m30 = vdupq_n_u8(0x30);
@@ -1688,8 +1743,8 @@ static void lm_cpu_q6s_top48_worker(int tid, int nt, void *vctx) {
                 uint8x16_t w1 = vorrq_u8(vshrq_n_u8(vlo0, 4), vandq_u8(vshlq_n_u8(vhi, 2), m30));
                 uint8x16_t w2 = vorrq_u8(vandq_u8(vlo1, m0f), vandq_u8(vhi, m30));
                 uint8x16_t w3 = vorrq_u8(vshrq_n_u8(vlo1, 4), vandq_u8(vshrq_n_u8(vhi, 2), m30));
-                int32x4_t d0 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w0, x0), w2, x2);
-                int32x4_t d1 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w1, x1), w3, x3);
+                int32x4_t d0 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w0, x0), w2, x2);
+                int32x4_t d1 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w1, x1), w3, x3);
                 acc0 += (bf16_to_f32(sr0[g]) * qsc) * (float)vaddvq_s32(vaddq_s32(d0, d1)) + bf16_to_f32(br0[g]) * qsx;
 
                 wg = wr1 + g * 48;
@@ -1698,8 +1753,8 @@ static void lm_cpu_q6s_top48_worker(int tid, int nt, void *vctx) {
                 w1 = vorrq_u8(vshrq_n_u8(vlo0, 4), vandq_u8(vshlq_n_u8(vhi, 2), m30));
                 w2 = vorrq_u8(vandq_u8(vlo1, m0f), vandq_u8(vhi, m30));
                 w3 = vorrq_u8(vshrq_n_u8(vlo1, 4), vandq_u8(vshrq_n_u8(vhi, 2), m30));
-                d0 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w0, x0), w2, x2);
-                d1 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w1, x1), w3, x3);
+                d0 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w0, x0), w2, x2);
+                d1 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w1, x1), w3, x3);
                 acc1 += (bf16_to_f32(sr1[g]) * qsc) * (float)vaddvq_s32(vaddq_s32(d0, d1)) + bf16_to_f32(br1[g]) * qsx;
             }
             if (__builtin_expect(acc0 > th0, 0)) cpu_top48_insert(arr0, &th0, &mi0, rbase + r + 0, acc0);
@@ -1717,8 +1772,8 @@ static void lm_cpu_q6s_top48_worker(int tid, int nt, void *vctx) {
                 uint8x16_t w1 = vorrq_u8(vshrq_n_u8(vlo0, 4), vandq_u8(vshlq_n_u8(vhi, 2), m30));
                 uint8x16_t w2 = vorrq_u8(vandq_u8(vlo1, m0f), vandq_u8(vhi, m30));
                 uint8x16_t w3 = vorrq_u8(vshrq_n_u8(vlo1, 4), vandq_u8(vshrq_n_u8(vhi, 2), m30));
-                int32x4_t d0 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(qg)), w2, vld1q_s8(qg + 32));
-                int32x4_t d1 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w1, vld1q_s8(qg + 16)), w3, vld1q_s8(qg + 48));
+                int32x4_t d0 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w0, vld1q_s8(qg)), w2, vld1q_s8(qg + 32));
+                int32x4_t d1 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w1, vld1q_s8(qg + 16)), w3, vld1q_s8(qg + 48));
                 acc += (bf16_to_f32(sr[g]) * q0->sc[g]) * (float)vaddvq_s32(vaddq_s32(d0, d1)) + bf16_to_f32(br[g]) * q0->sx[g];
             }
             if (__builtin_expect(acc > th0, 0)) cpu_top48_insert(arr0, &th0, &mi0, rbase + r, acc);
@@ -1745,13 +1800,13 @@ static void lm_cpu_q6s_top48_worker(int tid, int nt, void *vctx) {
                 const int go = g * 64;
 
                 const int8_t *p0 = q0->q + go;
-                int32x4_t d0 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(p0)), w2, vld1q_s8(p0 + 32));
-                int32x4_t e0 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w1, vld1q_s8(p0 + 16)), w3, vld1q_s8(p0 + 48));
+                int32x4_t d0 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w0, vld1q_s8(p0)), w2, vld1q_s8(p0 + 32));
+                int32x4_t e0 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w1, vld1q_s8(p0 + 16)), w3, vld1q_s8(p0 + 48));
                 a0 += (fs * q0->sc[g]) * (float)vaddvq_s32(vaddq_s32(d0, e0)) + fb * q0->sx[g];
 
                 const int8_t *p1 = q1->q + go;
-                int32x4_t d1 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(p1)), w2, vld1q_s8(p1 + 32));
-                int32x4_t e1 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w1, vld1q_s8(p1 + 16)), w3, vld1q_s8(p1 + 48));
+                int32x4_t d1 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w0, vld1q_s8(p1)), w2, vld1q_s8(p1 + 32));
+                int32x4_t e1 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w1, vld1q_s8(p1 + 16)), w3, vld1q_s8(p1 + 48));
                 a1 += (fs * q1->sc[g]) * (float)vaddvq_s32(vaddq_s32(d1, e1)) + fb * q1->sx[g];
             }
             int32_t gid = rbase + r;
@@ -1780,18 +1835,18 @@ static void lm_cpu_q6s_top48_worker(int tid, int nt, void *vctx) {
                 const int go = g * 64;
 
                 const int8_t *p0 = q0->q + go;
-                int32x4_t d0 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(p0)), w2, vld1q_s8(p0 + 32));
-                int32x4_t e0 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w1, vld1q_s8(p0 + 16)), w3, vld1q_s8(p0 + 48));
+                int32x4_t d0 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w0, vld1q_s8(p0)), w2, vld1q_s8(p0 + 32));
+                int32x4_t e0 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w1, vld1q_s8(p0 + 16)), w3, vld1q_s8(p0 + 48));
                 a0 += (fs * q0->sc[g]) * (float)vaddvq_s32(vaddq_s32(d0, e0)) + fb * q0->sx[g];
 
                 const int8_t *p1 = q1->q + go;
-                int32x4_t d1 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(p1)), w2, vld1q_s8(p1 + 32));
-                int32x4_t e1 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w1, vld1q_s8(p1 + 16)), w3, vld1q_s8(p1 + 48));
+                int32x4_t d1 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w0, vld1q_s8(p1)), w2, vld1q_s8(p1 + 32));
+                int32x4_t e1 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w1, vld1q_s8(p1 + 16)), w3, vld1q_s8(p1 + 48));
                 a1 += (fs * q1->sc[g]) * (float)vaddvq_s32(vaddq_s32(d1, e1)) + fb * q1->sx[g];
 
                 const int8_t *p2 = q2->q + go;
-                int32x4_t d2 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(p2)), w2, vld1q_s8(p2 + 32));
-                int32x4_t e2 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w1, vld1q_s8(p2 + 16)), w3, vld1q_s8(p2 + 48));
+                int32x4_t d2 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w0, vld1q_s8(p2)), w2, vld1q_s8(p2 + 32));
+                int32x4_t e2 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w1, vld1q_s8(p2 + 16)), w3, vld1q_s8(p2 + 48));
                 a2 += (fs * q2->sc[g]) * (float)vaddvq_s32(vaddq_s32(d2, e2)) + fb * q2->sx[g];
             }
             int32_t gid = rbase + r;
@@ -1816,8 +1871,8 @@ static void lm_cpu_q6s_top48_worker(int tid, int nt, void *vctx) {
             for (int b = 0; b < B; b++) {
                 const xq_cpu_t *qb = &c->xqs[b];
                 const int8_t *pb = qb->q + g * 64;
-                int32x4_t d0 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w0, vld1q_s8(pb)), w2, vld1q_s8(pb + 32));
-                int32x4_t d1 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), w1, vld1q_s8(pb + 16)), w3, vld1q_s8(pb + 48));
+                int32x4_t d0 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w0, vld1q_s8(pb)), w2, vld1q_s8(pb + 32));
+                int32x4_t d1 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), w1, vld1q_s8(pb + 16)), w3, vld1q_s8(pb + 48));
                 acc[b] += (fs * qb->sc[g]) * (float)vaddvq_s32(vaddq_s32(d0, d1)) + fb * qb->sx[g];
             }
         }
@@ -2145,13 +2200,13 @@ typedef struct {
     uint64_t spec_launched, spec_hits;
     q4_loop_t loop;
     int loop_syn_log;
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     npu_ctx_t npu;
 #endif
 } q4_model_t;
 
 /* ---------------- Unified Auto-Dispatched Batched GEMV (NPU v2.3 Q4/Q8 OR Oryon CPU) ---------------- */
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
 static void npu_dispatch_gemv_sub(npu_ctx_t *npu, uint32_t op, int K, int gs,
                                   int n, const qmat_t *mats[4], float *ys[4], const float *x, int x_flushed) {
     if (!x_flushed) memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, x, (size_t)K * sizeof(float));
@@ -2176,7 +2231,7 @@ static void npu_dispatch_gemv_sub(npu_ctx_t *npu, uint32_t op, int K, int gs,
 #endif
 
 static void qmat_gemv_batch(q4_model_t *m, const float *x, int n_mats, const qmat_t *mats[4], float *ys[4]) {
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && n_mats >= 1 && n_mats <= 4) {
         const qmat_t *q4_m[4], *q8_m[4];
         float *q4_y[4], *q8_y[4];
@@ -2214,7 +2269,7 @@ static inline void qmat_gemv1(q4_model_t *m, const qmat_t *mat, const float *x, 
     qmat_gemv_batch(m, x, 1, ms, ys);
 }
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
 static void npu_submit_gemv1(npu_ctx_t *npu, const qmat_t *mat, const float *x) {
     uint32_t op = (mat->bits == 4) ? Q4_OP_Q4_GEMV : Q4_OP_Q8_GEMV;
     memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, x, (size_t)mat->in_dim * sizeof(float));
@@ -2412,7 +2467,7 @@ static void hc_collapse_cpu(q4_model_t *m, const hc_weights_t *hc, const float *
     /* Fast Oryon CPU NEON USDOT path for mHC (2 MB/call: 256x8192 + 8192x256 + NEON fast_sigmoid) */
     float z[Q4_HC_R], raw_inj[Q4_C];
     xq_cpu_t xq_h;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
     quantize_x_cpu(Hn_scratch, Q4_CD, 64, &xq_h);
 #endif
     gemv_ctx_t cd = { &hc->down, Hn_scratch, &xq_h, z };
@@ -2426,7 +2481,7 @@ static void hc_collapse_cpu(q4_model_t *m, const hc_weights_t *hc, const float *
     for (int i = 0; i < Q4_HC_R; i++) z[i] = silu_f(z[i] * 0.25f);
     float mv[Q4_CD];
     xq_cpu_t xq_z;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
     quantize_x_cpu(z, Q4_HC_R, 64, &xq_z);
 #endif
     gemv_ctx_t cu = { &hc->up, z, &xq_z, mv };
@@ -2455,7 +2510,7 @@ static void hc_collapse_cpu(q4_model_t *m, const hc_weights_t *hc, const float *
 
 static void hc_collapse(q4_model_t *m, const hc_weights_t *hc, const float *H,
                         float *Hn_scratch, float *x_in, float *inj_out) {
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu_hc && m->npu.enabled && m->npu.dense_npu &&
         hc->down.w_va && hc->down.bits == 4 && hc->up.w_va && hc->up.bits == 4 &&
         (!inj_out || hc->inject.w_va)) {
@@ -2481,7 +2536,7 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
 
     cpu_pool_init(&m->pool, nthreads);
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (use_npu) {
         int nrc = npu_init(&m->npu, g_npu_skel_dir);
         if (nrc != 0) {
@@ -2495,7 +2550,7 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
 #endif
 
     snprintf(path, sizeof(path), "%s/%s", dir, dense_name);
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu) {
         /* Leave headroom for expert cache + Android safety floor */
         int reserve = (cache_mb > 384 ? 384 : cache_mb) + 320;
@@ -2507,7 +2562,7 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
     }
 
     snprintf(path, sizeof(path), "%s/qwen4_experts.bin", dir);
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (expert_cache_init(&m->experts, path, cache_mb, &m->npu) != 0) return -3;
 #else
     if (expert_cache_init(&m->experts, path, cache_mb) != 0) return -3;
@@ -2878,12 +2933,12 @@ static void run_linear_attn_ex(q4_model_t *m, int l, const float *x, float *out,
     const layer_weights_t *lw = &m->layers[l];
     double t0 = now_s();
     float qkv[Q4_LA_QKV_DIM], z[Q4_LA_Z_DIM], a[Q4_LA_HV], b[Q4_LA_HV];
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && lw->la_qkv.w_va) {
         /* Dual-Chip Concurrent Projection: Hexagon v79 computes la_qkv (8MB) while Oryon CPU computes la_z (4MB)+a+b! */
         npu_submit_gemv1(&m->npu, &lw->la_qkv, x);
         xq_cpu_t xq;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
         quantize_x_cpu(x, Q4_D, 64, &xq);
 #endif
         gemv_ctx_t cz = { &lw->la_z, x, &xq, z };
@@ -3676,7 +3731,7 @@ static void fa_flash_worker(int tid, int nt, void *vctx) {
     }
 }
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
 typedef struct {
     const qmat_t *m0, *m1, *m2;
     const float *x;
@@ -3703,12 +3758,12 @@ static void run_full_attn(q4_model_t *m, int l, const float *x, float *out) {
     float qg[Q4_FA_HQ * Q4_FA_HD * 2], k[Q4_FA_HKV * Q4_FA_HD], v[Q4_FA_HKV * Q4_FA_HD];
     float qsa_qk[(Q4_QSA_HQ + 1) * Q4_QSA_HD];
     const int has_qsa = (lw->qsa_q_norm != NULL && lw->qsa_k_norm != NULL && lw->qsa_qk.w != NULL);
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && lw->fa_q.w_va) {
         /* Dual-Chip Concurrent Projection: Hexagon v79 computes fa_q (8MB) while Oryon CPU computes fused fa_k+fa_v+qsa_qk (0ms exposed)! */
         npu_submit_gemv1(&m->npu, &lw->fa_q, x);
         xq_cpu_t xq;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
         quantize_x_cpu(x, Q4_D, 64, &xq);
 #endif
         gemv_triple_ctx_t cp = { &lw->fa_k, &lw->fa_v, has_qsa ? &lw->qsa_qk : NULL, x, &xq, k, v, qsa_qk };
@@ -3954,7 +4009,7 @@ static inline int32_t q4_model_argmax(const q4_model_t *m, int b, const float *l
     return argmax_f(logits_row, Q4_VOCAB, best_v);
 }
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
 /* F1b Dual-Chip Row-Split LM Head:
  *   - Hexagon v79 computes ~68% (lm_head_lo + lm_head_hi) via 1x Q4_OP_Q6_TOP48 (DMA <= 1.1 KB!)
  *   - 8 Oryon cores concurrently compute ~32% (lm_head_cpu Q6S 4+2 bit) -> per-thread Top-48
@@ -3985,7 +4040,7 @@ static void run_lm_head_top48_npu(q4_model_t *m, const float *x_all, int B) {
     int run_cpu = (m->dense.lm_head_cpu.out_dim > 0);
     if (run_cpu) {
         xq_cpu_t xqs[4];
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
         for (int b = 0; b < B; b++) quantize_x_cpu(x_all + (size_t)b * Q4_D, Q4_D, 64, &xqs[b]);
 #endif
         cctx.w        = (const uint8_t *)m->dense.lm_head_cpu.w;
@@ -4032,7 +4087,7 @@ static void run_lm_head_top48_npu(q4_model_t *m, const float *x_all, int B) {
 #endif
 
 static void run_lm_head(q4_model_t *m, const float *x_final, float *logits_out) {
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->dense.lm_head_npu_split) {
         run_lm_head_top48_npu(m, x_final, 1);
         return;
@@ -4042,7 +4097,7 @@ static void run_lm_head(q4_model_t *m, const float *x_final, float *logits_out) 
     qmat_gemv_cpu(&m->pool, &m->lm_head, x_final, logits_out);
 }
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
 static int npu_run_q6_argmax(npu_ctx_t *npu, const qmat_t *mat, const float *x,
                              int32_t *id1_out, int32_t *id2_out, float *v1_out, float *v2_out) {
     if (!npu->enabled || !mat->w_va) return -1;
@@ -4081,7 +4136,7 @@ static void q4_run_layer_tok_ex(q4_model_t *m, int l, float *H, float *Hn, float
                                 const float *shadow_conv, const q4_state_f16_t *shadow_S) {
     double td0 = now_s();
     double th0 = td0;
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (l >= 1 && g_spec_p > 0 && m->npu.enabled && m->npu.dense_npu &&
         m->layers[l].attn_hc.down.w_va && m->layers[l].attn_hc.down.bits == 4 &&
         m->layers[l].attn_hc.up.w_va && m->layers[l].attn_hc.up.bits == 4 &&
@@ -4280,6 +4335,11 @@ int main(int argc, char **argv) {
     int n_gen = 12;
     int nthreads = 8;
     int cache_mb = 1024;
+#ifdef __ANDROID__
+    int t2_mb = 1024;
+#else
+    int t2_mb = 4096;
+#endif
     int max_seq = 65536;
     int use_npu = 0;
     int npu_moe_only = 0;
@@ -4319,6 +4379,12 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--gen") == 0 && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) nthreads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--cache-mb") == 0 && i + 1 < argc) cache_mb = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--t2-mb") == 0 && i + 1 < argc) t2_mb = atoi(argv[++i]);
+#ifdef Q4_HAS_HEXAGON_NPU
+        else if (strcmp(argv[i], "--skel-dir") == 0 && i + 1 < argc) {
+            snprintf(g_npu_skel_dir, sizeof(g_npu_skel_dir), "%s", argv[++i]);
+        }
+#endif
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq = atoi(argv[++i]);
         else if (strcmp(argv[i], "--serve") == 0 && i + 1 < argc) serve_port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--prefill-bench") == 0 && i + 1 < argc) prefill_bench = atoi(argv[++i]);
@@ -4336,6 +4402,13 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cpu-gemm-out") == 0) npu_gemm_out = 0;
         else if (strcmp(argv[i], "--lm-split") == 0 && i + 1 < argc) g_lm_split_pct = atoi(argv[++i]);
         else if (strcmp(argv[i], "--spec-p") == 0 && i + 1 < argc) g_spec_p = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--split-io") == 0 && i + 1 < argc) g_io_split_reads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
+            g_moe_active_k = atoi(argv[++i]);
+            if (g_moe_active_k < 1) g_moe_active_k = 1;
+            if (g_moe_active_k > Q4_TOP_K) g_moe_active_k = Q4_TOP_K;
+        }
+        else if (strcmp(argv[i], "--eq4") == 0) g_moe_eq4 = 1;
         else if (strcmp(argv[i], "--verify-q6s") == 0) verify_q6s = 1;
         else if (strcmp(argv[i], "--npu") == 0) use_npu = 1;
         else if (strcmp(argv[i], "--npu-moe-only") == 0) { use_npu = 1; npu_moe_only = 1; }
@@ -4371,7 +4444,7 @@ int main(int argc, char **argv) {
         float x_all[3 * Q4_D];
         for (int i = 0; i < 3 * Q4_D; i++) x_all[i] = sinf((float)(i + 1) * 0.137f) * 1.7f;
         xq_cpu_t xqs[3];
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
         for (int b = 0; b < 3; b++) quantize_x_cpu(x_all + b * Q4_D, Q4_D, 64, &xqs[b]);
 #endif
         qmat_t sub_ref = ref_m; sub_ref.out_dim = M;
@@ -4604,7 +4677,7 @@ int main(int argc, char **argv) {
             mtp.user_thr_override = mtp_thr_user;
         }
     }
-    expert_cache_attach_tier2(&m.experts, 1024, 750);
+    expert_cache_attach_tier2(&m.experts, t2_mb, 750);
 
     float *logits = (float *)malloc((size_t)(mtp_k > 0 ? (mtp_k + 1) : 1) * Q4_VOCAB * sizeof(float));
     int n_tail = (n_ids < Q4_MTP_TAIL_SEED) ? n_ids : Q4_MTP_TAIL_SEED;
@@ -4735,7 +4808,7 @@ int main(int argc, char **argv) {
     q4_mtp_free(&mtp);
     q4_loop_destroy(&m.loop);
     io_pool_destroy();
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     npu_shutdown(&m.npu);
 #endif
     cpu_pool_destroy(&m.pool);

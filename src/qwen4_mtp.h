@@ -134,7 +134,7 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
     for (int i = 0; i < mtp->dense.n_ents; i++) tot += (mtp->dense.ents[i].size + 127ULL) & ~127ULL;
 
     int mtp_npu_mapped = 0;
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (main_m->npu.enabled && main_m->npu.dense_npu && get_mem_avail_mb() >= 900) {
         static const char *const sh_suf[9] = {
             "gate_proj.weight", "gate_proj.scales", "gate_proj.biases",
@@ -210,7 +210,7 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
     } else if (eff_mtp_mb > 200) {
         eff_mtp_mb = 200;
     }
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (expert_cache_init(&mtp->experts, p_exp, eff_mtp_mb, NULL) != 0) return -4;
 #else
     if (expert_cache_init(&mtp->experts, p_exp, eff_mtp_mb) != 0) return -4;
@@ -291,7 +291,7 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
     mtp->ema_accept = 0.80f;
 
     /* F1b: Zero-copy shared 65K shortlist prefix of main lm_head_lo (+104 MiB rpcmem saved!) */
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (main_m->npu.enabled) {
         if (main_m->dense.lm_head_npu_split && main_m->dense.lm_permuted &&
             main_m->dense.lm_shortlist_n > 0 && main_m->dense.lm_perm) {
@@ -357,7 +357,7 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
 
 static void mtp_draft_argmax(q4_model_t *m, q4_mtp_t *mtp, const float *x_vec,
                              float *logits_fallback, int32_t *best_tok_out, float *margin_out) {
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (mtp->has_shortlist && m->npu.enabled) {
         int32_t i1 = 0, i2 = 0;
         float v1 = 0.0f, v2 = 0.0f;
@@ -581,7 +581,7 @@ static void mtp_run_full_attn_batch(q4_model_t *m, q4_mtp_t *mtp, const float *x
     float    *v_all  = ds ? ds->v   : (float    *)malloc((size_t)B * Q4_FA_HKV * Q4_FA_HD * sizeof(float));
     xq_cpu_t *xqs    = ds ? ds->xqs : (xq_cpu_t *)malloc((size_t)B * sizeof(xq_cpu_t));
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B <= 4 && lw->fa_q.w_va && lw->fa_q.bits == 4) {
         if (B == 1) npu_submit_gemv1(&m->npu, &lw->fa_q, x_all);
         else        npu_submit_q4_gemm1(&m->npu, &lw->fa_q, x_all, B);
@@ -646,7 +646,7 @@ static void mtp_run_full_attn_batch(q4_model_t *m, q4_mtp_t *mtp, const float *x
     if (!wrapped && B == 1 && base_rel < 256) mtp_ring_attn_worker(0, 1, &rc);
     else cpu_pool_run(&m->pool, mtp_ring_attn_worker, &rc);
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B <= 4 && lw->fa_o.w_va && lw->fa_o.bits == 4) {
         if (B == 1) qmat_gemv1(m, &lw->fa_o, o_in_all, out_all);
         else { npu_submit_q4_gemm1(&m->npu, &lw->fa_o, o_in_all, B); npu_finish_q4_gemm1(&m->npu, Q4_D, B, out_all); }
@@ -784,7 +784,7 @@ static void mtp_run_moe_batch(q4_model_t *m, q4_mtp_t *mtp, const float *x_all, 
     quantize_x_batch(x_all, B, Q4_D, 64, xqs);
 
     int sh_npu_active = 0;
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && lw->sh_exp_va != 0u && B <= 4 && lw->sh_exp_gate.group_size == 64) {
         /* F2a-5 Dual-Chip Overlap: NPU computes shared_expert CONCURRENTLY while 8 Oryon cores compute 8 RAM-pinned routed experts! */
         float g_sh[4];
@@ -823,7 +823,7 @@ static void mtp_run_moe_batch(q4_model_t *m, q4_mtp_t *mtp, const float *x_all, 
     if (B > 4) free(y_tls);
     if (temp_miss) free(temp_miss);
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (sh_npu_active) {
         float y_sh_npu[4 * Q4_D];
         if (B == 1) npu_run_moe_finish(&m->npu, y_sh_npu);
@@ -891,7 +891,7 @@ static void mtp_forward_tokens_vis_multi_ex(q4_model_t *m, q4_mtp_t *mtp, const 
             rmsnorm_0centered(H_in_all + (size_t)(off + b) * Q4_CD, mtp->pre_fc_norm_hidden, Q4_CD, Q4_CD, h_norm + (size_t)b * Q4_CD);
         }
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
         if (m->npu.enabled && m->npu.dense_npu && B <= 4 &&
             mtp->fc_embedding.w_va && mtp->fc_embedding.bits == 4 &&
             mtp->fc_hidden.w_va && mtp->fc_hidden.bits == 4) {

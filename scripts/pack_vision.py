@@ -12,9 +12,13 @@ Matches hexagon-qwen4 unsigned affine Q8 g64 convention: w_real = q * s + b.
 import json
 import os
 import struct
+import subprocess
 import sys
 import time
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("QWEN4_MODEL_DIR", "./model")
@@ -36,19 +40,19 @@ MERGER_DIM = 4608  # 1152 * 4
 GS         = 64
 
 
-def bf16_to_f32(raw_u16: np.ndarray) -> np.ndarray:
+def bf16_to_f32(raw_u16):
     u32 = raw_u16.astype(np.uint32) << 16
     return u32.view(np.float32)
 
 
-def f32_to_bf16(arr: np.ndarray) -> np.ndarray:
+def f32_to_bf16(arr):
     u32 = arr.astype(np.float32).view(np.uint32)
     # Round-to-nearest-even BF16
     rounding = ((u32 >> 16) & 1) + 0x7FFF
     return ((u32 + rounding) >> 16).astype(np.uint16)
 
 
-def quantize_q8_g64(w_f32: np.ndarray, pad_k: int = 0):
+def quantize_q8_g64(w_f32, pad_k: int = 0):
     """Quantize [M, K] FP32 -> uint8 w[M, K_pad], uint16 bf16 s[M, ng], b[M, ng]."""
     M, K = w_f32.shape
     if pad_k > K:
@@ -94,7 +98,7 @@ class SafetensorsReader:
             self.fds[fname] = f
         return self.fds[fname], self.headers[fname]
 
-    def get_bf16_u16(self, key: str) -> np.ndarray:
+    def get_bf16_u16(self, key: str):
         fname = self.wmap[key]
         f, (base, hdr) = self._open(fname)
         info = hdr[key]
@@ -104,7 +108,15 @@ class SafetensorsReader:
         buf = f.read(e - s)
         return np.frombuffer(buf, dtype=np.uint16).reshape(info["shape"]).copy()
 
-    def get_f32(self, key: str) -> np.ndarray:
+    def get_meta(self, key: str):
+        fname = self.wmap[key]
+        _, (base, hdr) = self._open(fname)
+        info = hdr[key]
+        assert info["dtype"] == "BF16", f"{key} dtype={info['dtype']}"
+        s, _ = info["data_offsets"]
+        return os.path.join(self.model_dir, fname), base + s, info["shape"]
+
+    def get_f32(self, key: str):
         return bf16_to_f32(self.get_bf16_u16(key))
 
     def close(self):
@@ -119,14 +131,14 @@ def align64(f):
         f.write(b"\x00" * (64 - rem))
 
 
-def write_arr(f, arr: np.ndarray) -> int:
+def write_arr(f, arr) -> int:
     align64(f)
     off = f.tell()
     f.write(np.ascontiguousarray(arr).tobytes())
     return off
 
 
-def write_q8_mat(f, w_f32: np.ndarray, pad_k: int = 0):
+def write_q8_mat(f, w_f32, pad_k: int = 0):
     q, s, b = quantize_q8_g64(w_f32, pad_k=pad_k)
     off_w = write_arr(f, q)
     off_s = write_arr(f, s)
@@ -134,9 +146,66 @@ def write_q8_mat(f, w_f32: np.ndarray, pad_k: int = 0):
     return (off_w, off_s, off_b)
 
 
+def pack_via_c_helper(rdr: SafetensorsReader, c_bin: str, out_path: str):
+    lines = []
+
+    def add(kind: str, key: str, pad_k: int = 0):
+        fp, off, shape = rdr.get_meta(key)
+        if len(shape) == 1:
+            M, K = 1, shape[0]
+        elif len(shape) == 2:
+            M, K = shape[0], shape[1]
+        else:
+            M = shape[0]
+            K = 1
+            for d in shape[1:]:
+                K *= d
+        lines.append(f"{kind}\t{fp}\t{off}\t{M}\t{K}\t{pad_k}\n")
+
+    add("R", "vision_tower.patch_embed.proj.weight")
+    add("F", "vision_tower.patch_embed.proj.bias")
+    add("R", "vision_tower.pos_embed.weight")
+    for l in range(DEPTH):
+        p = f"vision_tower.blocks.{l}"
+        add("F", f"{p}.norm1.weight")
+        add("F", f"{p}.norm1.bias")
+        add("F", f"{p}.norm2.weight")
+        add("F", f"{p}.norm2.bias")
+        add("Q", f"{p}.attn.qkv.weight")
+        add("F", f"{p}.attn.qkv.bias")
+        add("Q", f"{p}.attn.proj.weight")
+        add("F", f"{p}.attn.proj.bias")
+        add("Q", f"{p}.mlp.linear_fc1.weight")
+        add("F", f"{p}.mlp.linear_fc1.bias")
+        add("Q", f"{p}.mlp.linear_fc2.weight", pad_k=INTER_PAD)
+        add("F", f"{p}.mlp.linear_fc2.bias")
+    add("F", "vision_tower.merger.norm.weight")
+    add("F", "vision_tower.merger.norm.bias")
+    add("Q", "vision_tower.merger.linear_fc1.weight")
+    add("F", "vision_tower.merger.linear_fc1.bias")
+    add("Q", "vision_tower.merger.linear_fc2.weight")
+    add("F", "vision_tower.merger.linear_fc2.bias")
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    subprocess.run([c_bin, out_path], input="".join(lines).encode("utf-8"), check=True)
+
+
 def main():
     t0 = time.time()
     rdr = SafetensorsReader(MODEL_DIR)
+    c_candidates = [
+        os.environ.get("PACK_VISION_BIN", ""),
+        os.path.join(REPO_ROOT, "build", "pack_vision_fast"),
+        os.path.join(REPO_ROOT, "scripts", "pack_vision_fast"),
+        os.path.join(REPO_ROOT, "pack_vision_fast"),
+    ]
+    c_bin = next((p for p in c_candidates if p and os.path.isfile(p) and os.access(p, os.X_OK)), None)
+    if c_bin:
+        pack_via_c_helper(rdr, c_bin, OUT_PATH)
+        rdr.close()
+        return
+    if np is None:
+        raise SystemExit("ERROR: numpy not installed and PACK_VISION_BIN not found.")
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
 
     # Reserve a 16 KB header (plenty for metadata + offset table for 27 blocks + patch/pos/merger)

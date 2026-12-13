@@ -143,6 +143,7 @@ static void q4v_gemm_q8_slice(int tid, int nt, void *vctx) {
     const uint8_t *w8 = m->w;
     const xq_cpu_t *xqs = c->xqs;
     const xpack_t *pk = c->pk;
+    (void)pk;
     const float *bias = m->bias;
 
     int r = r0;
@@ -271,7 +272,7 @@ static void q4v_gemm_q8_slice(int tid, int nt, void *vctx) {
         const uint16_t *sr = m->s + (size_t)r * (size_t)ng;
         const uint16_t *br = m->b + (size_t)r * (size_t)ng;
         float bval = bias ? bias[r] : 0.0f;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
         for (int b = 0; b < B; b++) {
             const xq_cpu_t *qb = &xqs[b];
             float acc = bval;
@@ -280,10 +281,10 @@ static void q4v_gemm_q8_slice(int tid, int nt, void *vctx) {
                 const int8_t  *qg = qb->q + g * 64;
                 int32x4_t vd0 = vdupq_n_s32(0), vd1 = vdupq_n_s32(0);
                 for (int i = 0; i < 64; i += 32) {
-                    vd0 = vusdotq_s32(vd0, vld1q_u8(wg + i),      vld1q_s8(qg + i));
-                    vd1 = vusdotq_s32(vd1, vld1q_u8(wg + i + 16), vld1q_s8(qg + i + 16));
+                    vd0 = q4_usdot_u8(vd0, vld1q_u8(wg + i),      vld1q_s8(qg + i));
+                    vd1 = q4_usdot_u8(vd1, vld1q_u8(wg + i + 16), vld1q_s8(qg + i + 16));
                 }
-                acc += (bf16_to_f32(sr[g]) * qb->sc[g]) * (float)vaddvq_s32(vaddq_s32(vd0, vd1)) + bf16_to_f32(br[g]) * qb->sx[g];
+                acc += (bf16_to_f32(sr[g]) * qb->sc[g]) * (float)(vaddvq_s32(vaddq_s32(vd0, vd1)) + q4_u8_bias(qb, g)) + bf16_to_f32(br[g]) * qb->sx[g];
             }
             c->y_all[(size_t)b * (size_t)ys + r] = acc;
         }
@@ -350,11 +351,15 @@ static void q4v_gemm_q8(cpu_pool_t *pool, const q4v_q8mat_t *m, const float *x_a
     const int tile = 512;
     const int alloc_b = (B < tile) ? B : tile;
     const int K = m->K, ng = K / 64;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
     xq_cpu_t *xqs  = (xq_cpu_t *)malloc((size_t)alloc_b * sizeof(xq_cpu_t));
+#if defined(__ARM_FEATURE_MATMUL_INT8)
     int8_t *xp_buf = (alloc_b >= 2) ? (int8_t *)malloc((size_t)(alloc_b / 2) * (size_t)K * 2) : NULL;
     float  *sc_buf = (alloc_b >= 2) ? (float  *)malloc((size_t)(alloc_b / 2) * (size_t)ng * 2 * sizeof(float)) : NULL;
     float  *sx_buf = (alloc_b >= 2) ? (float  *)malloc((size_t)(alloc_b / 2) * (size_t)ng * 2 * sizeof(float)) : NULL;
+#else
+    (void)ng;
+#endif
 #else
     xq_cpu_t *xqs  = NULL;
     (void)alloc_b; (void)ng;
@@ -372,12 +377,16 @@ static void q4v_gemm_q8(cpu_pool_t *pool, const q4v_q8mat_t *m, const float *x_a
         } else {
             quantize_x_batch(xb, cb, K, 64, xqs);
         }
+#elif defined(Q4_HAS_ARM_DOT)
+        quantize_x_batch_par(pool, xb, cb, K, 64, xqs);
 #endif
         q4v_gemm_ctx_t ctx = { m, xb, xqs, pk.xp ? &pk : NULL, cb, y_stride, y_all + (size_t)b0 * (size_t)y_stride };
         cpu_pool_run(pool, q4v_gemm_q8_slice, &ctx);
     }
 #if defined(__ARM_FEATURE_MATMUL_INT8)
     free(xp_buf); free(sc_buf); free(sx_buf);
+#endif
+#if defined(Q4_HAS_ARM_DOT)
     free(xqs);
 #endif
 }

@@ -375,6 +375,7 @@ static void gemm_q4_g64_slice(int tid, int nt, void *vctx) {
     const uint8_t *w4 = (const uint8_t *)m->w;
     const xq_cpu_t *xqs = c->xqs;
     const xpack_t *pk = c->pk;
+    (void)pk;
 
     int r = r0;
 #if defined(__ARM_FEATURE_MATMUL_INT8)
@@ -711,7 +712,8 @@ static void gemm_q4_g64_slice(int tid, int nt, void *vctx) {
         const uint8_t  *wr = w4 + (size_t)r * (size_t)(K / 2);
         const uint16_t *sr = m->s + (size_t)r * (size_t)ng;
         const uint16_t *br = m->b + (size_t)r * (size_t)ng;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
+        const uint8x16_t mask0f_d = vdupq_n_u8(0x0f);
         int b = 0;
         for (; b + 3 < B; b += 4) {
             const xq_cpu_t *q0 = &xqs[b + 0], *q1 = &xqs[b + 1], *q2 = &xqs[b + 2], *q3 = &xqs[b + 3];
@@ -719,29 +721,29 @@ static void gemm_q4_g64_slice(int tid, int nt, void *vctx) {
             for (int g = 0; g < ng; g++) {
                 const uint8_t *wg = wr + g * 32;
                 uint8x16_t r0v = vld1q_u8(wg), r1v = vld1q_u8(wg + 16);
-                uint8x16x2_t z0 = vzipq_u8(vandq_u8(r0v, mask0f), vshrq_n_u8(r0v, 4));
-                uint8x16x2_t z1 = vzipq_u8(vandq_u8(r1v, mask0f), vshrq_n_u8(r1v, 4));
+                uint8x16x2_t z0 = vzipq_u8(vandq_u8(r0v, mask0f_d), vshrq_n_u8(r0v, 4));
+                uint8x16x2_t z1 = vzipq_u8(vandq_u8(r1v, mask0f_d), vshrq_n_u8(r1v, 4));
                 float fs = bf16_to_f32(sr[g]), fb = bf16_to_f32(br[g]);
                 const int go = g * 64;
 
                 const int8_t *p0 = q0->q + go;
-                int32x4_t d0 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), z0.val[0], vld1q_s8(p0)), z1.val[0], vld1q_s8(p0 + 32));
-                int32x4_t e0 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), z0.val[1], vld1q_s8(p0 + 16)), z1.val[1], vld1q_s8(p0 + 48));
+                int32x4_t d0 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(p0)), z1.val[0], vld1q_s8(p0 + 32));
+                int32x4_t e0 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), z0.val[1], vld1q_s8(p0 + 16)), z1.val[1], vld1q_s8(p0 + 48));
                 a0 += (fs * q0->sc[g]) * (float)vaddvq_s32(vaddq_s32(d0, e0)) + fb * q0->sx[g];
 
                 const int8_t *p1 = q1->q + go;
-                int32x4_t d1 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), z0.val[0], vld1q_s8(p1)), z1.val[0], vld1q_s8(p1 + 32));
-                int32x4_t e1 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), z0.val[1], vld1q_s8(p1 + 16)), z1.val[1], vld1q_s8(p1 + 48));
+                int32x4_t d1 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(p1)), z1.val[0], vld1q_s8(p1 + 32));
+                int32x4_t e1 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), z0.val[1], vld1q_s8(p1 + 16)), z1.val[1], vld1q_s8(p1 + 48));
                 a1 += (fs * q1->sc[g]) * (float)vaddvq_s32(vaddq_s32(d1, e1)) + fb * q1->sx[g];
 
                 const int8_t *p2 = q2->q + go;
-                int32x4_t d2 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), z0.val[0], vld1q_s8(p2)), z1.val[0], vld1q_s8(p2 + 32));
-                int32x4_t e2 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), z0.val[1], vld1q_s8(p2 + 16)), z1.val[1], vld1q_s8(p2 + 48));
+                int32x4_t d2 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(p2)), z1.val[0], vld1q_s8(p2 + 32));
+                int32x4_t e2 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), z0.val[1], vld1q_s8(p2 + 16)), z1.val[1], vld1q_s8(p2 + 48));
                 a2 += (fs * q2->sc[g]) * (float)vaddvq_s32(vaddq_s32(d2, e2)) + fb * q2->sx[g];
 
                 const int8_t *p3 = q3->q + go;
-                int32x4_t d3 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), z0.val[0], vld1q_s8(p3)), z1.val[0], vld1q_s8(p3 + 32));
-                int32x4_t e3 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), z0.val[1], vld1q_s8(p3 + 16)), z1.val[1], vld1q_s8(p3 + 48));
+                int32x4_t d3 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(p3)), z1.val[0], vld1q_s8(p3 + 32));
+                int32x4_t e3 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), z0.val[1], vld1q_s8(p3 + 16)), z1.val[1], vld1q_s8(p3 + 48));
                 a3 += (fs * q3->sc[g]) * (float)vaddvq_s32(vaddq_s32(d3, e3)) + fb * q3->sx[g];
             }
             c->y_all[(size_t)(b + 0) * (size_t)M + r] = a0;
@@ -756,10 +758,10 @@ static void gemm_q4_g64_slice(int tid, int nt, void *vctx) {
                 const uint8_t *wg = wr + g * 32;
                 const int8_t  *qg = qb->q + g * 64;
                 uint8x16_t r0v = vld1q_u8(wg), r1v = vld1q_u8(wg + 16);
-                uint8x16x2_t z0 = vzipq_u8(vandq_u8(r0v, mask0f), vshrq_n_u8(r0v, 4));
-                uint8x16x2_t z1 = vzipq_u8(vandq_u8(r1v, mask0f), vshrq_n_u8(r1v, 4));
-                int32x4_t vd0 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), z0.val[0], vld1q_s8(qg)),      z1.val[0], vld1q_s8(qg + 32));
-                int32x4_t vd1 = vusdotq_s32(vusdotq_s32(vdupq_n_s32(0), z0.val[1], vld1q_s8(qg + 16)), z1.val[1], vld1q_s8(qg + 48));
+                uint8x16x2_t z0 = vzipq_u8(vandq_u8(r0v, mask0f_d), vshrq_n_u8(r0v, 4));
+                uint8x16x2_t z1 = vzipq_u8(vandq_u8(r1v, mask0f_d), vshrq_n_u8(r1v, 4));
+                int32x4_t vd0 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), z0.val[0], vld1q_s8(qg)),      z1.val[0], vld1q_s8(qg + 32));
+                int32x4_t vd1 = q4_usdot_u4_6(q4_usdot_u4_6(vdupq_n_s32(0), z0.val[1], vld1q_s8(qg + 16)), z1.val[1], vld1q_s8(qg + 48));
                 acc += (bf16_to_f32(sr[g]) * qb->sc[g]) * (float)vaddvq_s32(vaddq_s32(vd0, vd1)) + bf16_to_f32(br[g]) * qb->sx[g];
             }
             c->y_all[(size_t)b * (size_t)M + r] = acc;
@@ -868,7 +870,7 @@ static void gemm_q8_slice(int tid, int nt, void *vctx) {
         const uint8_t  *wr = w8 + (size_t)r * (size_t)K;
         const uint16_t *sr = m->s + (size_t)r * (size_t)ng;
         const uint16_t *br = m->b + (size_t)r * (size_t)ng;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
         int b = 0;
         for (; b + 3 < B; b += 4) {
             const xq_cpu_t *q0 = &xqs[b + 0], *q1 = &xqs[b + 1], *q2 = &xqs[b + 2], *q3 = &xqs[b + 3];
@@ -879,16 +881,16 @@ static void gemm_q8_slice(int tid, int nt, void *vctx) {
                 int32x4_t d0 = vdupq_n_s32(0), d1 = vdupq_n_s32(0), d2 = vdupq_n_s32(0), d3 = vdupq_n_s32(0);
                 for (int i = 0; i < gs; i += 16) {
                     uint8x16_t wv = vld1q_u8(wg + i);
-                    d0 = vusdotq_s32(d0, wv, vld1q_s8(q0->q + go + i));
-                    d1 = vusdotq_s32(d1, wv, vld1q_s8(q1->q + go + i));
-                    d2 = vusdotq_s32(d2, wv, vld1q_s8(q2->q + go + i));
-                    d3 = vusdotq_s32(d3, wv, vld1q_s8(q3->q + go + i));
+                    d0 = q4_usdot_u8(d0, wv, vld1q_s8(q0->q + go + i));
+                    d1 = q4_usdot_u8(d1, wv, vld1q_s8(q1->q + go + i));
+                    d2 = q4_usdot_u8(d2, wv, vld1q_s8(q2->q + go + i));
+                    d3 = q4_usdot_u8(d3, wv, vld1q_s8(q3->q + go + i));
                 }
                 float fs = bf16_to_f32(sr[g]), fb = bf16_to_f32(br[g]);
-                a0 += (fs * q0->sc[g]) * (float)vaddvq_s32(d0) + fb * q0->sx[g];
-                a1 += (fs * q1->sc[g]) * (float)vaddvq_s32(d1) + fb * q1->sx[g];
-                a2 += (fs * q2->sc[g]) * (float)vaddvq_s32(d2) + fb * q2->sx[g];
-                a3 += (fs * q3->sc[g]) * (float)vaddvq_s32(d3) + fb * q3->sx[g];
+                a0 += (fs * q0->sc[g]) * (float)(vaddvq_s32(d0) + q4_u8_bias(q0, g)) + fb * q0->sx[g];
+                a1 += (fs * q1->sc[g]) * (float)(vaddvq_s32(d1) + q4_u8_bias(q1, g)) + fb * q1->sx[g];
+                a2 += (fs * q2->sc[g]) * (float)(vaddvq_s32(d2) + q4_u8_bias(q2, g)) + fb * q2->sx[g];
+                a3 += (fs * q3->sc[g]) * (float)(vaddvq_s32(d3) + q4_u8_bias(q3, g)) + fb * q3->sx[g];
             }
             c->y_all[(size_t)(b + 0) * (size_t)M + r] = a0;
             c->y_all[(size_t)(b + 1) * (size_t)M + r] = a1;
@@ -903,10 +905,10 @@ static void gemm_q8_slice(int tid, int nt, void *vctx) {
                 const int8_t  *qg = qb->q + g * gs;
                 int32x4_t vd0 = vdupq_n_s32(0), vd1 = vdupq_n_s32(0);
                 for (int i = 0; i < gs; i += 32) {
-                    vd0 = vusdotq_s32(vd0, vld1q_u8(wg + i),      vld1q_s8(qg + i));
-                    vd1 = vusdotq_s32(vd1, vld1q_u8(wg + i + 16), vld1q_s8(qg + i + 16));
+                    vd0 = q4_usdot_u8(vd0, vld1q_u8(wg + i),      vld1q_s8(qg + i));
+                    vd1 = q4_usdot_u8(vd1, vld1q_u8(wg + i + 16), vld1q_s8(qg + i + 16));
                 }
-                acc += (bf16_to_f32(sr[g]) * qb->sc[g]) * (float)vaddvq_s32(vaddq_s32(vd0, vd1)) + bf16_to_f32(br[g]) * qb->sx[g];
+                acc += (bf16_to_f32(sr[g]) * qb->sc[g]) * (float)(vaddvq_s32(vaddq_s32(vd0, vd1)) + q4_u8_bias(qb, g)) + bf16_to_f32(br[g]) * qb->sx[g];
             }
             c->y_all[(size_t)b * (size_t)M + r] = acc;
         }
@@ -935,7 +937,7 @@ typedef struct {
 static void quantize_x_batch_worker(int tid, int nt, void *vctx) {
     const quant_x_ctx_t *c = (const quant_x_ctx_t *)vctx;
     int b0 = (c->B * tid) / nt, b1 = (c->B * (tid + 1)) / nt;
-#if defined(__ARM_FEATURE_MATMUL_INT8)
+#if defined(Q4_HAS_ARM_DOT)
     for (int b = b0; b < b1; b++) quantize_x_cpu(c->x_all + (size_t)b * (size_t)c->K, c->K, c->gs, &c->xqs[b]);
 #else
     for (int b = b0; b < b1; b++) c->xqs[b].gs = c->gs;
@@ -1115,7 +1117,7 @@ static void bf16_gemm_par(cpu_pool_t *pool, const uint16_t *w, int M, int K, con
 }
 
 /* ---------------- Hexagon v79 Batched Q4/Q6 GEMM Dispatch (B=2..4) ---------------- */
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
 static void npu_submit_q4_gemm1(npu_ctx_t *npu, const qmat_t *mat, const float *x_all, int B) {
     size_t x_bytes = (size_t)B * (size_t)mat->in_dim * sizeof(float);
     memcpy(npu->io_buf + Q4_NPU_IO_X_OFF, x_all, x_bytes);
@@ -1476,7 +1478,7 @@ static void hc_coll_worker(int tid, int nt, void *vctx) {
 /* F4-2: Collapse from ALREADY-normalized Hn_all[B][8192] (enables L2-hot fused inject_res + rmsnorm!) */
 static void hc_collapse_batch_prenorm(q4_model_t *m, const hc_weights_t *hc, const float *Hn_all, int B,
                                       float *x_in_all, float *inj_all) {
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 &&
         hc->down.w_va && hc->down.bits == 4 && hc->up.w_va && hc->up.bits == 4 &&
         (!inj_all || hc->inject.w_va)) {
@@ -1584,7 +1586,7 @@ static void hc_collapse_batch(q4_model_t *m, const hc_weights_t *hc, const float
         hc_collapse(m, hc, H_all, Hn_all, x_in_all, inj_all);
         return;
     }
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 &&
         hc->down.w_va && hc->down.bits == 4 && hc->up.w_va && hc->up.bits == 4 &&
         (!inj_all || hc->inject.w_va)) {
@@ -2542,7 +2544,7 @@ static void run_linear_attn_batch_ex(q4_model_t *m, int l, const float *x_all, i
     float a_all[Q4_PREFILL_DENSE_B * Q4_LA_HV], b_all[Q4_PREFILL_DENSE_B * Q4_LA_HV];
 
     double tp0 = now_s();
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->la_qkv.w_va && lw->la_qkv.bits == 4) {
         /* Dual-Chip Parallelism: la_qkv (8 MB) on zero-spill Hexagon v79 Q4_GEMM || la_z + la_a + la_b on 8 Oryon cores! */
         npu_submit_q4_gemm1(&m->npu, &lw->la_qkv, x_all, B);
@@ -2657,7 +2659,7 @@ static void run_linear_attn_batch_ex(q4_model_t *m, int l, const float *x_all, i
     m->p_la_state_s += tp2 - tp1;
     if (skip_out_proj && ds) return;
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->la_out.w_va && lw->la_out.bits == 4) {
         if (m->npu_gemm_out) {
             /* Single-read spill-free Hexagon v79 Q4_OP_Q4_GEMM (1x DDR read!) */
@@ -2847,7 +2849,7 @@ static void run_linear_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_a
     float a_all[4 * Q4_LA_HV], b_all[4 * Q4_LA_HV];
 
     double tp0 = now_s();
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->la_qkv.w_va && lw->la_qkv.bits == 4) {
         npu_submit_q4_gemm1(&m->npu, &lw->la_qkv, x_all, B_act);
         quantize_x_batch(x_all, B_act, Q4_D, 64, xqs);
@@ -2909,7 +2911,7 @@ static void run_linear_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_a
     double tp2 = now_s();
     m->p_la_state_s += tp2 - tp1;
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->la_out.w_va && lw->la_out.bits == 4) {
         if (m->npu_gemm_out) {
             npu_submit_q4_gemm1(&m->npu, &lw->la_out, y_norm_all, B_act);
@@ -3789,7 +3791,7 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
     xq_cpu_t *xqs     = ds ? ds->xqs    : (xq_cpu_t *)malloc((size_t)B * sizeof(xq_cpu_t));
 
     double tf0 = now_s();
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->fa_q.w_va && lw->fa_q.bits == 4) {
         npu_submit_q4_gemm1(&m->npu, &lw->fa_q, x_all, B);
         quantize_x_batch(x_all, B, Q4_D, 64, xqs);
@@ -3923,7 +3925,7 @@ static void run_full_attn_batch_ex2(q4_model_t *m, int l, const float *x_all, in
         return;
     }
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 && lw->fa_o.w_va && lw->fa_o.bits == 4) {
         if (m->npu_gemm_out) {
             npu_submit_q4_gemm1(&m->npu, &lw->fa_o, o_in_all, B);
@@ -3976,7 +3978,7 @@ static void run_full_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_all
     xq_cpu_t *xqs     = ds->xqs;
 
     double tf0 = now_s();
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->fa_q.w_va && lw->fa_q.bits == 4) {
         npu_submit_q4_gemm1(&m->npu, &lw->fa_q, x_all, B_act);
         quantize_x_batch(x_all, B_act, Q4_D, 64, xqs);
@@ -4053,7 +4055,7 @@ static void run_full_attn_batch_loop_p1(q4_model_t *m, int l, const float *x_all
     double tf2 = now_s();
     m->p_fa_attn_s += tf2 - tf1;
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && m->npu.dense_npu && B_act >= 2 && B_act <= 4 && lw->fa_o.w_va && lw->fa_o.bits == 4) {
         if (m->npu_gemm_out) {
             npu_submit_q4_gemm1(&m->npu, &lw->fa_o, o_in_all, B_act);
@@ -4311,7 +4313,7 @@ typedef struct {
     int exp_ids[Q4_SPEC_MAX];
     int active;
     _Atomic int next_io;
-    _Atomic uint8_t ready[Q4_SPEC_MAX];
+    _Atomic uint8_t remaining[Q4_SPEC_MAX];
 } f2a_spec_io_t;
 
 static f2a_spec_io_t g_spec_io;
@@ -4341,6 +4343,22 @@ static void ensure_batch_scratch(void) {
     }
 }
 
+/* Opt-in decode-only MoE active top-k & EMNLP 2026 Eq. 4 norm preservation (default k=8 lossless).
+ * Inspired by @mingyeye's zenodante/hexagon-qwen4-v75 (MIT). Prefill stays exact k=8 for lossless 128K KV. */
+static int g_moe_active_k = Q4_TOP_K;
+static int g_moe_eq4 = 0;
+
+/* Split 1-2 expert O_DIRECT reads across all 4 io_pool threads (opt-in --split-io 1 for NVMe + dedicated I/O cores).
+ * Default 0: on all-compute-core Android UFS 4.0 (SM8750), 1-part kernel block splitting avoids 12-on-8 CFS contention
+ * (measured 7.35 vs 5.49 tok/s). Q4_EXPERT_STRIDE = 1,769,472 B = 432 * 4096 B preserves strict 4 KiB alignment.
+ * Inspired by @mingyeye's zenodante/hexagon-qwen4-v75 (MIT). */
+static int g_io_split_reads = 0; /* 0 = 1-part (default SM8750 UFS 4.0 winner), 1 = 4-part (1 miss)/2-part (2 misses), 2 = 1-miss only */
+static inline int expert_read_parts(int count) {
+    if (!g_io_split_reads || (Q4_EXPERT_STRIDE % (4 * 4096)) != 0) return 1;
+    if (g_io_split_reads == 2) return (count == 1) ? 4 : 1;
+    return (count == 1) ? 4 : (count == 2) ? 2 : 1;
+}
+
 /* F2a-2: Pure O_DIRECT speculative UFS prefetcher (NEVER mutates cache metadata; writes only g_spec_buf[0..3]!) */
 static void spec_pure_io_worker(int tid, int nt, void *vctx) {
     (void)tid; (void)nt;
@@ -4348,20 +4366,25 @@ static void spec_pure_io_worker(int tid, int nt, void *vctx) {
     expert_cache_t *ec = s->ec;
     int fd = (ec->fd_direct >= 0) ? ec->fd_direct : ec->fd_normal;
 
+    const int parts = expert_read_parts(s->n_cand);
+    const size_t part_sz = (size_t)Q4_EXPERT_STRIDE / (size_t)parts;
+    const int total_jobs = s->n_cand * parts;
     for (;;) {
-        int j = atomic_fetch_add_explicit(&s->next_io, 1, memory_order_relaxed);
-        if (j >= s->n_cand) break;
+        int job = atomic_fetch_add_explicit(&s->next_io, 1, memory_order_relaxed);
+        if (job >= total_jobs) break;
+        int j = job / parts;
+        size_t part_off = (size_t)(job % parts) * part_sz;
         int key = s->layer * Q4_N_EXPERTS + s->exp_ids[j];
-        off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE;
-        uint8_t *rd = g_spec_buf[j];
+        off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE + (off_t)part_off;
+        uint8_t *rd = g_spec_buf[j] + part_off;
         size_t done = 0;
-        while (done < Q4_EXPERT_STRIDE) {
-            ssize_t r = pread(fd, rd + done, Q4_EXPERT_STRIDE - done, off + (off_t)done);
+        while (done < part_sz) {
+            ssize_t r = pread(fd, rd + done, part_sz - done, off + (off_t)done);
             if (r <= 0) {
                 if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
                     done = 0;
-                    while (done < Q4_EXPERT_STRIDE) {
-                        ssize_t r2 = pread(ec->fd_normal, rd + done, Q4_EXPERT_STRIDE - done, off + (off_t)done);
+                    while (done < part_sz) {
+                        ssize_t r2 = pread(ec->fd_normal, rd + done, part_sz - done, off + (off_t)done);
                         if (r2 <= 0) { fprintf(stderr, "FATAL: spec expert pread errno=%d\n", errno); exit(1); }
                         done += (size_t)r2;
                     }
@@ -4371,7 +4394,7 @@ static void spec_pure_io_worker(int tid, int nt, void *vctx) {
             }
             done += (size_t)r;
         }
-        atomic_store_explicit(&s->ready[j], 1, memory_order_release);
+        atomic_fetch_sub_explicit(&s->remaining[j], 1, memory_order_acq_rel);
     }
 }
 
@@ -4418,7 +4441,8 @@ static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int
         float se = 0.0f;
         for (int i = 0; i < Q4_N_EXPERTS; i++) { lg[i] = expf(lg[i] - ml); se += lg[i]; }
         float inv_se = 1.0f / se;
-        for (int k = 0; k < Q4_TOP_K; k++) {
+        const int act_k = g_moe_active_k;
+        for (int k = 0; k < act_k; k++) {
             int best = -1; float bv = -1.0f;
             for (int i = 0; i < Q4_N_EXPERTS; i++) if (lg[i] > bv) { bv = lg[i]; best = i; }
             if (best < 0 || bv <= 0.0f) break;
@@ -4453,9 +4477,10 @@ static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int
     g_spec_io.ec = ec;
     g_spec_io.layer = l;
     g_spec_io.n_cand = nc;
+    const uint8_t spec_parts = (uint8_t)expert_read_parts(nc);
     for (int i = 0; i < nc; i++) {
         g_spec_io.exp_ids[i] = cands[i];
-        atomic_init(&g_spec_io.ready[i], 0);
+        atomic_init(&g_spec_io.remaining[i], spec_parts);
     }
     atomic_init(&g_spec_io.next_io, 0);
     g_spec_io.active = 1;
@@ -4474,7 +4499,7 @@ typedef struct {
     uint8_t **miss_ptrs;
     int n_indices;
     _Atomic int next_io;
-    _Atomic uint8_t ready[Q4_N_EXPERTS];
+    _Atomic uint8_t remaining[Q4_N_EXPERTS];
 } f1a_pure_io_t;
 
 static f1a_pure_io_t g_f1a_io;
@@ -4485,22 +4510,27 @@ static void batch_miss_pure_io_worker(int tid, int nt, void *vctx) {
     expert_cache_t *ec = w->ec;
     int fd = (ec->fd_direct >= 0) ? ec->fd_direct : ec->fd_normal;
 
+    const int parts = expert_read_parts(w->n_indices);
+    const size_t part_sz = (size_t)Q4_EXPERT_STRIDE / (size_t)parts;
+    const int total_jobs = w->n_indices * parts;
     for (;;) {
-        int j = atomic_fetch_add_explicit(&w->next_io, 1, memory_order_relaxed);
-        if (j >= w->n_indices) break;
+        int job = atomic_fetch_add_explicit(&w->next_io, 1, memory_order_relaxed);
+        if (job >= total_jobs) break;
+        int j = job / parts;
+        size_t part_off = (size_t)(job % parts) * part_sz;
         const uniq_exp_t *ue = &w->uexps[w->indices[j]];
         int key = w->layer * Q4_N_EXPERTS + ue->exp_id;
-        off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE;
-        uint8_t *rd = w->miss_ptrs[j];
+        off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE + (off_t)part_off;
+        uint8_t *rd = w->miss_ptrs[j] + part_off;
 
         size_t done = 0;
-        while (done < Q4_EXPERT_STRIDE) {
-            ssize_t r = pread(fd, rd + done, Q4_EXPERT_STRIDE - done, off + (off_t)done);
+        while (done < part_sz) {
+            ssize_t r = pread(fd, rd + done, part_sz - done, off + (off_t)done);
             if (r <= 0) {
                 if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
                     done = 0;
-                    while (done < Q4_EXPERT_STRIDE) {
-                        ssize_t r2 = pread(ec->fd_normal, rd + done, Q4_EXPERT_STRIDE - done, off + (off_t)done);
+                    while (done < part_sz) {
+                        ssize_t r2 = pread(ec->fd_normal, rd + done, part_sz - done, off + (off_t)done);
                         if (r2 <= 0) { fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1); }
                         done += (size_t)r2;
                     }
@@ -4510,7 +4540,7 @@ static void batch_miss_pure_io_worker(int tid, int nt, void *vctx) {
             }
             done += (size_t)r;
         }
-        atomic_store_explicit(&w->ready[j], 1, memory_order_release);
+        atomic_fetch_sub_explicit(&w->remaining[j], 1, memory_order_acq_rel);
     }
 }
 
@@ -4555,14 +4585,14 @@ static void f1a_cpu_moe_worker(int tid, int nt, void *vctx) {
                              x_sub, xq_sub, fg_all, fu_all, xq_h, yd_all, y_me);
     }
 
-    /* 2. Drain remaining UFS misses immediately as io_pool signals ready[j]==1 */
+    /* 2. Drain remaining UFS misses immediately as io_pool signals remaining[j]==0 */
     if (w->n_miss > 0) {
         int idle_spins = 0;
         double wait_start = 0.0;
         while (atomic_load_explicit(&w->miss_done, memory_order_acquire) < w->n_miss) {
             int picked = -1;
             for (int j = 0; j < w->n_miss; j++) {
-                if (atomic_load_explicit(&w->io->ready[j], memory_order_acquire) &&
+                if (atomic_load_explicit(&w->io->remaining[j], memory_order_acquire) == 0 &&
                     atomic_load_explicit(&w->miss_claimed[j], memory_order_relaxed) == 0) {
                     if (atomic_exchange_explicit(&w->miss_claimed[j], 1, memory_order_acq_rel) == 0) {
                         picked = j;
@@ -4594,6 +4624,21 @@ static void f1a_cpu_moe_worker(int tid, int nt, void *vctx) {
 static void batch_miss_deferred_copy_worker(int tid, int nt, void *vctx) {
     (void)vctx;
     while (atomic_load_explicit(&g_io_pool.pending_y, memory_order_acquire) != 0) cpu_relax();
+    if (g_io_split_reads && nt > 1) {
+        size_t start = (((size_t)Q4_EXPERT_STRIDE * (size_t)tid) / (size_t)nt) & ~(size_t)63u;
+        size_t end   = (tid + 1 == nt)
+                     ? (size_t)Q4_EXPERT_STRIDE
+                     : ((((size_t)Q4_EXPERT_STRIDE * (size_t)(tid + 1)) / (size_t)nt) & ~(size_t)63u);
+        size_t len = end - start;
+        for (int i = 0; i < g_batch_dcopy.n_copies; i++) {
+            uint8_t *dst = g_batch_dcopy.dst[i] + start;
+            if (g_batch_dcopy.demote_dst[i]) {
+                memcpy(g_batch_dcopy.demote_dst[i] + start, dst, len);
+            }
+            memcpy(dst, g_batch_dcopy.src[i] + start, len);
+        }
+        return;
+    }
     for (int i = tid; i < g_batch_dcopy.n_copies; i += nt) {
         if (g_batch_dcopy.demote_dst[i]) {
             memcpy(g_batch_dcopy.demote_dst[i], g_batch_dcopy.dst[i], Q4_EXPERT_STRIDE);
@@ -4689,18 +4734,21 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
         for (int i = 0; i < Q4_N_EXPERTS; i++) { lg[i] = expf(lg[i] - max_l); sum_e += lg[i]; }
         for (int i = 0; i < Q4_N_EXPERTS; i++) lg[i] /= sum_e;
 
+        const int act_k = g_moe_active_k;
+        const int pick_k = (g_moe_eq4 && act_k < Q4_TOP_K) ? Q4_TOP_K : act_k;
         int top_idx[Q4_TOP_K];
         float top_w[Q4_TOP_K];
-        for (int k = 0; k < Q4_TOP_K; k++) {
+        for (int k = 0; k < pick_k; k++) {
             int best = -1; float bv = -1.0f;
             for (int i = 0; i < Q4_N_EXPERTS; i++) if (lg[i] > bv) { bv = lg[i]; best = i; }
             top_idx[k] = best; top_w[k] = bv; lg[best] = -2.0f;
         }
+        /* Eq. 4: normalize surviving act_k weights by full top-8 denominator (routed experts only; shared_expert untouched). */
         float wsum = 0.0f;
-        for (int k = 0; k < Q4_TOP_K; k++) wsum += top_w[k];
-        for (int k = 0; k < Q4_TOP_K; k++) top_w[k] /= wsum;
+        for (int k = 0; k < pick_k; k++) wsum += top_w[k];
+        for (int k = 0; k < act_k; k++) top_w[k] /= wsum;
 
-        for (int k = 0; k < Q4_TOP_K; k++) {
+        for (int k = 0; k < act_k; k++) {
             int e = top_idx[k];
             int ui = exp_to_u[e];
             if (ui < 0) {
@@ -5011,7 +5059,7 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
     int npu_launched = 0;
     int sh_on_npu = 0;
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (m->npu.enabled && ec->npu_backed && B >= 1 && B <= 4) {
         /* F2a-1: Fold 4-bit g64 shared_expert as Expert #0 + ALL deduplicated Tier-1 HITs into ONE Q4_OP_MOE_Q4_BATCH! */
         q4_moe_batch_exp_t npu_exps[Q4_MOE_BATCH_MAX_EXP];
@@ -5107,7 +5155,8 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
         g_f1a_io.miss_ptrs = rem_miss_ptrs;
         g_f1a_io.n_indices = n_rem_miss;
         atomic_init(&g_f1a_io.next_io, 0);
-        for (int j = 0; j < n_rem_miss; j++) atomic_init(&g_f1a_io.ready[j], 0);
+        const uint8_t miss_parts = (uint8_t)expert_read_parts(n_rem_miss);
+        for (int j = 0; j < n_rem_miss; j++) atomic_init(&g_f1a_io.remaining[j], miss_parts);
         if (g_batch_dcopy.n_copies > 0) {
             io_pool_start_raw2(batch_miss_pure_io_worker, batch_miss_deferred_copy_worker, &g_f1a_io);
         } else {
@@ -5250,7 +5299,7 @@ static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, f
         ec->io_time_s += spec_wait_s;
     }
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (npu_launched) {
         double tn0 = now_s();
         float y_npu[4 * Q4_D];
@@ -5421,7 +5470,7 @@ static void q4_forward_batch_ex(q4_model_t *m, const int32_t *toks, int B,
 
         double td0 = now_s();
         double th0 = td0;
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
         if (l >= 1 && g_spec_p > 0 && m->npu.enabled && m->npu.dense_npu && B >= 2 && B <= 4 &&
             m->layers[l].attn_hc.down.w_va && m->layers[l].attn_hc.down.bits == 4 &&
             m->layers[l].attn_hc.up.w_va && m->layers[l].attn_hc.up.bits == 4 &&
@@ -5615,7 +5664,7 @@ static void q4_forward_batch_ex(q4_model_t *m, const int32_t *toks, int B,
                             }
                             double td0 = now_s();
                             double th0 = td0;
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
                             if (g_spec_p > 0 && m->npu.enabled && m->npu.dense_npu &&
                                 m->layers[cl].attn_hc.down.w_va && m->layers[cl].attn_hc.down.bits == 4 &&
                                 m->layers[cl].attn_hc.up.w_va && m->layers[cl].attn_hc.up.bits == 4 &&
@@ -5858,7 +5907,7 @@ static inline void macro_scatter_slabs(macro_moe_ctx_t *w, const uint16_t *tok_i
     }
 }
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
 #define Q4_MISS_QX_OFF (4u * 1024u * 1024u) /* [4 MiB .. 8.5 MiB) inside 15 MiB ec->miss_buf -> 0 extra rpcmem! */
 
 typedef struct {
@@ -6422,7 +6471,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
     int cpu_jobs[Q4_N_EXPERTS], n_cpu_jobs = 0;
     int t1_warm_jobs[Q4_N_EXPERTS], n_t1_warm = 0;
     int t1_jobs[Q4_N_EXPERTS],  n_t1_jobs  = 0;
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     int use_npu_moe = (m->npu.enabled && m->npu.dense_npu && ec->npu_backed && ec->n_tier1 > 0);
     if (use_npu_moe && ec->miss_buf && ec->miss_va && M <= Q4_PREFILL_MACRO_HI) {
         deinterleave_qx_ctx_t qc = { xqs, (q4_moe_qx_t *)(ec->miss_buf + Q4_MISS_QX_OFF), M };
@@ -6479,7 +6528,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
     atomic_init(&ctx.cpu_ht, ((uint64_t)(uint32_t)n_cpu_jobs << 32));
     atomic_init(&ctx.t1_ht,  ((uint64_t)(uint32_t)n_t1_jobs  << 32));
 
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     pthread_t npu_th;
     int npu_started = 0;
     if (use_npu_moe && (n_t1_jobs > 0 || (n_cpu_jobs > 0 && ec->miss_buf && ec->miss_va && ec->direct_bounce[0]))) {
@@ -6487,7 +6536,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
     }
 #endif
     cpu_pool_run(&m->pool, macro_moe_worker, &ctx);
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     if (npu_started) pthread_join(npu_th, NULL);
 #endif
     for (int u = 0; u < n_exps; u++) { free(exps[u].tok_idx); free(exps[u].tok_w); }
@@ -6497,7 +6546,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
     float *su   = (float *)malloc(Q4_PREFILL_DENSE_B * Q4_MOE_INTER * sizeof(float));
     float *y_sh = (float *)malloc(Q4_PREFILL_DENSE_B * Q4_D * sizeof(float));
     float g_raw[Q4_PREFILL_DENSE_B];
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
     const int sh_fused_macro = (use_npu_moe && ec->miss_buf && ec->miss_va && M <= Q4_PREFILL_MACRO_HI &&
                                 lw->sh_gate.bits == 4 && lw->sh_gate.w_va != 0u &&
                                 lw->sh_up.w_va   == lw->sh_gate.w_va + Q4_EXPERT_ONE &&
@@ -6506,7 +6555,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
     for (int b0 = 0; b0 < M; b0 += Q4_PREFILL_DENSE_B) {
         int B = M - b0; if (B > Q4_PREFILL_DENSE_B) B = Q4_PREFILL_DENSE_B;
         const float *xb = x_all + (size_t)b0 * Q4_D;
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
         if (sh_fused_macro && B >= 16) {
             /* F4-1b: Single-call zero-DMA fused VTCM Q4_OP_MOE_Q4_MACRO for sh_exp (reuses layer-once qx_va!)
              * Hexagon runs gate+up+silu+down(64) || 8 Oryon cores run sh_exp_gate(128) + sh_exp(64) + scatter! */
@@ -6611,7 +6660,7 @@ static void run_moe_mlp_macro(q4_model_t *m, int l, const float *x_all, int M, f
 #else
         for (int i = 0; i < B * Q4_MOE_INTER; i++) sg[i] = silu_f(sg[i]) * su[i];
 #endif
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
         qmat_gemm_dual_large(m, &lw->sh_down, sg, NULL, B, y_sh);
 #else
         qmat_gemm_cpu(&m->pool, &lw->sh_down, sg, B, y_sh);
@@ -6765,7 +6814,7 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
 
         double t_ple = 0, t_hc = 0, t_la = 0, t_fa = 0, t_moe = 0, t_res = 0;
         double lap0 = m->p_la_proj_s, las0 = m->p_la_state_s, fap0 = m->p_fa_proj_s, faa0 = m->p_fa_attn_s;
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
         g_npu_gl_calls = 0; g_npu_gl_dsp_s = 0.0; g_npu_gl_wait_s = 0.0; g_npu_gl_cp_s = 0.0;
         g_npu_mm_exps = 0; g_npu_mm_toks = 0; g_npu_mm_dsp_s = 0.0;
 #endif
@@ -6818,13 +6867,13 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
             }
         }
         fprintf(stderr, "  [PREFILL M=%d] ple=%.2fs hc=%.2fs la=%.2fs(p=%.2f,s=%.2f) fa=%.2fs(p=%.2f,a=%.2f) moe=%.2fs res=%.2fs"
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
                 " | npu_gl=%llu(dsp=%.2fs,wait=%.2fs,cp=%.2fs) npu_mm=%llu(toks=%llu,dsp=%.2fs) adp=%.0f/%.0f/%.0f/%.0f"
 #endif
                 "\n",
                 M, t_ple, t_hc, t_la, m->p_la_proj_s - lap0, m->p_la_state_s - las0,
                 t_fa, m->p_fa_proj_s - fap0, m->p_fa_attn_s - faa0, t_moe, t_res
-#ifdef __ANDROID__
+#ifdef Q4_HAS_HEXAGON_NPU
                 , (unsigned long long)g_npu_gl_calls, g_npu_gl_dsp_s, g_npu_gl_wait_s, g_npu_gl_cp_s
                 , (unsigned long long)g_npu_mm_exps, (unsigned long long)g_npu_mm_toks, g_npu_mm_dsp_s
                 , g_adapt_hc_inj.pct, g_adapt_hc_no.pct, g_adapt_la_qkv.pct, g_adapt_faq_c1.pct

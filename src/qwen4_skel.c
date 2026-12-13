@@ -270,11 +270,19 @@ static inline void hvx_reduce_2x16_i32(HVX_Vector a, int32_t *out0, int32_t *out
 }
 
 /* ---------------- Persistent State & VTCM Scratchpad ---------------- */
+/* Auto-adapt HVX worker count for 4-thread v73/v75 vs 6-thread v79+ (fix from @mingyeye's zenodante/hexagon-qwen4-v75, MIT). */
+#ifndef N_HVX_THREADS
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 79)
+#define N_HVX_THREADS 4
+#else
 #define N_HVX_THREADS 6
+#endif
+#endif
 #define MAX_MAPS      32
 #define Q4_D          2048
 #define Q4_MOE_INTER  512
 #define Q4_EXPERT_ONE 589824u
+#define Q4_MOE_DOWN_MAX_ROWS ((((Q4_D + N_HVX_THREADS - 1) / N_HVX_THREADS) + 15) & ~15)
 
 typedef struct {
     /* Quantized activation for Q8 / Q6P GEMV (up to K=8192) */
@@ -376,7 +384,7 @@ static dspqueue_t g_dq = 0;
 static unsigned int g_qtid = 0;
 static uint8_t g_qstack[24576] __attribute__((aligned(64)));
 
-static uint8_t g_hvx_stacks[N_HVX_THREADS][24576] __attribute__((aligned(64)));
+static uint8_t g_hvx_stacks[N_HVX_THREADS][32768] __attribute__((aligned(64)));
 static unsigned int g_hvx_tids[N_HVX_THREADS];
 static atomic_uint g_job_seq, g_job_pending, g_job_stop, g_q_stop;
 static int g_pool_up = 0;
@@ -1411,7 +1419,7 @@ static void exec_moe_down(int tid) {
     float *Y = (float *)(g_io_base + g_cur_moe.y_off);
     const HVX_Vector mask0f = Q6_V_vsplat_R(0x0f0f0f0f);
 
-    float y_acc[352] __attribute__((aligned(64)));
+    float y_acc[Q4_MOE_DOWN_MAX_ROWS] __attribute__((aligned(64)));
     if (g_cur_moe.accumulate) {
         for (int i = 0; i < nrows; i++) y_acc[i] = Y[r0 + i];
     } else {
@@ -3433,7 +3441,7 @@ static void exec_moe_b_down(int tid) {
     float *Y_all = (float *)(g_io_base + g_cur_moe_b.y_off);
     const HVX_Vector mask0f = Q6_V_vsplat_R(0x0f0f0f0f);
 
-    float y_acc[4][352] __attribute__((aligned(64)));
+    float y_acc[4][Q4_MOE_DOWN_MAX_ROWS] __attribute__((aligned(64)));
     for (int b = 0; b < B; b++) {
         for (int i = 0; i < nrows; i++) y_acc[b][i] = 0.0f;
     }
