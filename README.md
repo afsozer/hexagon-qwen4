@@ -207,7 +207,7 @@ adb shell '
 | Path | Description |
 |---|---|
 | `src/qwen4_engine.c` | Core runtime, FastRPC/rpcmem/dspqueue bridge, Asymmetric `g64` KV + `.kvswap`, W-TinyLFU expert cache, Row-Split `lm_head`, CLI |
-| `src/qwen4_skel.c`, `src/q4_npu_cmd.h`, `src/hexagon_skel.lds` | Zero-SDK Hexagon v79 HVX-128B kernels, 128-byte command protocol, QuRT ELF linker script |
+| `src/qwen4_skel.c`, `src/q4_npu_cmd.h`, `src/hexagon_skel.lds` | Zero-SDK Hexagon v73/v75/v79 HVX-128B kernels (auto 4/6 HVX threads), 128-byte command protocol, QuRT ELF linker script |
 | `src/qwen4_batch.h` | Auto-adaptive Dual-Chip prefill, union-block `i8mm` FlashAttention, Chunkwise WY DeltaNet, ping-pong Macro-MoE, speculative UFS prefetch |
 | `src/qwen4_mtp.h` | Native 4-bit MTP drafter, 4K INT8 ring KV, dynamic `K=0/1/2` + Loop-Aware MTP gate, shared 65K shortlist verification |
 | `src/qwen4_loop.h` | `22.8 MiB Q4LP` zero-LoRA recurrent-depth sidecar loader, `commit_p1` workspace entry, 4 core mixers, syndrome early-exit (`Auto`/`T2`/`T3`) |
@@ -216,8 +216,19 @@ adb shell '
 | `src/qwen4_tok.h`, `src/requant_dense_q4.c` | Zero-dependency BPE tokenizer and 4-bit `g64` dense weight requantizer |
 | `src/hello_*.c`, `src/npu_*.c`, `src/probe_cdsp.c`, `src/test_*.c`, `src/ufs_bench.c` | Standalone FastRPC, HVX Turbo+, VTCM, and UFS `O_DIRECT` hardware probes and microbenchmarks |
 | `android/` | Standalone pure-Java offline reference Android app (`build_apk.sh`, embedded JNI + Hexagon v79 engine, Loop selector + depth badge, vision, multi-session checkpoints, local tool calling, Markdown workspace) |
-| `scripts/` | Weight packing (`pack_*.py`, including zero-dependency `pack_loop_sidecar.py`), golden reference generator (`gen_golden.py`), optional headless ADB server script (`hexa-server.sh`) |
+| `scripts/` | Weight packing (`pack_*.py`, optional zero-numpy `pack_engram_fast.c` and `pack_vision_fast.c`, zero-dependency `pack_loop_sidecar.py`), golden reference generator (`gen_golden.py`), optional headless ADB server script (`hexa-server.sh`) |
 | `docs/` | Model architecture specification ([docs/qwen4-spec.md](docs/qwen4-spec.md)) and detailed Turkish engineering log ([docs/README.md](docs/README.md)) |
+
+---
+
+## Community Ports & Acknowledgments
+
+- **[zenodante/hexagon-qwen4-v75](https://github.com/zenodante/hexagon-qwen4-v75)** by **@mingyeye** (MIT): Hexagon v75 (`4xHVX`) and Linux aarch64 port for the Arduino VENTUNO Q (QCS8275). The following upstream `v1.2` improvements were ported from or inspired by this work:
+  - 4-thread HVX `y_acc` stack overflow fix (`Q4_MOE_DOWN_MAX_ROWS`, auto `N_HVX_THREADS` for v73/v75 vs v79, 32 KiB worker stacks)
+  - Linux FastRPC decoupling (`Q4_HAS_HEXAGON_NPU`, `-DQ4_LINUX_NPU`, `libcdsprpc.so.1`, `--skel-dir`, elastic 6 GiB Tier-2 via `--t2-mb`)
+  - ARMv8.2-A `dotprod` (`vdotq_s32`) fallback for CPUs without `i8mm`
+  - Zero-numpy C weight packers (`scripts/pack_engram_fast.c`, `scripts/pack_vision_fast.c`)
+  - Opt-in CLI flags: `--top-k <1..8> --eq4` (decode-only routed expert reduction with EMNLP 2026 Eq. 4 norm preservation, default lossless `k=8`) and `--split-io 1` (4-way `O_DIRECT` striping for NVMe systems with dedicated I/O cores, default `0` on Android UFS 4.0)
 
 ---
 
