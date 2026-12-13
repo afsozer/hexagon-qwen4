@@ -109,7 +109,7 @@ Repeating the 16-layer core (`L12..L27`) up to `3x` normally inflates a 128K KV 
 
 ## Build & Run
 
-![Zero-SDK LLVM Pipeline and 665 KB Standalone APK](docs/assets/zero-sdk-apk.png)
+![Zero-SDK LLVM Pipeline and 697 KB Standalone APK](docs/assets/zero-sdk-apk.png)
 
 ### Prerequisites
 
