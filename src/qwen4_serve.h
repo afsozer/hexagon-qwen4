@@ -27,6 +27,7 @@ typedef struct {
     char dir[256];
     char dense_name[128];
     char state_dir[256];
+    uint32_t model_fp;
     int  nthreads;
     int  cache_mb;
     int  max_seq;
@@ -89,7 +90,7 @@ typedef struct {
     uint32_t magic;       /* Q4KV_MAGIC */
     uint32_t ver;         /* Q4ST_VER (4) */
     uint32_t page_tokens; /* Q4_KV_PAGE_TOKENS (32) */
-    uint32_t reserved;
+    uint32_t model_fp;    /* 0 = legacy, non-zero = 32-bit FNV-1a model fingerprint */
     uint64_t epoch;       /* matches q4st_hdr_t.kvlog_epoch */
 } q4kv_hdr_t;
 
@@ -138,6 +139,92 @@ static int srv_read_all_fd(int fd, void *buf, size_t n) {
         done += (size_t)r;
     }
     return 0;
+}
+
+static int srv_validate_model_dir(const char *dir) {
+    if (!dir || dir[0] != '/') return 0;
+    size_t len = strlen(dir);
+    if (len < 2 || len >= 240) return 0;
+    if (strstr(dir, "..") != NULL) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)dir[i];
+        if (c < 0x20 || c == '"' || c == '\\') return 0;
+    }
+    char tok[320], emb[320], eng[320], exp[320], dq4[320], d8[320];
+    q4_resolve_file(dir, "qwen4_tok.bin", tok, sizeof(tok));
+    q4_resolve_file(dir, "qwen4_embed.bin", emb, sizeof(emb));
+    q4_resolve_file(dir, "qwen4_engram.bin", eng, sizeof(eng));
+    snprintf(exp, sizeof(exp), "%s/qwen4_experts.bin", dir);
+    snprintf(dq4, sizeof(dq4), "%s/qwen4_dense_q4.bin", dir);
+    snprintf(d8, sizeof(d8), "%s/qwen4_dense.bin", dir);
+    return (access(tok, R_OK) == 0 && access(emb, R_OK) == 0 &&
+            access(eng, R_OK) == 0 && access(exp, R_OK) == 0 &&
+            (access(dq4, R_OK) == 0 || access(d8, R_OK) == 0));
+}
+
+static uint32_t srv_fnv1a_bytes(uint32_t h, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint32_t)p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint32_t srv_hash_file_head(uint32_t h, const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return h;
+    struct stat st;
+    if (fstat(fd, &st) == 0) {
+        uint64_t sz = (uint64_t)st.st_size;
+        h = srv_fnv1a_bytes(h, &sz, sizeof(sz));
+    }
+    uint8_t buf[65536];
+    ssize_t r = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (r > 0) h = srv_fnv1a_bytes(h, buf, (size_t)r);
+    return h;
+}
+
+/* Canonical model fingerprint independent of active 4-bit/8-bit dense precision so
+ * toggling 4-bit <-> 8-bit on the same weights preserves KV/DeltaNet continuity. */
+static uint32_t srv_compute_model_fp(const char *dir) {
+    uint32_t h = 2166136261u;
+    if (dir && dir[0]) {
+        char dq4[384], d8[384], exp[384];
+        snprintf(dq4, sizeof(dq4), "%s/qwen4_dense_q4.bin", dir);
+        snprintf(d8, sizeof(d8), "%s/qwen4_dense.bin", dir);
+        if (access(dq4, R_OK) == 0) h = srv_hash_file_head(h, dq4);
+        else if (access(d8, R_OK) == 0) h = srv_hash_file_head(h, d8);
+        snprintf(exp, sizeof(exp), "%s/qwen4_experts.bin", dir);
+        h = srv_hash_file_head(h, exp);
+        if (h == 2166136261u) h = srv_fnv1a_bytes(h, dir, strlen(dir));
+    }
+    return h ? h : 1u;
+}
+
+/* Legacy pre-multi-model checkpoints carry model_fp == 0; allow them only when
+ * the active directory is the shared base model dir (or single-model mode). */
+static int srv_kv_fp_compatible(uint32_t kh_fp) {
+    if (kh_fp == 0u) {
+        return (g_shared_model_dir[0] == 0 || strcmp(g_srv.dir, g_shared_model_dir) == 0);
+    }
+    return (g_srv.model_fp == 0u || kh_fp == g_srv.model_fp);
+}
+
+static void srv_pick_available_dense_locked(void) {
+    char dp[384], dq4[384], d8[384];
+    snprintf(dp, sizeof(dp), "%s/%s", g_srv.dir, g_srv.dense_name);
+    if (access(dp, R_OK) == 0) return;
+    snprintf(dq4, sizeof(dq4), "%s/qwen4_dense_q4.bin", g_srv.dir);
+    snprintf(d8, sizeof(d8), "%s/qwen4_dense.bin", g_srv.dir);
+    if (access(dq4, R_OK) == 0) {
+        snprintf(g_srv.dense_name, sizeof(g_srv.dense_name), "qwen4_dense_q4.bin");
+        g_srv.cache_mb = g_srv.standalone_npu ? 2048 : 2304;
+    } else if (access(d8, R_OK) == 0) {
+        snprintf(g_srv.dense_name, sizeof(g_srv.dense_name), "qwen4_dense.bin");
+        g_srv.cache_mb = 1280;
+    }
 }
 
 static int srv_make_state_path(const char *id, char *out, size_t cap) {
@@ -217,7 +304,8 @@ static int srv_state_save_file_ex(q4_model_t *m, const q4_mtp_t *mtp, const char
             if (fstat(kfd, &kst) == 0 && (uint64_t)kst.st_size >= st->kvlog_file_off &&
                 srv_read_all_fd(kfd, &kh, sizeof(kh)) == 0 &&
                 kh.magic == Q4KV_MAGIC && kh.ver == Q4ST_VER &&
-                kh.page_tokens == Q4_KV_PAGE_TOKENS && kh.epoch == st->kvlog_epoch) {
+                kh.page_tokens == Q4_KV_PAGE_TOKENS && kh.epoch == st->kvlog_epoch &&
+                (kh.model_fp == 0u || g_srv.model_fp == 0u || kh.model_fp == g_srv.model_fp)) {
                 if (st->pos == st->kvlog_synced_pos) {
                     kv_valid_bytes = st->kvlog_file_off;
                     kv_written = 0;
@@ -241,7 +329,7 @@ static int srv_state_save_file_ex(q4_model_t *m, const q4_mtp_t *mtp, const char
         snprintf(ktmp, sizeof(ktmp), "%s.tmp", kvpath);
         int kfd = open(ktmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (kfd < 0) return -1;
-        q4kv_hdr_t kh = { Q4KV_MAGIC, Q4ST_VER, Q4_KV_PAGE_TOKENS, 0u, st->kvlog_epoch };
+        q4kv_hdr_t kh = { Q4KV_MAGIC, Q4ST_VER, Q4_KV_PAGE_TOKENS, g_srv.model_fp, st->kvlog_epoch };
         size_t body_w = 0;
         int kerr = srv_write_all_fd(kfd, &kh, sizeof(kh));
         if (!kerr) kerr = srv_kvlog_write_range(kfd, st, 0, n_fa_pages, 0, n_qsa_blocks, &body_w);
@@ -359,6 +447,12 @@ static int srv_state_load_file(q4_model_t *m, q4_mtp_t *mtp, const char *path) {
         kh.page_tokens != Q4_KV_PAGE_TOKENS || kh.epoch != hdr.kvlog_epoch) {
         close(kfd); close(fd);
         return -2;
+    }
+    if (!srv_kv_fp_compatible(kh.model_fp)) {
+        close(kfd); close(fd);
+        HEXA_LOG("[HEXA-SRV] Skipping checkpoint %s (model_fp 0x%08x != active 0x%08x, dir=%s)",
+                 path, kh.model_fp, g_srv.model_fp, g_srv.dir);
+        return -3;
     }
 
     q4_state_t *st = &m->state;
@@ -537,7 +631,7 @@ static int srv_ensure_loaded_locked(void) {
                                   g_srv.standalone_npu ? 512 : 1024,
                                   g_srv.standalone_npu ? 1000 : 750);
         char lpath[512];
-        snprintf(lpath, sizeof(lpath), "%s/qwen4_loop.bin", g_srv.dir);
+        q4_resolve_file(g_srv.dir, "qwen4_loop.bin", lpath, sizeof(lpath));
         if (access(lpath, R_OK) == 0) {
             if (q4_loop_load(&g_srv.model.loop, lpath, g_srv.model.layers) == 0) {
                 g_srv.model.loop.mode = g_srv.loop_mode;
@@ -910,6 +1004,11 @@ static void srv_prune_sys_caches(const char *keep_name) {
             strcpy(keep_kv + kl - 5, ".kvlog");
         }
     }
+    char fp_pref[20] = {0};
+    if (keep_name && strncmp(keep_name, "sys_", 4) == 0 && strlen(keep_name) >= 13 && keep_name[12] == '_') {
+        memcpy(fp_pref, keep_name, 13); /* "sys_<8hex>_" */
+        fp_pref[13] = 0;
+    }
     DIR *d = opendir(g_srv.state_dir);
     if (!d) return;
     struct dirent *ent;
@@ -919,6 +1018,8 @@ static void srv_prune_sys_caches(const char *keep_name) {
         int is_q4st = (nl >= 10 && strcmp(ent->d_name + nl - 5, ".q4st") == 0);
         int is_kvlog = (nl >= 11 && strcmp(ent->d_name + nl - 6, ".kvlog") == 0);
         if (!is_q4st && !is_kvlog) continue;
+        /* Keep other models' per-fp system caches intact so switching models stays instant */
+        if (fp_pref[0] && nl >= 13 && ent->d_name[12] == '_' && strncmp(ent->d_name, fp_pref, 13) != 0) continue;
         if (is_q4st && keep_name && strcmp(ent->d_name, keep_name) == 0) continue;
         if (is_kvlog && keep_kv[0] && strcmp(ent->d_name, keep_kv) == 0) continue;
         char full[540];
@@ -973,8 +1074,8 @@ static int srv_apply_system_prompt(q4_model_t *m, const char *sys_prompt, int th
 
     uint64_t h = has_sys ? srv_fnv1a64(sys_prompt) : 0xcbf29ce484222325ULL;
     if (!think) h ^= 0x9e3779b97f4a7c15ULL;
-    char cache_id[32], cache_file[40], cache_path[512];
-    snprintf(cache_id, sizeof(cache_id), "sys_%016llx", (unsigned long long)h);
+    char cache_id[48], cache_file[56], cache_path[512];
+    snprintf(cache_id, sizeof(cache_id), "sys_%08x_%016llx", g_srv.model_fp, (unsigned long long)h);
     snprintf(cache_file, sizeof(cache_file), "%s.q4st", cache_id);
     int has_path = (srv_make_state_path(cache_id, cache_path, sizeof(cache_path)) == 0);
 
@@ -1071,6 +1172,8 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     char loop_mode_str[16] = {0};
     int has_loop_mode = (json_get_string(body, "loop_mode", loop_mode_str, sizeof(loop_mode_str)) > 0);
     int loop_ephemeral = json_get_bool(body, "loop_ephemeral", 0);
+    char req_model_dir[256] = {0};
+    int has_model_dir = (json_get_string(body, "model_dir", req_model_dir, sizeof(req_model_dir)) > 0);
     /* max_tokens <= 0 means unbounded (stopped only by EOS/IM_END, user abort, or KV max_seq) */
     int max_tokens = (int)json_get_num(body, "max_tokens", 0);
     if (max_tokens <= 0 || max_tokens > 131072) max_tokens = 131072;
@@ -1170,6 +1273,17 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     g_srv.discard_running_state = 0;
     atomic_store(&g_srv.abort_gen, 0);
 
+    if (has_model_dir && srv_validate_model_dir(req_model_dir) && strcmp(g_srv.dir, req_model_dir) != 0) {
+        srv_unload_locked();
+        snprintf(g_srv.dir, sizeof(g_srv.dir), "%s", req_model_dir);
+        srv_pick_available_dense_locked();
+        g_srv.model_fp = srv_compute_model_fp(g_srv.dir);
+        g_srv.has_autosave = 0;
+        g_srv.active_state_id[0] = 0;
+        srv_unlink_autosave();
+        HEXA_LOG("[HEXA-SRV] Chat switched model dir -> %s (fp=0x%08x)", g_srv.dir, g_srv.model_fp);
+    }
+
     if (!g_srv.loaded) {
         const char *ev = "data: {\"status\":\"loading\"}\n\n";
         send_all(cfd, ev, strlen(ev));
@@ -1207,10 +1321,12 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
             snprintf(g_srv.active_state_id, sizeof(g_srv.active_state_id), "%s", session_id);
             g_srv.has_autosave = 0;
             HEXA_LOG("[HEXA-SRV] Auto-loaded session checkpoint %s (pos=%d)", session_id, m->state.pos);
-        } else if (strcmp(g_srv.active_state_id, session_id) != 0 && m->state.pos > 0) {
-            /* Switching to a session without a saved checkpoint: reset so old session KV does not leak */
-            q4_state_reset(&m->state, m->layers);
-            q4_mtp_reset(&g_srv.mtp);
+        } else {
+            /* Checkpoint missing, corrupt, or from a different model: never keep stale KV or active_state_id */
+            if (m->state.pos > 0) {
+                q4_state_reset(&m->state, m->layers);
+                q4_mtp_reset(&g_srv.mtp);
+            }
             g_srv.active_state_id[0] = 0;
         }
     } else if (g_srv.has_autosave && m->state.pos == 0) {
@@ -1268,7 +1384,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         const char *vev = "data: {\"status\":\"vision\"}\n\n";
         send_all(cfd, vev, strlen(vev));
         char vpath[512];
-        snprintf(vpath, sizeof(vpath), "%s/qwen4_vision.bin", g_srv.dir);
+        q4_resolve_file(g_srv.dir, "qwen4_vision.bin", vpath, sizeof(vpath));
         q4_vis_img_in_t vin[Q4_MAX_CHAT_IMAGES];
         int vcounts[Q4_MAX_CHAT_IMAGES] = {0};
         int vghs[Q4_MAX_CHAT_IMAGES] = {0};
@@ -1968,9 +2084,9 @@ static void *client_thread(void *arg) {
         int qsa_active = (pos >= (Q4_QSA_TOPK * Q4_QSA_BLOCK + Q4_QSA_BLOCK));
         int standalone = g_srv.standalone_npu;
         char vpath[512], lpath[512];
-        snprintf(vpath, sizeof(vpath), "%s/qwen4_vision.bin", g_srv.dir);
+        q4_resolve_file(g_srv.dir, "qwen4_vision.bin", vpath, sizeof(vpath));
         int vision_ready = (access(vpath, R_OK) == 0);
-        snprintf(lpath, sizeof(lpath), "%s/qwen4_loop.bin", g_srv.dir);
+        q4_resolve_file(g_srv.dir, "qwen4_loop.bin", lpath, sizeof(lpath));
         int loop_available = loaded ? g_srv.model.loop.loaded : (access(lpath, R_OK) == 0);
         int loop_mode = loop_available ? g_srv.loop_mode : Q4_LOOP_OFF;
         double lts = g_srv.last_tok_s;
@@ -1989,13 +2105,19 @@ static void *client_thread(void *arg) {
 #endif
         char st_id[64];
         snprintf(st_id, sizeof(st_id), "%s", g_srv.active_state_id);
+        char cur_dir[256];
+        snprintf(cur_dir, sizeof(cur_dir), "%s", g_srv.dir);
+        uint32_t cur_fp = g_srv.model_fp;
         pthread_mutex_unlock(&g_srv.mu);
 
-        char js[1408];
+        char dir_esc[512];
+        json_escape_str(cur_dir, dir_esc, sizeof(dir_esc));
+        char js[1920];
         snprintf(js, sizeof(js),
             "{\"ok\":true,\"loaded\":%s,\"loading\":%s,\"busy\":%s,\"mode\":\"%s\",\"mtp\":%s,"
             "\"mtp_accept\":%.1f,\"npu_ready\":%s,\"standalone_npu\":%s,\"qsa_active\":%s,\"vision_ready\":%s,"
             "\"loop_available\":%s,\"loop_mode\":\"%s\","
+            "\"model_dir\":\"%s\",\"model_fp\":\"%08x\","
             "\"state_id\":\"%s\",\"tok_s\":%.2f,\"pos\":%d,\"max_seq\":%d,\"cache_hit\":%.1f,\"mem_avail_mb\":%ld,"
             "\"t1_slots\":%d,\"t2_slots\":%d,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\"}",
             loaded ? "true" : "false", loading ? "true" : "false", busy ? "true" : "false",
@@ -2003,6 +2125,7 @@ static void *client_thread(void *arg) {
             mtp_acc, npu_ready ? "true" : "false", standalone ? "true" : "false",
             qsa_active ? "true" : "false", vision_ready ? "true" : "false",
             loop_available ? "true" : "false", q4_loop_mode_str(loop_mode),
+            dir_esc, cur_fp,
             st_id, lts, pos, g_srv.max_seq, hit_pct, get_mem_avail_mb(),
             t1_slots, t2_slots, kvswap_pages, spec_hit_rate, adp_str);
         send_json_resp(cfd, 200, js);
@@ -2157,6 +2280,9 @@ static void *client_thread(void *arg) {
                         if (kfd >= 0) close(kfd);
                         unlink(prev_sp);
                         err_msg = "epoch_mismatch";
+                    } else if (!srv_kv_fp_compatible(kh.model_fp)) {
+                        close(kfd);
+                        err_msg = "model_mismatch";
                     } else if (ftruncate(kfd, (off_t)phdr.kvlog_valid_bytes) != 0) {
                         close(kfd);
                         err_msg = "truncate_failed";
@@ -2217,7 +2343,7 @@ static void *client_thread(void *arg) {
             g_srv.model.loop.mode = req_lm;
         }
         char lpath[512];
-        snprintf(lpath, sizeof(lpath), "%s/qwen4_loop.bin", g_srv.dir);
+        q4_resolve_file(g_srv.dir, "qwen4_loop.bin", lpath, sizeof(lpath));
         int loop_avail = g_srv.loaded ? g_srv.model.loop.loaded : (access(lpath, R_OK) == 0);
         int eff_lm = loop_avail ? g_srv.loop_mode : Q4_LOOP_OFF;
         pthread_mutex_unlock(&g_srv.mu);
@@ -2242,25 +2368,86 @@ static void *client_thread(void *arg) {
         char js[128];
         snprintf(js, sizeof(js), "{\"unloaded\":true,\"mem_avail_mb\":%ld}", get_mem_avail_mb());
         send_json_resp(cfd, 200, js);
-    } else if (strncmp(req, "POST /v1/mode", 13) == 0) {
+    } else if (strncmp(req, "POST /v1/mode", 13) == 0 && (req[13] == ' ' || req[13] == '\r' || req[13] == '\n')) {
         char mode[32] = {0};
         json_get_string(body, "mode", mode, sizeof(mode));
         pthread_mutex_lock(&g_srv.mu);
-        if (!g_srv.busy) {
-            if (strcmp(mode, "8bit") == 0) {
+        if (!g_srv.busy && !g_srv.loading) {
+            char d8[384], dq4[384];
+            snprintf(d8, sizeof(d8), "%s/qwen4_dense.bin", g_srv.dir);
+            snprintf(dq4, sizeof(dq4), "%s/qwen4_dense_q4.bin", g_srv.dir);
+            if (strcmp(mode, "8bit") == 0 && access(d8, R_OK) == 0) {
                 snprintf(g_srv.dense_name, sizeof(g_srv.dense_name), "qwen4_dense.bin");
                 g_srv.cache_mb = 1280;
-            } else {
+            } else if (access(dq4, R_OK) == 0) {
                 snprintf(g_srv.dense_name, sizeof(g_srv.dense_name), "qwen4_dense_q4.bin");
                 g_srv.cache_mb = g_srv.standalone_npu ? 2048 : 2304;
+            } else if (access(d8, R_OK) == 0) {
+                snprintf(g_srv.dense_name, sizeof(g_srv.dense_name), "qwen4_dense.bin");
+                g_srv.cache_mb = 1280;
             }
+            g_srv.model_fp = srv_compute_model_fp(g_srv.dir);
             srv_unload_locked();
+            g_srv.has_autosave = 0;
+            g_srv.active_state_id[0] = 0;
+            srv_unlink_autosave();
         }
         int is_q4 = (strstr(g_srv.dense_name, "_q4") != NULL);
         pthread_mutex_unlock(&g_srv.mu);
         char js[128];
         snprintf(js, sizeof(js), "{\"mode\":\"%s\"}", is_q4 ? "4bit" : "8bit");
         send_json_resp(cfd, 200, js);
+    } else if (strncmp(req, "POST /v1/model", 14) == 0 && (req[14] == ' ' || req[14] == '\r' || req[14] == '\n')) {
+        char new_dir[256] = {0};
+        json_get_string(body, "dir", new_dir, sizeof(new_dir));
+        if (!srv_validate_model_dir(new_dir)) {
+            send_json_resp(cfd, 400, "{\"ok\":false,\"error\":\"invalid_model_dir\"}");
+        } else {
+            pthread_mutex_lock(&g_srv.mu);
+            /* If a background auto-title request is running, abort it and wait briefly before switching */
+            for (int w = 0; g_srv.busy && g_srv.busy_kind == 2 && w < 100; w++) {
+                atomic_store(&g_srv.abort_gen, 1);
+                pthread_mutex_unlock(&g_srv.mu);
+                usleep(20000);
+                pthread_mutex_lock(&g_srv.mu);
+            }
+            if (g_srv.busy || g_srv.loading) {
+                pthread_mutex_unlock(&g_srv.mu);
+                send_json_resp(cfd, 409, "{\"ok\":false,\"error\":\"busy\"}");
+            } else {
+                int changed = (strcmp(g_srv.dir, new_dir) != 0);
+                if (changed) {
+                    srv_unload_locked();
+                    snprintf(g_srv.dir, sizeof(g_srv.dir), "%s", new_dir);
+                    srv_pick_available_dense_locked();
+                    g_srv.model_fp = srv_compute_model_fp(g_srv.dir);
+                    g_srv.has_autosave = 0;
+                    g_srv.active_state_id[0] = 0;
+                    srv_unlink_autosave();
+                    HEXA_LOG("[HEXA-SRV] Switched model dir -> %s (fp=0x%08x)", g_srv.dir, g_srv.model_fp);
+                }
+                char vpath[512], lpath[512];
+                q4_resolve_file(g_srv.dir, "qwen4_vision.bin", vpath, sizeof(vpath));
+                q4_resolve_file(g_srv.dir, "qwen4_loop.bin", lpath, sizeof(lpath));
+                int vision_ready = (access(vpath, R_OK) == 0);
+                int loop_available = (access(lpath, R_OK) == 0);
+                int loop_mode = loop_available ? g_srv.loop_mode : Q4_LOOP_OFF;
+                char cur_dir[256];
+                snprintf(cur_dir, sizeof(cur_dir), "%s", g_srv.dir);
+                uint32_t cur_fp = g_srv.model_fp;
+                pthread_mutex_unlock(&g_srv.mu);
+                char dir_esc[512];
+                json_escape_str(cur_dir, dir_esc, sizeof(dir_esc));
+                char js[896];
+                snprintf(js, sizeof(js),
+                    "{\"ok\":true,\"changed\":%s,\"model_dir\":\"%s\",\"model_fp\":\"%08x\","
+                    "\"vision_ready\":%s,\"loop_available\":%s,\"loop_mode\":\"%s\"}",
+                    changed ? "true" : "false", dir_esc, cur_fp,
+                    vision_ready ? "true" : "false", loop_available ? "true" : "false",
+                    q4_loop_mode_str(loop_mode));
+                send_json_resp(cfd, 200, js);
+            }
+        }
     } else if (strncmp(req, "POST /v1/chat", 13) == 0) {
         handle_chat_sse(cfd, body, body_len);
     } else {
@@ -2302,15 +2489,17 @@ static int run_http_server_ex(int port, const char *dir, const char *dense_name,
     memset(&g_srv, 0, sizeof(g_srv));
     snprintf(g_srv.dir, sizeof(g_srv.dir), "%s", dir);
     snprintf(g_srv.dense_name, sizeof(g_srv.dense_name), "%s", dense_name);
+    g_srv.cache_mb = cache_mb;
+    g_srv.standalone_npu = standalone;
+    srv_pick_available_dense_locked();
+    g_srv.model_fp = srv_compute_model_fp(g_srv.dir);
     if (state_dir && state_dir[0]) snprintf(g_srv.state_dir, sizeof(g_srv.state_dir), "%s", state_dir);
     else snprintf(g_srv.state_dir, sizeof(g_srv.state_dir), "%s", dir);
     g_srv.nthreads = nthreads;
-    g_srv.cache_mb = cache_mb;
     g_srv.max_seq  = (max_seq < 65536) ? 65536 : max_seq;
     if (g_srv.max_seq > Q4_KV_PAGE_TOKENS * Q4_KV_MAX_PAGES) g_srv.max_seq = Q4_KV_PAGE_TOKENS * Q4_KV_MAX_PAGES;
     g_srv.use_npu  = use_npu;
     g_srv.npu_moe_only = npu_moe_only;
-    g_srv.standalone_npu = standalone;
     g_srv.mtp_wanted = 1;
     g_srv.sfd = -1;
     pthread_mutex_init(&g_srv.mu, NULL);

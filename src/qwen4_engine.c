@@ -53,6 +53,28 @@
 #include "qwen4_tok.h"
 #include "q4_npu_cmd.h"
 
+#ifdef __ANDROID__
+static char g_shared_model_dir[256] = "/data/local/tmp/qwen4";
+#else
+static char g_shared_model_dir[256] = "";
+#endif
+
+/* Resolve shared model assets (engram, embed, vision, tok, shortlist, loop):
+ * checks <dir>/<name> first, then falls back to g_shared_model_dir/<name> so
+ * multiple Qwen4 variants share the 12.8 GB Engram / Vision / Embed without symlinks. */
+static void q4_resolve_file(const char *dir, const char *name, char *out, size_t cap) {
+    snprintf(out, cap, "%s/%s", dir, name);
+    if (access(out, R_OK) == 0) return;
+    if (g_shared_model_dir[0] && strcmp(g_shared_model_dir, dir) != 0) {
+        char fb[512];
+        snprintf(fb, sizeof(fb), "%s/%s", g_shared_model_dir, name);
+        if (access(fb, R_OK) == 0) {
+            snprintf(out, cap, "%s", fb);
+            return;
+        }
+    }
+}
+
 /* ---------------- Model Constants ---------------- */
 #define Q4_D             2048
 #define Q4_C             4
@@ -700,7 +722,7 @@ static int load_lm_permutation(dense_file_t *df, const char *dir) {
     char p[512];
 
     /* 1. Try standalone 256 KB qwen4_shortlist.bin */
-    snprintf(p, sizeof(p), "%s/qwen4_shortlist.bin", dir);
+    q4_resolve_file(dir, "qwen4_shortlist.bin", p, sizeof(p));
     int fd = open(p, O_RDONLY);
     if (fd >= 0) {
         uint8_t hdr[12];
@@ -2531,7 +2553,7 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
     m->npu_gemm_out = 1; /* Single-read Hexagon v79 Q4_OP_Q4_GEMM for B=2..4 la_out/fa_o */
     char path[512];
 
-    snprintf(path, sizeof(path), "%s/qwen4_tok.bin", dir);
+    q4_resolve_file(dir, "qwen4_tok.bin", path, sizeof(path));
     if (q4_tok_load(&m->tok, path) != 0) { fprintf(stderr, "Failed loading %s\n", path); return -1; }
 
     cpu_pool_init(&m->pool, nthreads);
@@ -2568,11 +2590,11 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
     if (expert_cache_init(&m->experts, path, cache_mb) != 0) return -3;
 #endif
 
-    snprintf(path, sizeof(path), "%s/qwen4_embed.bin", dir);
+    q4_resolve_file(dir, "qwen4_embed.bin", path, sizeof(path));
     m->fd_embed = open(path, O_RDONLY);
     if (m->fd_embed < 0) { perror("open embed"); return -4; }
 
-    snprintf(path, sizeof(path), "%s/qwen4_engram.bin", dir);
+    q4_resolve_file(dir, "qwen4_engram.bin", path, sizeof(path));
     m->fd_engram = open(path, O_RDONLY);
     if (m->fd_engram < 0) { perror("open engram"); return -5; }
     HEXA_LOG("[LOAD] Experts=%d slots (direct=%d) + embed/engram opened, binding layers...",
@@ -4367,8 +4389,16 @@ int main(int argc, char **argv) {
     const char *verify_vis_emb = NULL;
     int raw_ids[64], n_raw_ids = 0;
 
+    const char *env_shared = getenv("Q4_SHARED_DIR");
+    if (env_shared && env_shared[0]) {
+        snprintf(g_shared_model_dir, sizeof(g_shared_model_dir), "%s", env_shared);
+    }
+
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
+        else if (strcmp(argv[i], "--shared-dir") == 0 && i + 1 < argc) {
+            snprintf(g_shared_model_dir, sizeof(g_shared_model_dir), "%s", argv[++i]);
+        }
         else if (strcmp(argv[i], "--dense") == 0 && i + 1 < argc) dense_name = argv[++i];
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
         else if (strcmp(argv[i], "--image-rgb") == 0 && i + 1 < argc) image_rgb_path = argv[++i];
@@ -4505,7 +4535,7 @@ int main(int argc, char **argv) {
         fclose(fr); fclose(fe);
 
         char vpath[512];
-        snprintf(vpath, sizeof(vpath), "%s/qwen4_vision.bin", dir);
+        q4_resolve_file(dir, "qwen4_vision.bin", vpath, sizeof(vpath));
         float *got = NULL;
         int vgh = 0, vgw = 0;
         int nvis = q4_vision_encode_rgb(&vpool, vpath, rgb, (int)wh[0], (int)wh[1], &got, &vgh, &vgw);
@@ -4552,7 +4582,7 @@ int main(int argc, char **argv) {
         char lbuf[512];
         const char *lp_file = loop_path;
         if (!lp_file) {
-            snprintf(lbuf, sizeof(lbuf), "%s/qwen4_loop.bin", dir);
+            q4_resolve_file(dir, "qwen4_loop.bin", lbuf, sizeof(lbuf));
             lp_file = lbuf;
         }
         if (q4_loop_load(&m.loop, lp_file, m.layers) != 0) return 1;
@@ -4585,7 +4615,7 @@ int main(int argc, char **argv) {
         if (!rgb || fread(rgb, 1, nrgb, fr) != nrgb) { fclose(fr); free(rgb); return 1; }
         fclose(fr);
         char vpath[512];
-        snprintf(vpath, sizeof(vpath), "%s/qwen4_vision.bin", dir);
+        q4_resolve_file(dir, "qwen4_vision.bin", vpath, sizeof(vpath));
         int vgh = 0, vgw = 0;
         int nvis = q4_vision_encode_rgb(&m.pool, vpath, rgb, (int)wh[0], (int)wh[1], &vis_emb, &vgh, &vgw);
         free(rgb);
