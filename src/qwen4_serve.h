@@ -50,8 +50,11 @@ typedef struct {
     int  loop_mode; /* Q4_LOOP_OFF/AUTO/T2/T3 (persisted across idle unload/reload) */
     q4_model_t model;
     q4_mtp_t   mtp;
-    float *logits;   /* 2 * Q4_VOCAB floats (supports B=2 MTP verify) */
-    float *verify_H; /* 2 * Q4_CD floats */
+    float *logits;   /* 3 * Q4_VOCAB floats (supports B=3 MTP verify) */
+    float *verify_H; /* 3 * Q4_CD floats */
+    int32_t *oai_ids; /* Committed token IDs in live KV cache for OpenAI automatic prefix reuse */
+    int      oai_n_ids;
+    int      oai_cap;
     double last_tok_s;
     double last_active_s;
     _Atomic int abort_gen;
@@ -152,8 +155,8 @@ static int srv_validate_model_dir(const char *dir) {
     }
     char tok[320], emb[320], eng[320], exp[320], dq4[320], d8[320];
     q4_resolve_file(dir, "qwen4_tok.bin", tok, sizeof(tok));
-    q4_resolve_file(dir, "qwen4_embed.bin", emb, sizeof(emb));
-    q4_resolve_file(dir, "qwen4_engram.bin", eng, sizeof(eng));
+    q4_resolve_embed_file(dir, emb, sizeof(emb));
+    q4_resolve_engram_file(dir, eng, sizeof(eng));
     snprintf(exp, sizeof(exp), "%s/qwen4_experts.bin", dir);
     snprintf(dq4, sizeof(dq4), "%s/qwen4_dense_q4.bin", dir);
     snprintf(d8, sizeof(d8), "%s/qwen4_dense.bin", dir);
@@ -577,6 +580,7 @@ static void q4_model_free(q4_model_t *m) {
     /* Free expert cache */
     if (m->experts.fd_direct >= 0) close(m->experts.fd_direct);
     if (m->experts.fd_normal >= 0) close(m->experts.fd_normal);
+    expert_cache_shrink_tier2(&m->experts, 0);
     free(m->experts.cpu_pool);
     free(m->experts.slots);
     free(m->experts.slot_key);
@@ -584,7 +588,7 @@ static void q4_model_free(q4_model_t *m) {
     free(m->experts.slot_dirty);
     free(m->experts.key_to_slot);
     free(m->experts.key_freq);
-    for (int c = 0; c < m->experts.n_t2_chunks; c++) free(m->experts.t2_chunks[c]);
+    free(m->experts.key_hits);
     if (!m->experts.npu_backed) free(m->experts.miss_buf);
     for (int b = 0; b < 8; b++) free(m->experts.direct_bounce[b]);
 
@@ -630,6 +634,11 @@ static int srv_ensure_loaded_locked(void) {
         expert_cache_attach_tier2(&g_srv.model.experts,
                                   g_srv.standalone_npu ? 512 : 1024,
                                   g_srv.standalone_npu ? 1000 : 750);
+        if ((g_ec_prewarm || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u) {
+            char hpath[512];
+            snprintf(hpath, sizeof(hpath), "%s/hot_%08x.bin", g_srv.state_dir, g_srv.model_fp);
+            ec_prewarm_tier1_path(&g_srv.model.experts, &g_srv.model.pool, hpath, 75);
+        }
         char lpath[512];
         q4_resolve_file(g_srv.dir, "qwen4_loop.bin", lpath, sizeof(lpath));
         if (access(lpath, R_OK) == 0) {
@@ -667,6 +676,11 @@ static int srv_ensure_loaded_locked(void) {
 
 static void srv_unload_locked(void) {
     if (!g_srv.loaded) return;
+    if ((g_ec_save_hot || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u) {
+        char hpath[512];
+        snprintf(hpath, sizeof(hpath), "%s/hot_%08x.bin", g_srv.state_dir, g_srv.model_fp);
+        ec_save_hot_experts_path(&g_srv.model.experts, hpath, 512);
+    }
     q4_mtp_free(&g_srv.mtp);
     q4_model_free(&g_srv.model);
     free(g_srv.logits);
@@ -675,6 +689,7 @@ static void srv_unload_locked(void) {
     g_srv.verify_H = NULL;
     g_srv.loaded = 0;
     g_srv.active_state_id[0] = 0;
+    g_srv.oai_n_ids = 0;
     HEXA_LOG("[HEXA-SRV] Model unloaded (MemAvail=%ld MB)", get_mem_avail_mb());
 }
 
@@ -752,6 +767,140 @@ static int32_t srv_sample_token_m(const q4_model_t *m, int b, const float *logit
         if (r <= acc) return ids[i];
     }
     return ids[0];
+}
+
+/* Thread-safe xorshift64* PRNG + exact Top-40/Top-p=0.9/repeat=1.06 distribution helpers
+ * for mathematically lossless Leviathan et al. speculative rejection sampling (temp > 0).
+ * Inspired by zenodante/hexagon-qwen4-v75 (MIT). */
+static inline uint64_t srv_rng_init(uint64_t salt) {
+    uint64_t s = ((uint64_t)time(NULL) * 6364136223846793005ULL) ^ ((uint64_t)getpid() << 32) ^ salt;
+    return s ? s : 0x9e3779b97f4a7c15ULL;
+}
+
+static inline float srv_rng_f32(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return (float)((x * 2685821657736338717ULL) >> 40) * (1.0f / 16777216.0f);
+}
+
+typedef struct {
+    int32_t ids[40];
+    float   probs[40];
+    int     n;
+} srv_dist_t;
+
+static void srv_build_dist_top48(const q4_top_ent_t *top48, float temp,
+                                 const int32_t *recent, int n_recent, srv_dist_t *d) {
+    enum { TOPK = 40 };
+    float vals[TOPK];
+    int cnt = 0;
+    for (int i = 0; i < TOPK; i++) {
+        if (top48[i].id < 0) continue;
+        d->ids[cnt] = top48[i].id;
+        vals[cnt]   = top48[i].val;
+        cnt++;
+    }
+    if (cnt == 0) { d->n = 0; return; }
+    for (int j = 0; j < cnt; j++) {
+        for (int r = 0; r < n_recent; r++) {
+            if (d->ids[j] == recent[r]) {
+                vals[j] = (vals[j] > 0.0f) ? (vals[j] / 1.06f) : (vals[j] * 1.06f);
+                break;
+            }
+        }
+    }
+    for (int i = 0; i < cnt; i++) {
+        for (int j = i + 1; j < cnt; j++) {
+            if (vals[j] > vals[i]) {
+                float tv = vals[i]; vals[i] = vals[j]; vals[j] = tv;
+                int32_t ti = d->ids[i]; d->ids[i] = d->ids[j]; d->ids[j] = ti;
+            }
+        }
+    }
+    float max_v = vals[0], sum = 0.0f;
+    for (int i = 0; i < cnt; i++) { vals[i] = expf((vals[i] - max_v) / temp); sum += vals[i]; }
+    float cum = 0.0f;
+    int cutoff = cnt;
+    for (int i = 0; i < cnt; i++) {
+        vals[i] /= sum;
+        cum += vals[i];
+        if (cum >= 0.90f) { cutoff = i + 1; break; }
+    }
+    float inv_cum = (cum > 1e-12f) ? (1.0f / cum) : 1.0f;
+    for (int i = 0; i < cutoff; i++) d->probs[i] = vals[i] * inv_cum;
+    d->n = cutoff;
+}
+
+static void srv_build_dist_from_model(const q4_model_t *m, int b, const float *logits,
+                                      float temp, const int32_t *recent, int n_recent, srv_dist_t *d) {
+    if (m->has_top48 > b && b >= 0 && b < 4) {
+        srv_build_dist_top48(m->last_top48[b], temp, recent, n_recent, d);
+        return;
+    }
+    q4_top_ent_t top48[Q4_LM_TOPK];
+    float th = -1e30f;
+    int mi = 0;
+    for (int k = 0; k < Q4_LM_TOPK; k++) { top48[k].id = -1; top48[k].val = -1e30f; }
+    for (int i = 0; i < Q4_VOCAB; i++) {
+        if (logits[i] > th) cpu_top48_insert(top48, &th, &mi, i, logits[i]);
+    }
+    cpu_top48_sort_desc(top48, Q4_LM_TOPK);
+    srv_build_dist_top48(top48, temp, recent, n_recent, d);
+}
+
+static inline float srv_dist_prob(const srv_dist_t *d, int32_t tok) {
+    for (int i = 0; i < d->n; i++) if (d->ids[i] == tok) return d->probs[i];
+    return 0.0f;
+}
+
+static int32_t srv_dist_sample(const srv_dist_t *d, uint64_t *rng) {
+    if (d->n <= 0) return 0;
+    float r = srv_rng_f32(rng);
+    float acc = 0.0f;
+    int last_pos = 0;
+    for (int i = 0; i < d->n; i++) {
+        if (d->probs[i] > 0.0f) last_pos = i;
+        acc += d->probs[i];
+        if (r < acc) return d->ids[i];
+    }
+    return d->ids[last_pos];
+}
+
+/* Sample from exact residual distribution norm(max(0, p(x) - q(x))) on speculative rejection */
+static int32_t srv_dist_sample_residual(const srv_dist_t *p, const srv_dist_t *q, uint64_t *rng) {
+    float res[40];
+    float sum = 0.0f;
+    int last_pos = 0;
+    for (int i = 0; i < p->n; i++) {
+        float diff = p->probs[i] - srv_dist_prob(q, p->ids[i]);
+        res[i] = (diff > 0.0f) ? diff : 0.0f;
+        if (res[i] > 0.0f) last_pos = i;
+        sum += res[i];
+    }
+    if (sum <= 1e-12f) return srv_dist_sample(p, rng);
+    float r = srv_rng_f32(rng) * sum;
+    float acc = 0.0f;
+    for (int i = 0; i < p->n; i++) {
+        acc += res[i];
+        if (r < acc) return p->ids[i];
+    }
+    return p->ids[last_pos];
+}
+
+static inline void srv_recent_with_tok(const int32_t *recent, int n_recent, int32_t tok,
+                                       int32_t *out, int *out_n) {
+    if (n_recent < 64) {
+        if (n_recent > 0) memcpy(out, recent, (size_t)n_recent * sizeof(int32_t));
+        out[n_recent] = tok;
+        *out_n = n_recent + 1;
+    } else {
+        memcpy(out, recent + 1, 63 * sizeof(int32_t));
+        out[63] = tok;
+        *out_n = 64;
+    }
 }
 
 /* JSON helpers (minimal, zero deps) */
@@ -1269,6 +1418,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     }
     g_srv.busy = 1;
     g_srv.busy_kind = 1;
+    g_srv.oai_n_ids = 0;
     snprintf(g_srv.running_state_id, sizeof(g_srv.running_state_id), "%s", session_id);
     g_srv.discard_running_state = 0;
     atomic_store(&g_srv.abort_gen, 0);
@@ -1611,21 +1761,78 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         if (use_mtp && !stop_gen) {
             float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f;
             mtp_eff_thresholds(m, &g_srv.mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2);
+            const int use_rej = (temp > 0.01f);
+            const int is_loop = (m->loop.loaded && m->loop.mode != Q4_LOOP_OFF);
+            uint64_t rng = srv_rng_init((uint64_t)(uintptr_t)&rng ^ (uint64_t)m->state.pos);
+            srv_dist_t seed_q;
+            memset(&seed_q, 0, sizeof(seed_q));
+            int has_seed_q = 0;
+            if (use_rej) {
+                if (g_srv.mtp.has_seed) {
+                    q4_top_ent_t dt0[Q4_LM_TOPK];
+                    float Hn_s0[Q4_CD], x_s0[Q4_D];
+                    hc_collapse(m, &g_srv.mtp.final_hc, g_srv.mtp.seed_H, Hn_s0, x_s0, NULL);
+                    mtp_draft_top48(m, &g_srv.mtp, x_s0, g_srv.logits, dt0);
+                    srv_build_dist_top48(dt0, temp, recent, n_recent, &seed_q);
+                    if (seed_q.n > 0) {
+                        g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q, &rng);
+                        g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
+                        has_seed_q = 1;
+                    }
+                }
+                if (!has_seed_q) {
+                    /* Point-mass q(seed_tok) = 1.0 fallback (lossless for legacy checkpoints) */
+                    seed_q.ids[0] = g_srv.mtp.seed_tok;
+                    seed_q.probs[0] = 1.0f;
+                    seed_q.n = 1;
+                    has_seed_q = 1;
+                }
+            }
 
-            /* F1a Lossless Dynamic K=0 / K=1 / K=2 Speculative Decoding (exact for greedy & temp > 0!) */
+            /* F1a Lossless Dynamic K=0 / K=1 / K=2 Speculative Decoding (exact greedy & Leviathan temp > 0!) */
             while (!stop_gen && generated < max_tokens) {
                 if (atomic_load(&g_srv.abort_gen) || m->state.pos + 5 >= m->state.max_seq) break;
 
-                /* K=0 gate: skip verify when drafter margin is below effective threshold */
-                if (eff_margin > 0.0f && g_srv.mtp.seed_margin < eff_margin) {
+                /* K=0 gate: greedy uses logit margin; stochastic Leviathan uses top-2 probability mass */
+                int skip_to_k0 = 0;
+                if (use_rej) {
+                    float q_top2 = (seed_q.n > 0 ? seed_q.probs[0] : 0.0f)
+                                 + (seed_q.n > 1 ? seed_q.probs[1] : 0.0f);
+                    skip_to_k0 = (q_top2 < (is_loop ? 0.55f : 0.35f));
+                } else {
+                    skip_to_k0 = (eff_margin > 0.0f && g_srv.mtp.seed_margin < eff_margin);
+                }
+                if (skip_to_k0) {
                     q4_forward_token_h(m, tok, g_srv.logits, g_srv.verify_H, 0);
-                    int32_t next_t = srv_sample_token_m(m, 0, g_srv.logits, temp, recent, n_recent);
+                    int32_t next_t;
+                    if (use_rej) {
+                        srv_dist_t p0;
+                        srv_build_dist_from_model(m, 0, g_srv.logits, temp, recent, n_recent, &p0);
+                        next_t = (p0.n > 0) ? srv_dist_sample(&p0, &rng)
+                                            : srv_sample_token_m(m, 0, g_srv.logits, temp, recent, n_recent);
+                    } else {
+                        next_t = srv_sample_token_m(m, 0, g_srv.logits, temp, recent, n_recent);
+                    }
                     SRV_EMIT_TOKEN(next_t);
                     tok = next_t;
                     float x_seed[Q4_D];
                     mtp_forward_tokens(m, &g_srv.mtp, &next_t, g_srv.verify_H, 1, x_seed, g_srv.mtp.seed_H);
                     if (!stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
-                        mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
+                        if (use_rej) {
+                            q4_top_ent_t dt0[Q4_LM_TOPK];
+                            mtp_draft_top48(m, &g_srv.mtp, x_seed, g_srv.logits, dt0);
+                            srv_build_dist_top48(dt0, temp, recent, n_recent, &seed_q);
+                            if (seed_q.n > 0) {
+                                g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q, &rng);
+                                g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
+                            } else {
+                                mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
+                                seed_q.ids[0] = g_srv.mtp.seed_tok; seed_q.probs[0] = 1.0f; seed_q.n = 1;
+                            }
+                            has_seed_q = 1;
+                        } else {
+                            mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
+                        }
                         g_srv.mtp.has_seed = 1;
                     }
                     g_srv.mtp.skipped_rounds++;
@@ -1633,23 +1840,49 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 }
 
                 int32_t drafts[2];
+                srv_dist_t draft_q[2];
                 drafts[0] = g_srv.mtp.seed_tok;
+                if (use_rej) draft_q[0] = seed_q;
                 int K = 1;
                 g_srv.mtp.round_appended = 0;
 
-                /* Dynamic K=2 (B=3 verify) on high-confidence drafts (auto-tightened in loop modes) */
+                /* Dynamic K=2 (B=3 verify): greedy checks margin; Leviathan checks sampled token probability q(d0) */
+                int try_k2 = 0;
                 if (g_srv.mtp.snaps.n_snaps >= 2 &&
-                    eff_k2_m1 > 0.0f && g_srv.mtp.seed_margin >= eff_k2_m1 &&
                     drafts[0] != Q4_TOK_EOS && drafts[0] != Q4_TOK_IM_END &&
                     drafts[0] != Q4_TOK_THINK_E && drafts[0] != Q4_TOK_TOOL_CALL_E &&
                     generated + 2 < max_tokens) {
+                    if (use_rej) {
+                        float qd0 = srv_dist_prob(&draft_q[0], drafts[0]);
+                        try_k2 = (qd0 >= (is_loop ? 0.65f : 0.45f));
+                    } else {
+                        try_k2 = (eff_k2_m1 > 0.0f && g_srv.mtp.seed_margin >= eff_k2_m1);
+                    }
+                }
+                if (try_k2) {
                     float x_d1[Q4_D], h_d1[Q4_CD];
                     mtp_forward_tokens(m, &g_srv.mtp, &drafts[0], g_srv.mtp.seed_H, 1, x_d1, h_d1);
                     g_srv.mtp.round_appended = 1;
-                    float m1 = 0.0f;
+                    int keep_k2 = 0;
                     int32_t d1 = 0;
-                    mtp_draft_argmax(m, &g_srv.mtp, x_d1, g_srv.logits, &d1, &m1);
-                    if (m1 >= eff_k2_m2) {
+                    if (use_rej) {
+                        q4_top_ent_t dt1[Q4_LM_TOPK];
+                        int32_t rec1[64];
+                        int n_rec1 = 0;
+                        srv_recent_with_tok(recent, n_recent, drafts[0], rec1, &n_rec1);
+                        mtp_draft_top48(m, &g_srv.mtp, x_d1, g_srv.logits, dt1);
+                        srv_build_dist_top48(dt1, temp, rec1, n_rec1, &draft_q[1]);
+                        if (draft_q[1].n > 0) {
+                            d1 = srv_dist_sample(&draft_q[1], &rng);
+                            float qd1 = srv_dist_prob(&draft_q[1], d1);
+                            keep_k2 = (qd1 >= (is_loop ? 0.55f : 0.35f));
+                        }
+                    } else {
+                        float m1 = 0.0f;
+                        mtp_draft_argmax(m, &g_srv.mtp, x_d1, g_srv.logits, &d1, &m1);
+                        keep_k2 = (m1 >= eff_k2_m2);
+                    }
+                    if (keep_k2) {
                         drafts[1] = d1;
                         K = 2;
                     } else {
@@ -1673,8 +1906,25 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 int32_t bonus_tok = 0;
                 int early_stop = 0;
                 for (int k = 0; k < K; k++) {
-                    int32_t target_k = srv_sample_token_m(m, k, g_srv.logits + (size_t)k * Q4_VOCAB, temp, recent, n_recent);
-                    if (target_k == drafts[k]) {
+                    int is_acc = 0;
+                    int32_t fallback_tok = 0;
+                    if (use_rej) {
+                        srv_dist_t p_dist;
+                        srv_build_dist_from_model(m, k, g_srv.logits + (size_t)k * Q4_VOCAB, temp, recent, n_recent, &p_dist);
+                        float pd = srv_dist_prob(&p_dist, drafts[k]);
+                        float qd = srv_dist_prob(&draft_q[k], drafts[k]);
+                        float u  = srv_rng_f32(&rng);
+                        if (qd > 0.0f && u * qd <= pd) {
+                            is_acc = 1;
+                        } else {
+                            fallback_tok = srv_dist_sample_residual(&p_dist, &draft_q[k], &rng);
+                        }
+                    } else {
+                        int32_t target_k = srv_sample_token_m(m, k, g_srv.logits + (size_t)k * Q4_VOCAB, temp, recent, n_recent);
+                        if (target_k == drafts[k]) is_acc = 1;
+                        else fallback_tok = target_k;
+                    }
+                    if (is_acc) {
                         accepted++;
                         SRV_EMIT_TOKEN(drafts[k]);
                         if (stop_gen || generated >= max_tokens) {
@@ -1704,14 +1954,21 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                             break;
                         }
                     } else {
-                        bonus_tok = target_k;
+                        bonus_tok = fallback_tok;
                         break;
                     }
                 }
                 if (early_stop) break;
 
                 if (accepted == K) {
-                    bonus_tok = srv_sample_token_m(m, K, g_srv.logits + (size_t)K * Q4_VOCAB, temp, recent, n_recent);
+                    if (use_rej) {
+                        srv_dist_t pb;
+                        srv_build_dist_from_model(m, K, g_srv.logits + (size_t)K * Q4_VOCAB, temp, recent, n_recent, &pb);
+                        bonus_tok = (pb.n > 0) ? srv_dist_sample(&pb, &rng)
+                                               : srv_sample_token_m(m, K, g_srv.logits + (size_t)K * Q4_VOCAB, temp, recent, n_recent);
+                    } else {
+                        bonus_tok = srv_sample_token_m(m, K, g_srv.logits + (size_t)K * Q4_VOCAB, temp, recent, n_recent);
+                    }
                 } else {
                     q4_mtp_restore_snap(&m->state, m->layers, &m->pool, &g_srv.mtp.snaps, accepted, start_pos + accepted + 1);
                 }
@@ -1745,7 +2002,21 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 mtp_forward_tokens(m, &g_srv.mtp, sync_toks, sync_H, n_sync, x_seed, g_srv.mtp.seed_H);
                 g_srv.mtp.round_appended = 0;
                 if (!stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
-                    mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
+                    if (use_rej) {
+                        q4_top_ent_t dt0[Q4_LM_TOPK];
+                        mtp_draft_top48(m, &g_srv.mtp, x_seed, g_srv.logits, dt0);
+                        srv_build_dist_top48(dt0, temp, recent, n_recent, &seed_q);
+                        if (seed_q.n > 0) {
+                            g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q, &rng);
+                            g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
+                        } else {
+                            mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
+                            seed_q.ids[0] = g_srv.mtp.seed_tok; seed_q.probs[0] = 1.0f; seed_q.n = 1;
+                        }
+                        has_seed_q = 1;
+                    } else {
+                        mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
+                    }
                     g_srv.mtp.has_seed = 1;
                 }
                 g_srv.mtp.rounds++;
@@ -2000,6 +2271,8 @@ static void handle_title_req(int cfd, const char *body) {
     send_json_resp(cfd, 200, resp);
 }
 
+#include "qwen4_openai.h"
+
 #define Q4_HTTP_MAX_REQ (16 * 1024 * 1024 + 16384)
 
 static void *client_thread(void *arg) {
@@ -2063,9 +2336,11 @@ static void *client_thread(void *arg) {
             "HTTP/1.1 204 No Content\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-            "Access-Control-Allow-Headers: Content-Type\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
             "Connection: close\r\n\r\n";
         send_all(cfd, opt, strlen(opt));
+    } else if (strncmp(req, "GET /v1/models", 14) == 0) {
+        handle_oai_models(cfd);
     } else if (strncmp(req, "GET /v1/status", 14) == 0 || strncmp(req, "GET /health", 11) == 0) {
         pthread_mutex_lock(&g_srv.mu);
         int loaded = g_srv.loaded, loading = g_srv.loading, busy = g_srv.busy;
@@ -2103,6 +2378,19 @@ static void *client_thread(void *arg) {
                      g_adapt_hc_inj.pct, g_adapt_hc_no.pct, g_adapt_la_qkv.pct, g_adapt_faq_c1.pct);
         }
 #endif
+        int emb_bf16 = 0, eng_bf16 = 0;
+        if (loaded) {
+            emb_bf16 = g_srv.model.embed_bf16;
+            eng_bf16 = g_srv.model.engram_bf16;
+        } else {
+            char probe_p[512];
+            q4_resolve_embed_file(g_srv.dir, probe_p, sizeof(probe_p));
+            const char *ebn = strrchr(probe_p, '/'); ebn = ebn ? ebn + 1 : probe_p;
+            emb_bf16 = (strcmp(ebn, "qwen4_embed_bf16.bin") == 0 && access(probe_p, R_OK) == 0);
+            q4_resolve_engram_file(g_srv.dir, probe_p, sizeof(probe_p));
+            const char *gbn = strrchr(probe_p, '/'); gbn = gbn ? gbn + 1 : probe_p;
+            eng_bf16 = (strcmp(gbn, "qwen4_engram_bf16.bin") == 0 && access(probe_p, R_OK) == 0);
+        }
         char st_id[64];
         snprintf(st_id, sizeof(st_id), "%s", g_srv.active_state_id);
         char cur_dir[256];
@@ -2116,6 +2404,7 @@ static void *client_thread(void *arg) {
         snprintf(js, sizeof(js),
             "{\"ok\":true,\"loaded\":%s,\"loading\":%s,\"busy\":%s,\"mode\":\"%s\",\"mtp\":%s,"
             "\"mtp_accept\":%.1f,\"npu_ready\":%s,\"standalone_npu\":%s,\"qsa_active\":%s,\"vision_ready\":%s,"
+            "\"embed_bf16\":%s,\"engram_bf16\":%s,"
             "\"loop_available\":%s,\"loop_mode\":\"%s\","
             "\"model_dir\":\"%s\",\"model_fp\":\"%08x\","
             "\"state_id\":\"%s\",\"tok_s\":%.2f,\"pos\":%d,\"max_seq\":%d,\"cache_hit\":%.1f,\"mem_avail_mb\":%ld,"
@@ -2124,6 +2413,7 @@ static void *client_thread(void *arg) {
             is_q4 ? "4bit" : "8bit", mtp_on ? "true" : "false",
             mtp_acc, npu_ready ? "true" : "false", standalone ? "true" : "false",
             qsa_active ? "true" : "false", vision_ready ? "true" : "false",
+            emb_bf16 ? "true" : "false", eng_bf16 ? "true" : "false",
             loop_available ? "true" : "false", q4_loop_mode_str(loop_mode),
             dir_esc, cur_fp,
             st_id, lts, pos, g_srv.max_seq, hit_pct, get_mem_avail_mb(),
@@ -2141,6 +2431,7 @@ static void *client_thread(void *arg) {
         }
         g_srv.has_autosave = 0;
         g_srv.active_state_id[0] = 0;
+        g_srv.oai_n_ids = 0;
         srv_unlink_autosave();
         pthread_mutex_unlock(&g_srv.mu);
         send_json_resp(cfd, 200, "{\"reset\":true}");
@@ -2180,6 +2471,7 @@ static void *client_thread(void *arg) {
                     rc = srv_state_load_file(&g_srv.model, &g_srv.mtp, path);
                     if (rc == 0) {
                         g_srv.has_autosave = 0;
+                        g_srv.oai_n_ids = 0;
                         snprintf(g_srv.active_state_id, sizeof(g_srv.active_state_id), "%s", id);
                     }
                 }
@@ -2214,6 +2506,7 @@ static void *client_thread(void *arg) {
                 if (g_srv.loaded && !g_srv.busy) {
                     q4_state_reset(&g_srv.model.state, g_srv.model.layers);
                     q4_mtp_reset(&g_srv.mtp);
+                    g_srv.oai_n_ids = 0;
                 } else if (g_srv.loaded && g_srv.busy && g_srv.busy_kind == 2) {
                     g_srv.discard_saved_state = 1;
                     atomic_store(&g_srv.abort_gen, 1);
@@ -2256,6 +2549,7 @@ static void *client_thread(void *arg) {
                         q4_mtp_reset(&g_srv.mtp);
                     }
                     if (strcmp(g_srv.active_state_id, id) == 0) g_srv.active_state_id[0] = 0;
+                    g_srv.oai_n_ids = 0;
                     g_srv.has_autosave = 0;
                     srv_unlink_autosave();
                     rewound = 1;
@@ -2294,6 +2588,7 @@ static void *client_thread(void *arg) {
                             if (g_srv.loaded) {
                                 if (srv_state_load_file(&g_srv.model, &g_srv.mtp, sp) == 0) {
                                     g_srv.has_autosave = 0;
+                                    g_srv.oai_n_ids = 0;
                                     snprintf(g_srv.active_state_id, sizeof(g_srv.active_state_id), "%s", id);
                                     rewound = 1;
                                     new_pos = g_srv.model.state.pos;
@@ -2448,6 +2743,8 @@ static void *client_thread(void *arg) {
                 send_json_resp(cfd, 200, js);
             }
         }
+    } else if (strncmp(req, "POST /v1/chat/completions", 25) == 0) {
+        handle_oai_chat_completions(cfd, body, body_len);
     } else if (strncmp(req, "POST /v1/chat", 13) == 0) {
         handle_chat_sse(cfd, body, body_len);
     } else {
@@ -2546,6 +2843,9 @@ static int run_http_server_ex(int port, const char *dir, const char *dense_name,
     if (g_srv.sfd >= 0) { close(g_srv.sfd); g_srv.sfd = -1; }
     pthread_mutex_lock(&g_srv.mu);
     srv_unload_locked();
+    free(g_srv.oai_ids);
+    g_srv.oai_ids = NULL;
+    g_srv.oai_n_ids = g_srv.oai_cap = 0;
     pthread_mutex_unlock(&g_srv.mu);
     return 0;
 }

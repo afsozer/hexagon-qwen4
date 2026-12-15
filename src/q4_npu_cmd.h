@@ -83,6 +83,7 @@ typedef struct {
     uint32_t x_off;      /* input Hn[B][8192] in g_io_base */
     uint32_t y_off;      /* output x_in[B][2048] + inj[B][4] at y_off + B*8192 in g_io_base */
     uint32_t batch;      /* 1 for Q4_OP_HC_COLLAPSE, 2..4 for Q4_OP_HC_COLLAPSE_BATCH */
+    uint32_t sh_exp_va;  /* optional: if !=0 on HC_COLLAPSE_BATCH, overlap sh_gate+sh_up after reply */
 } q4_cmd_hc_t;
 
 typedef struct {

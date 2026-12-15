@@ -169,6 +169,32 @@ static inline int q4_tok_encode(const q4_tok_t *t, const char *text, int32_t *ou
     return total;
 }
 
+/* Official Qwen4 chat template helpers (inspired by zenodante/hexagon-qwen4-v75, MIT):
+ * keeps CLI, server, and OpenAI endpoints consistent with zero CoT template leakage. */
+static inline int q4_chat_effort(const q4_tok_t *tok, int32_t *ids, int cap, int think) {
+    if (cap < 64) return 0;
+    int n = 0;
+    ids[n++] = Q4_TOK_IM_START;
+    n += q4_tok_encode(tok, "system\n", ids + n, cap - n);
+    n += q4_tok_encode(tok, think ? "Reasoning effort is set to high." : "Reasoning effort is set to off.",
+                       ids + n, cap - n);
+    ids[n++] = Q4_TOK_IM_END;
+    n += q4_tok_encode(tok, "\n", ids + n, cap - n);
+    return n;
+}
+
+static inline int q4_chat_generation(const q4_tok_t *tok, int32_t *ids, int cap, int think) {
+    if (cap < 16) return 0;
+    int n = 0;
+    ids[n++] = Q4_TOK_IM_END;
+    n += q4_tok_encode(tok, "\n", ids + n, cap - n);
+    ids[n++] = Q4_TOK_IM_START;
+    n += q4_tok_encode(tok, "assistant\n", ids + n, cap - n);
+    ids[n++] = Q4_TOK_THINK_S;
+    if (!think) ids[n++] = Q4_TOK_THINK_E;
+    return n;
+}
+
 static inline const uint8_t *q4_tok_decode(const q4_tok_t *t, int32_t id, uint16_t *out_len) {
     if (id < 0 || (uint32_t)id >= t->max_id) { *out_len = 0; return (const uint8_t *)""; }
     *out_len = t->len[id];

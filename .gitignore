@@ -1,5 +1,6 @@
 # Packed model weights and runtime states (~35 GB, never commit)
 packed/
+packed-*/
 *.bin
 *.safetensors
 *.q4st
