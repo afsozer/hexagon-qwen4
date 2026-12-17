@@ -10,7 +10,9 @@
  * MIT License.
  */
 
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -92,19 +94,19 @@
 #define IK_TOK_END_MSG  200010
 #define IK_TOK_BOS      200028
 
-static double now_s(void) {
+static double ik_now_s(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (double)tv.tv_sec + (double)tv.tv_usec * 1e-6;
 }
 
-static inline float bf16_to_f32(uint16_t b) {
+static inline float ik_bf16_to_f32(uint16_t b) {
     union { uint32_t u; float f; } v;
     v.u = (uint32_t)b << 16;
     return v.f;
 }
 
-static inline uint16_t f32_to_bf16(float f) {
+static inline uint16_t ik_f32_to_bf16(float f) {
     union { float f; uint32_t u; } v;
     v.f = f;
     v.u += 0x7fffu + ((v.u >> 16) & 1u);
@@ -115,7 +117,7 @@ static inline int ik_is_sliding(int l) {
     return (l != 5 && l != 11 && l != 17 && l != 23);
 }
 
-static inline void cpu_relax(void) {
+static inline void ik_cpu_relax(void) {
 #if defined(__aarch64__)
     __asm__ volatile("yield" ::: "memory");
 #else
@@ -139,7 +141,7 @@ typedef struct {
 } ik_pool_t;
 
 typedef struct { ik_pool_t *p; int tid; } ik_parg_t;
-static ik_parg_t g_pargs[IK_MAX_THREADS];
+static ik_parg_t g_ik_pargs[IK_MAX_THREADS];
 
 static void *ik_pool_worker(void *v) {
     ik_parg_t *a = (ik_parg_t *)v;
@@ -150,7 +152,7 @@ static void *ik_pool_worker(void *v) {
         uint32_t g, spins = 0;
         while ((g = atomic_load_explicit(&p->gen, memory_order_acquire)) == last) {
             if (atomic_load_explicit(&p->stop, memory_order_relaxed)) return NULL;
-            if (++spins < 200000u) cpu_relax();
+            if (++spins < 200000u) ik_cpu_relax();
             else { usleep(50); spins = 0; }
         }
         last = g;
@@ -165,8 +167,8 @@ static void ik_pool_init(ik_pool_t *p, int nt) {
     if (nt > IK_MAX_THREADS) nt = IK_MAX_THREADS;
     p->nt = nt;
     for (int t = 1; t < nt; t++) {
-        g_pargs[t].p = p; g_pargs[t].tid = t;
-        pthread_create(&p->th[t], NULL, ik_pool_worker, &g_pargs[t]);
+        g_ik_pargs[t].p = p; g_ik_pargs[t].tid = t;
+        pthread_create(&p->th[t], NULL, ik_pool_worker, &g_ik_pargs[t]);
     }
 }
 
@@ -178,7 +180,7 @@ static void ik_pool_run(ik_pool_t *p, ik_fn_t fn, void *ctx) {
     atomic_fetch_add_explicit(&p->gen, 1u, memory_order_release);
     fn(0, p->nt, ctx);
     uint32_t want = (uint32_t)(p->nt - 1);
-    while (atomic_load_explicit(&p->done, memory_order_acquire) < want) cpu_relax();
+    while (atomic_load_explicit(&p->done, memory_order_acquire) < want) ik_cpu_relax();
 }
 
 static void ik_pool_destroy(ik_pool_t *p) {
@@ -196,7 +198,7 @@ typedef struct {
     int32_t *ht_ids;
 } ik_tok_t;
 
-static inline uint64_t tok_hash(const uint8_t *s, int n) {
+static inline uint64_t ik_tok_hash(const uint8_t *s, int n) {
     uint64_t h = 14695981039346656037ULL;
     for (int i = 0; i < n; i++) { h ^= s[i]; h *= 1099511628211ULL; }
     return h;
@@ -232,7 +234,7 @@ static int ik_tok_load(ik_tok_t *t, const char *path) {
     for (uint32_t i = 0; i < hsz; i++) t->ht_ids[i] = -1;
     for (int32_t id = 0; id < t->max_id; id++) {
         if (t->len[id] == 0) continue;
-        uint32_t slot = (uint32_t)tok_hash(t->blob + t->off[id], t->len[id]) & t->ht_mask;
+        uint32_t slot = (uint32_t)ik_tok_hash(t->blob + t->off[id], t->len[id]) & t->ht_mask;
         while (t->ht_ids[slot] >= 0) slot = (slot + 1u) & t->ht_mask;
         t->ht_ids[slot] = id;
     }
@@ -240,7 +242,7 @@ static int ik_tok_load(ik_tok_t *t, const char *path) {
 }
 
 static int32_t ik_tok_lookup(const ik_tok_t *t, const uint8_t *s, int n) {
-    uint32_t slot = (uint32_t)tok_hash(s, n) & t->ht_mask;
+    uint32_t slot = (uint32_t)ik_tok_hash(s, n) & t->ht_mask;
     while (t->ht_ids[slot] >= 0) {
         int32_t id = t->ht_ids[slot];
         if ((int)t->len[id] == n && memcmp(t->blob + t->off[id], s, (size_t)n) == 0) return id;
@@ -615,8 +617,8 @@ static void ik_gemv_q4_worker(int tid, int nt, void *vctx) {
             uint8x16x2_t z1 = vzipq_u8(vandq_u8(r1v, mask0f), vshrq_n_u8(r1v, 4));
             int32x4_t d0 = ik_usdot4(ik_usdot4(vdupq_n_s32(0), z0.val[0], vld1q_s8(qg)),      z1.val[0], vld1q_s8(qg + 32));
             int32x4_t d1 = ik_usdot4(ik_usdot4(vdupq_n_s32(0), z0.val[1], vld1q_s8(qg + 16)), z1.val[1], vld1q_s8(qg + 48));
-            acc += (bf16_to_f32(sr[g]) * xq->sc[g]) * (float)vaddvq_s32(vaddq_s32(d0, d1))
-                 + bf16_to_f32(br[g]) * xq->sx[g];
+            acc += (ik_bf16_to_f32(sr[g]) * xq->sc[g]) * (float)vaddvq_s32(vaddq_s32(d0, d1))
+                 + ik_bf16_to_f32(br[g]) * xq->sx[g];
         }
         c->y[r] = acc;
     }
@@ -635,7 +637,7 @@ static void ik_gemv_q4_worker(int tid, int nt, void *vctx) {
                 sw += (float)(wg[i] & 0x0f) * xg[2 * i] + (float)(wg[i] >> 4) * xg[2 * i + 1];
                 sx += xg[2 * i] + xg[2 * i + 1];
             }
-            acc += bf16_to_f32(sr[g]) * sw + bf16_to_f32(br[g]) * sx;
+            acc += ik_bf16_to_f32(sr[g]) * sw + ik_bf16_to_f32(br[g]) * sx;
         }
         c->y[r] = acc;
     }
@@ -659,7 +661,7 @@ static void ik_gemv_bf16(const uint16_t *w, int M, int K, const float *x, float 
     for (int r = 0; r < M; r++) {
         const uint16_t *wr = w + (size_t)r * (size_t)K;
         float s = 0.0f;
-        for (int k = 0; k < K; k++) s += bf16_to_f32(wr[k]) * x[k];
+        for (int k = 0; k < K; k++) s += ik_bf16_to_f32(wr[k]) * x[k];
         y[r] = s;
     }
 }
@@ -796,17 +798,17 @@ static void ik_mix_message_one(const float *x, const float *msg,
     for (int r = 0; r < IK_LOOP_RANK; r++) {
         const uint16_t *dr = down_w + (size_t)r * (2u * IK_H);
         float s = 0.0f;
-        for (int i = 0; i < IK_H; i++) s += bf16_to_f32(dr[i]) * zx[i];
-        for (int i = 0; i < IK_H; i++) s += bf16_to_f32(dr[IK_H + i]) * zm[i];
-        low[r] = bf16_to_f32(f32_to_bf16(s));
+        for (int i = 0; i < IK_H; i++) s += ik_bf16_to_f32(dr[i]) * zx[i];
+        for (int i = 0; i < IK_H; i++) s += ik_bf16_to_f32(dr[IK_H + i]) * zm[i];
+        low[r] = ik_bf16_to_f32(ik_f32_to_bf16(s));
     }
     for (int i = 0; i < IK_H; i++) {
         const uint16_t *gr = gain_w + (size_t)i * IK_LOOP_RANK;
         const uint16_t *fr = forget_w + (size_t)i * IK_LOOP_RANK;
         float sg = 0.0f, sf = 0.0f;
         for (int r = 0; r < IK_LOOP_RANK; r++) {
-            sg += bf16_to_f32(gr[r]) * low[r];
-            sf += bf16_to_f32(fr[r]) * low[r];
+            sg += ik_bf16_to_f32(gr[r]) * low[r];
+            sf += ik_bf16_to_f32(fr[r]) * low[r];
         }
         float g = tanhf(sg);
         float f = tanhf(sf);
@@ -883,7 +885,7 @@ static int ik_npu_pack_tile32_mats(ik_model_t *m) {
     ik_chunk_t cur; memset(&cur, 0, sizeof(cur));
     int has_cur = 0;
     size_t cur_pos = 0;
-    double t0 = now_s();
+    double t0 = ik_now_s();
     size_t total_b = 0;
     for (int i = 0; i < nm; i++) {
         ik_q4_t *q = mats[i];
@@ -904,7 +906,7 @@ static int ik_npu_pack_tile32_mats(ik_model_t *m) {
     }
     if (has_cur) ik_npu_flush_chunk(&m->npu, &cur);
     fprintf(stderr, "[IK-NPU] Packed %d Tile32 Q4 matrices (%.1f MiB incl. 201K lm_head) into %d rpcmem chunks in %.0f ms\n",
-            nm, (double)total_b / (1024.0 * 1024.0), m->npu.n_chunks, (now_s() - t0) * 1000.0);
+            nm, (double)total_b / (1024.0 * 1024.0), m->npu.n_chunks, (ik_now_s() - t0) * 1000.0);
     return 0;
 }
 
@@ -1123,7 +1125,7 @@ static void ik_run_moe(ik_model_t *m, int l, const float *x, float *out) {
     (void)pinned;
 
     if (n_miss > 0) {
-        double ti0 = now_s();
+        double ti0 = ik_now_s();
         ik_miss_io_t io;
         io.ec = ec; io.n_miss = n_miss; atomic_init(&io.next, 0);
         for (int i = 0; i < n_miss; i++) {
@@ -1161,12 +1163,12 @@ static void ik_run_moe(ik_model_t *m, int l, const float *x, float *out) {
             ptrs[k] = dst;
         }
         ik_pool_run(&m->pool, ik_miss_io_worker, &io);
-        double dt = now_s() - ti0;
+        double dt = ik_now_s() - ti0;
         ec->io_s += dt;
         m->t_moe_io_s += dt;
     }
 
-    double tc0 = now_s();
+    double tc0 = ik_now_s();
     ik_xq_t xq;
     ik_quant_x(x, IK_H, &xq);
     ik_moe_comp_t mc;
@@ -1178,7 +1180,7 @@ static void ik_run_moe(ik_model_t *m, int l, const float *x, float *out) {
         float wk = ws[k];
         for (int i = 0; i < IK_H; i++) out[i] += wk * mc.outs[k][i];
     }
-    m->t_moe_comp_s += now_s() - tc0;
+    m->t_moe_comp_s += ik_now_s() - tc0;
 }
 
 /* ---------------- Attention (Banded Relative Bias + Sink + SWA-1024/Global) ---------------- */
@@ -1216,18 +1218,18 @@ static void ik_attn_worker(int tid, int nt, void *v) {
             const uint16_t *kt = vs->k_buf + ((size_t)slot * IK_HKV + (size_t)kh) * IK_HD;
             const uint16_t *vt = vs->v_buf + ((size_t)slot * IK_HKV + (size_t)kh) * IK_HD;
             float dot = 0.0f;
-            for (int d = 0; d < IK_HD; d++) dot += qh[d] * bf16_to_f32(kt[d]);
+            for (int d = 0; d < IK_HD; d++) dot += qh[d] * ik_bf16_to_f32(kt[d]);
             int dist = pos - t;
             float sc = dot * scale + ((dist < IK_REL_EXTENT) ? rh[dist] : 0.0f);
             if (sc > m_max) {
                 float alpha = expf(m_max - sc);
                 l_sum = l_sum * alpha + 1.0f;
-                for (int d = 0; d < IK_HD; d++) acc[d] = acc[d] * alpha + bf16_to_f32(vt[d]);
+                for (int d = 0; d < IK_HD; d++) acc[d] = acc[d] * alpha + ik_bf16_to_f32(vt[d]);
                 m_max = sc;
             } else {
                 float w = expf(sc - m_max);
                 l_sum += w;
-                for (int d = 0; d < IK_HD; d++) acc[d] += w * bf16_to_f32(vt[d]);
+                for (int d = 0; d < IK_HD; d++) acc[d] += w * ik_bf16_to_f32(vt[d]);
             }
         }
         float inv_l = 1.0f / l_sum;
@@ -1247,7 +1249,7 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
         fprintf(stderr, "FATAL: embed pread tok=%d\n", tok); exit(1);
     }
     float e_f32[IK_H], h[IK_H];
-    for (int i = 0; i < IK_H; i++) e_f32[i] = bf16_to_f32(eraw[i]);
+    for (int i = 0; i < IK_H; i++) e_f32[i] = ik_bf16_to_f32(eraw[i]);
     ik_rmsnorm(e_f32, m->embed_norm, h, IK_H);
 
     /* AttnRes completed block stack (max 8 blocks) + Loop prelude & message bank */
@@ -1351,7 +1353,7 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
         }
 
         /* Dense Q/K/V/R/Gate/Sink projections (Hexagon v79 Tile32 DMA when NPU enabled!) */
-        double td0 = now_s();
+        double td0 = ik_now_s();
         float q_vec[IK_DQ], k_vec[IK_DKV], v_vec[IK_DKV], r_vec[IK_DR], gate_vec[IK_DQ], sink_vec[IK_HQ];
         float k_dyn[32], v_dyn[32];
         ik_gemv_bf16(lw->wsink, IK_HQ, IK_H, xq, sink_vec);
@@ -1390,10 +1392,10 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
                 ik_gemv_q4_cpu(&m->pool, &lw->wv, xv, NULL, v_vec);
             }
         }
-        m->t_dense_s += now_s() - td0;
+        m->t_dense_s += ik_now_s() - td0;
 
         /* Short/Dynamic Conv on K and V + L2 clip + Unit-RMS V + Rel bias + Attention */
-        double ta0 = now_s();
+        double ta0 = ik_now_s();
         float kc[IK_DKV], vc[IK_DKV];
         if (lw->is_swa) {
             ik_short_conv_kv_step(k_vec, lw->k_conv, vs->s_k, kc);
@@ -1431,14 +1433,14 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
             float fac = IK_QK_CLIP / (sqrtf(n2) + 1e-6f);
             if (fac > 1.0f) fac = 1.0f;
             uint16_t *kdst = vs->k_buf + ((size_t)kv_slot * IK_HKV + (size_t)kh) * IK_HD;
-            for (int d = 0; d < IK_HD; d++) kdst[d] = f32_to_bf16(khp[d] * fac);
+            for (int d = 0; d < IK_HD; d++) kdst[d] = ik_f32_to_bf16(khp[d] * fac);
 
             float *vhp = vc + kh * IK_HD;
             float v2 = 0.0f;
             for (int d = 0; d < IK_HD; d++) v2 += vhp[d] * vhp[d];
             float vinv = 1.0f / sqrtf(v2 / (float)IK_HD + IK_RMS_EPS);
             uint16_t *vdst = vs->v_buf + ((size_t)kv_slot * IK_HKV + (size_t)kh) * IK_HD;
-            for (int d = 0; d < IK_HD; d++) vdst[d] = f32_to_bf16(vhp[d] * vinv);
+            for (int d = 0; d < IK_HD; d++) vdst[d] = ik_f32_to_bf16(vhp[d] * vinv);
         }
         vs->len = pos + 1;
 
@@ -1458,7 +1460,7 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
         float attn_out[IK_DQ];
         ik_attn_ctx_t actx = { q_vec, rel_bias, sink_vec, gate_vec, vs, pos, attn_out };
         ik_pool_run(&m->pool, ik_attn_worker, &actx);
-        m->t_attn_s += now_s() - ta0;
+        m->t_attn_s += ik_now_s() - ta0;
 
         /* Commit boundary block right after attention */
         if (lw->is_boundary) {
@@ -1466,10 +1468,10 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
         }
 
         /* O-proj + attn_sconv + residual */
-        double to0 = now_s();
+        double to0 = ik_now_s();
         float a_proj[IK_H], residual[IK_H];
         ik_gemv1(m, &lw->wo, attn_out, NULL, a_proj);
-        m->t_dense_s += now_s() - to0;
+        m->t_dense_s += ik_now_s() - to0;
         ik_short_conv_step(a_proj, lw->attn_conv, vs->s_attn, IK_H, 1.0f / sqrtf(5.0f),
                            lw->is_boundary ? NULL : h, residual);
 
@@ -1500,7 +1502,7 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
     if (!logits_out) return;
 
     /* Final readout: AttnRes + final_norm + lm_head + softcap(30.0) */
-    double tl0 = now_s();
+    double tl0 = ik_now_s();
     float h_end_n[IK_H], final_mix[IK_H], x_final[IK_H];
     ik_unit_rms(h, h_end_n, IK_H);
     const float *fsrcs[10];
@@ -1529,7 +1531,7 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
         logits_out[v] = tanhf(logits_out[v] * (1.0f / IK_LOGIT_CAP)) * IK_LOGIT_CAP;
     }
     for (int v = IK_UNPAD_VOCAB; v < IK_VOCAB; v++) logits_out[v] = -1e30f;
-    m->t_lm_s += now_s() - tl0;
+    m->t_lm_s += ik_now_s() - tl0;
 }
 
 /* ---------------- Model Loader & Main CLI ---------------- */
@@ -1633,6 +1635,49 @@ static int ik_model_load(ik_model_t *m, const char *dir, int nthreads, int cache
     return 0;
 }
 
+static void ik_state_reset(ik_model_t *m) {
+    if (!m) return;
+    for (int i = 0; i < IK_VISITS; i++) {
+        memset(m->vst[i].s_k, 0, sizeof(m->vst[i].s_k));
+        memset(m->vst[i].s_v, 0, sizeof(m->vst[i].s_v));
+        memset(m->vst[i].s_attn, 0, sizeof(m->vst[i].s_attn));
+        memset(m->vst[i].s_mlp, 0, sizeof(m->vst[i].s_mlp));
+        m->vst[i].len = 0;
+    }
+    m->pos = 0;
+}
+
+static void ik_model_free(ik_model_t *m) {
+    if (!m) return;
+#ifdef IK_HAS_NPU
+    ik_npu_shutdown(&m->npu);
+#endif
+    ik_pool_destroy(&m->pool);
+    for (int i = 0; i < IK_VISITS; i++) {
+        free(m->vst[i].k_buf);
+        free(m->vst[i].v_buf);
+    }
+    if (m->ec.fd_direct >= 0) close(m->ec.fd_direct);
+    if (m->ec.fd_normal >= 0) close(m->ec.fd_normal);
+    free(m->ec.pool_mem);
+    free(m->ec.slot_key);
+    free(m->ec.slot_lru);
+    free(m->ec.key_to_slot);
+    free(m->ec.key_freq);
+    for (int i = 0; i < IK_TOP_K; i++) free(m->ec.miss_bufs[i]);
+    if (m->fd_embed >= 0) close(m->fd_embed);
+    if (m->dense.base && m->dense.file_size > 0) munmap(m->dense.base, m->dense.file_size);
+    if (m->dense.fd >= 0) close(m->dense.fd);
+    free(m->dense.ents);
+    free(m->tok.blob);
+    free(m->tok.off);
+    free(m->tok.len);
+    free(m->tok.ht_ids);
+    memset(m, 0, sizeof(*m));
+    m->fd_embed = m->dense.fd = m->ec.fd_direct = m->ec.fd_normal = -1;
+}
+
+#ifndef IK_EMBEDDED
 #ifdef IK_HAS_NPU
 static double ik_vec_cos(const float *a, const float *b, int n, float *max_err) {
     double dot = 0.0, na = 0.0, nb = 0.0;
@@ -1660,8 +1705,8 @@ static void ik_fill_synth_q4(ik_q4_t *q, int M, int K, uint32_t seed) {
         x ^= x << 13; x ^= x >> 17; x ^= x << 5;
         float sv = 0.002f + (float)(x & 255u) * (0.006f / 255.0f);
         float bv = -sv * (7.0f + (float)((x >> 8) & 15u) * 0.1f);
-        s[i] = f32_to_bf16(sv);
-        b[i] = f32_to_bf16(bv);
+        s[i] = ik_f32_to_bf16(sv);
+        b[i] = ik_f32_to_bf16(bv);
     }
     q->w = (const uint32_t *)w; q->s = s; q->b = b;
 }
@@ -1689,7 +1734,7 @@ static int ik_selftest_npu(const char *skel_dir, int nthreads) {
     ik_q4_t l_mats[IK_LAYERS][6];
     ik_chunk_t cur; memset(&cur, 0, sizeof(cur));
     int has_cur = 0; size_t cur_pos = 0, total_b = 0;
-    double tp0 = now_s();
+    double tp0 = ik_now_s();
     for (int l = 0; l < IK_LAYERS; l++) {
         for (int j = 0; j < 6; j++) {
             l_mats[l][j] = *tpl[j];
@@ -1718,7 +1763,7 @@ static int ik_selftest_npu(const char *skel_dir, int nthreads) {
     total_b += lm_need;
     ik_npu_flush_chunk(&npu, &cur);
     fprintf(stderr, "[SELFTEST] Mapped 145 Zero-Cool-Mini Tile32 mats (%.1f MiB) across %d rpcmem chunks in %.0f ms\n",
-            (double)total_b / (1024.0 * 1024.0), npu.n_chunks, (now_s() - tp0) * 1000.0);
+            (double)total_b / (1024.0 * 1024.0), npu.n_chunks, (ik_now_s() - tp0) * 1000.0);
 
     float xh[IK_H], xo[IK_DQ];
     for (int i = 0; i < IK_H; i++) xh[i] = sinf((float)i * 0.13f) * 0.5f;
@@ -1769,7 +1814,7 @@ static int ik_selftest_npu(const char *skel_dir, int nthreads) {
 
     /* 2) Speed benchmark: full 48-visit dense + 1x 201K lm_head (average over 5 tokens) */
     const int ITERS = 5;
-    double tc0 = now_s();
+    double tc0 = ik_now_s();
     for (int it = 0; it < ITERS; it++) {
         for (int v = 0; v < IK_VISITS; v++) {
             ik_gemv_q4_cpu(&pool, &qm, xh, &xqh, yc_q);
@@ -1780,13 +1825,13 @@ static int ik_selftest_npu(const char *skel_dir, int nthreads) {
             ik_gemv_q4_cpu(&pool, &om, xo, &xqo, yc_o);
         }
     }
-    double cpu_dense_ms = (now_s() - tc0) * 1000.0 / ITERS;
+    double cpu_dense_ms = (ik_now_s() - tc0) * 1000.0 / ITERS;
 
-    double tcl0 = now_s();
+    double tcl0 = ik_now_s();
     for (int it = 0; it < ITERS; it++) ik_gemv_q4_cpu(&pool, &lm, xh, &xqh, yc_lm);
-    double cpu_lm_ms = (now_s() - tcl0) * 1000.0 / ITERS;
+    double cpu_lm_ms = (ik_now_s() - tcl0) * 1000.0 / ITERS;
 
-    double tn0 = now_s();
+    double tn0 = ik_now_s();
     for (int it = 0; it < ITERS; it++) {
         for (int v = 0; v < IK_VISITS; v++) {
             int l = (v < 6) ? v : (v < 42 ? 6 + ((v - 6) % 12) : 18 + (v - 42));
@@ -1796,14 +1841,14 @@ static int ik_selftest_npu(const char *skel_dir, int nthreads) {
             ik_npu_gemv_multi(&npu, xo, IK_DQ, 1, mvo, yo1);
         }
     }
-    double npu_dense_ms = (now_s() - tn0) * 1000.0 / ITERS;
+    double npu_dense_ms = (ik_now_s() - tn0) * 1000.0 / ITERS;
 
-    double tnl0 = now_s();
+    double tnl0 = ik_now_s();
     for (int it = 0; it < ITERS; it++) {
         ik_npu_gemv_multi(&npu, xh, IK_H, 1, ml0, yl0);
         ik_npu_gemv_multi(&npu, xh, IK_H, 1, ml1, yl1);
     }
-    double npu_lm_ms = (now_s() - tnl0) * 1000.0 / ITERS;
+    double npu_lm_ms = (ik_now_s() - tnl0) * 1000.0 / ITERS;
 
     fprintf(stderr, "[SELFTEST] SM8750 Speed (48-visit dense + 201K lm_head per token):\n");
     fprintf(stderr, "  48-visit dense : CPU=%.2f ms  vs  NPU=%.2f ms (%.2fx)\n", cpu_dense_ms, npu_dense_ms, cpu_dense_ms / npu_dense_ms);
@@ -1853,11 +1898,11 @@ int main(int argc, char **argv) {
 #endif
     }
 
-    double t0 = now_s();
+    double t0 = ik_now_s();
     ik_model_t m;
     if (ik_model_load(&m, dir, nthreads, cache_mb, max_seq, use_npu, skel_dir) != 0) return 1;
     fprintf(stderr, "Loaded Zero-Cool-Mini (Inkling2Loop) in %.2fs (threads=%d, cache=%dMB, npu=%d)\n",
-            now_s() - t0, nthreads, cache_mb,
+            ik_now_s() - t0, nthreads, cache_mb,
 #ifdef IK_HAS_NPU
             m.npu.enabled
 #else
@@ -1892,11 +1937,11 @@ int main(int argc, char **argv) {
     fprintf(stderr, "]\n");
 
     float *logits = (float *)malloc(IK_VOCAB * sizeof(float));
-    double tp0 = now_s();
+    double tp0 = ik_now_s();
     for (int i = 0; i < n_ids; i++) {
         ik_forward_token(&m, ids[i], (i == n_ids - 1) ? logits : NULL);
     }
-    double tp_dt = now_s() - tp0;
+    double tp_dt = ik_now_s() - tp0;
 
     int32_t next_tok = 0;
     float best_v = -1e30f;
@@ -1923,7 +1968,7 @@ int main(int argc, char **argv) {
 
     m.t_dense_s = m.t_attn_s = m.t_moe_io_s = m.t_moe_comp_s = m.t_lm_s = 0.0;
     m.ec.hits = m.ec.misses = 0;
-    double td0 = now_s();
+    double td0 = ik_now_s();
     int32_t gen_ids[512];
     int gcnt = 0;
     int32_t cur = next_tok;
@@ -1941,7 +1986,7 @@ int main(int argc, char **argv) {
             if (logits[v] > best_v) { best_v = logits[v]; cur = v; }
         }
     }
-    double td_dt = now_s() - td0;
+    double td_dt = ik_now_s() - td0;
     int dec_steps = (gcnt > 1) ? (gcnt - 1) : 1;
     printf("\n");
     fprintf(stderr, "=== STATS (%d decode tokens) ===\n", dec_steps);
@@ -1965,3 +2010,4 @@ int main(int argc, char **argv) {
     ik_pool_destroy(&m.pool);
     return 0;
 }
+#endif /* !IK_EMBEDDED */
