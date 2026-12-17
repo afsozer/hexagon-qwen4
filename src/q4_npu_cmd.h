@@ -28,10 +28,64 @@ enum q4_npu_op {
     Q4_OP_Q4_GEMM_LARGE     = 13, /* F2b-1: Large-batch VTCM Q4 g64 GEMM (B=1..64, K=256/512/2048+, 1x DDR weight read!) */
     Q4_OP_MOE_Q4_MACRO      = 14, /* F3-2/F4-1: Large-batch VTCM Fused Single-Expert MoE (B=1..64, Gate+Up+SwiGLU+Down!) */
     Q4_OP_HC_COLLAPSE_LARGE = 15, /* F4-2: Large-batch VTCM Fused mHC (B=1..64, down+silu+up+collapse, 0 mv_all DMA!) */
+    Q4_OP_Q8_GEMM_LARGE     = 16, /* Large-batch VTCM Q8 g64 GEMM (B=1..64, K%128==0, K<=8192, e.g. Qwen4-VL ViT) */
+    Q4_OP_DMA_PROBE         = 17, /* Hexagon v75 User DMA correctness & bandwidth probe (DDR -> VTCM) */
+    Q4_OP_HMX_FP16_GEMM     = 18, /* Direct FP16 HMX GEMM (B=1..128, Q4 g64 / Q8 g64|128 / BF16, 1..4 mats) */
+    Q4_OP_HMX_FP16_HC       = 19, /* Direct FP16 HMX Fused mHC (B=1..128, down+inj+silu+up+collapse!) */
+    Q4_OP_HMX_FP16_MOE      = 20, /* Direct FP16 HMX Fused Macro-MoE (B=1..128, gate+up+silu+down, indirect FP16 X!) */
+    Q4_OP_HMX_DELTANET      = 21, /* Direct FP16 HMX Chunked WY Gated DeltaNet (B=1..128, C=64, 32 heads) */
+    Q4_OP_HMX_FA            = 22, /* Direct FP16 HMX Causal FlashAttention (B=1..128, HQ=16, HKV=2, HD=256) */
+    Q4_OP_MOE_MACRO_LIST    = 23, /* Up to four indexed Direct FP16 macro-MoE slices */
+    Q4_OP_Q4_GEMV_DMA      = 24, /* Single-column Q4 g64 projection with double-buffered VTCM weights */
+    Q4_OP_Q4_TILE32_DMA    = 25, /* 32-row lane-parallel Q4 g64 GEMV/GEMM (B=1..8+) with double-buffered VTCM DMA */
+    Q4_OP_HC_TILE32_DMA    = 26, /* Fused mHC (B=1..4) using 32-row lane-parallel VTCM DMA down/up + inject + collapse */
+    Q4_OP_PRELOAD_VTCM     = 27, /* Async non-blocking DMA preload of a contiguous tile32 matrix into VTCM scratch */
+    Q4_OP_Q6_TILE32_DMA    = 28, /* Exact 6-bit g64 32-row lane-parallel VTCM DMA + Top-K (lm_head & 65K shortlist) */
     Q4_OP_STOP              = 99
 };
 
-#define Q4_GEMM_L_MAX_B 64
+#define Q4_GEMM_L_MAX_B    64
+#define Q4_HMX_FP16_MAX_B  128
+
+/* Flags packed into q4_cmd_gemv_t.group_size for Q4_OP_HMX_FP16_GEMM:
+ *   bits[7:0]   = group_size (64 or 128, 0 for BF16)
+ *   bits[15:8]  = weight bits (4=Q4, 8=Q8, 16=BF16; 0 defaults to 4)
+ *   bits[23:16] = flags (Q4_HMX_F_*) */
+#define Q4_HMX_F_X_FP16     0x01u
+#define Q4_HMX_F_Y_FP16     0x02u
+#define Q4_HMX_F_USE_DMA    0x04u
+#define Q4_HMX_F_NO_Y_FLUSH   0x08u
+#define Q4_HMX_F_Y_TILE_MAJOR 0x10u
+#define Q4_DN_F_Y_FP16        0x01u  /* write y_norm as __fp16[B][4096] instead of float */
+#define Q4_DN_F_EXPORT_S      0x02u  /* copy updated S_out[32][128][128] FP16 to g_io_base + s_out_io_off & flush */
+#define Q4_DN_F_NO_Y_FLUSH    0x04u  /* keep y_norm on DSP (for back-to-back la_out) without flushing back to CPU */
+#define Q4_DN_F_DSP_CONV      0x08u  /* run conv1d+SiLU+L2norm+head-major pack on DSP from io_buf qkv_f16 & z_f16 */
+#define Q4_DN_F_CONV_TILE_MAJ 0x10u  /* qkv_f16 & z_f16 are tile-major [ntiles][B][32] FP16 in L2-hot g_io_base */
+#define Q4_FA_F_O_FP16     0x01u  /* write gated O as __fp16[B][4096] instead of float */
+#define Q4_FA_F_NO_O_FLUSH 0x02u  /* keep gated O on DSP (for back-to-back fa_o) without flushing back to CPU */
+#define Q4_FA_F_QSA_MASK   0x04u  /* one 16-bit mask per 64-key tile and query */
+#define Q4_FA_QSA_GROUP    4u
+#define Q4_FA_QSA_MAX_KV   4096u
+#define Q4_HMX_GS_PACK(gs, bits, flags) \
+    (((uint32_t)(gs) & 0xffu) | (((uint32_t)(bits) & 0xffu) << 8) | (((uint32_t)(flags) & 0xffu) << 16))
+
+#ifdef Q4_EXPERIMENTAL_HMX
+/* ctrl_in[4] and ctrl_out[5]. The queue packet layout is unchanged. */
+#define Q4_HMX_RUN   0x484d5801u
+#define Q4_HMX_CHECK 0x484d5802u
+#define Q4_HMX_FP16  0x484d5803u
+/* ctrl_out[6] advertises support for Q4_FA_F_QSA_MASK. */
+#define Q4_HMX_QSA_MASK_CAP 0x51534131u
+/* v75 uses 32 columns per HMX tile. With pure-HVX balanced-base-7 X-packing,
+ * 1-tile HMX (B=20..32) and 2-tile HMX (B=33..64) both beat HVX across Q4 g64 shapes. */
+static inline int q4_hmx_batch(uint32_t b) {
+    return b >= 20u && b <= Q4_GEMM_L_MAX_B;
+}
+static inline int q4_hmx_shape(uint32_t in_dim, uint32_t out_dim) {
+    return in_dim >= 256u && in_dim <= 4608u && (in_dim & 255u) == 0u &&
+           out_dim >= 32u && (out_dim & 15u) == 0u;
+}
+#endif
 
 #define Q4_LM_TOPK 48
 
@@ -135,7 +189,83 @@ typedef struct {
     uint32_t x_off;      /* byte offset in g_io_base: FP32 x[B][2048] (if qx_va==0) OR uint16_t idx[B] (if qx_va!=0) */
     uint32_t y_off;      /* byte offset in g_io_base for y[B][2048] */
     uint32_t qx_va;      /* F4-1: 32-bit DSP VA of pre-quantized q4_moe_qx_t[M] table (0 = legacy FP32 x_off) */
+    uint32_t flags;      /* Q4_HMX_F_USE_DMA for Direct FP16 */
 } q4_cmd_moe_macro_t;
+
+#define Q4_MOE_LIST_MAX 4u
+#define Q4_MOE_LIST_MAX_TOKENS (2u * Q4_HMX_FP16_MAX_B)
+#define Q4_MOE_LIST_INDEX_STRIDE (Q4_HMX_FP16_MAX_B * sizeof(uint16_t))
+
+typedef struct {
+    uint32_t op;        /* Q4_OP_MOE_MACRO_LIST */
+    uint32_t seq;
+    uint32_t qx_va;     /* DSP VA of FP16 activations [qx_rows][2048] */
+    uint32_t qx_rows;
+    uint32_t x_off;     /* one padded token index array per item */
+    uint32_t y_off;     /* contiguous FP32 output rows in list order */
+    uint32_t count;
+    uint32_t flags;      /* Q4_HMX_F_USE_DMA */
+    struct {
+        uint32_t exp_va;
+        uint32_t batch;
+    } items[Q4_MOE_LIST_MAX];
+} q4_cmd_moe_list_t;
+
+typedef struct {
+    uint32_t op;       /* Q4_OP_DMA_PROBE */
+    uint32_t seq;
+    uint32_t src_va;   /* 32-bit DSP VA of rpcmem DDR buffer */
+    uint32_t total_sz; /* bytes in src_va */
+    uint32_t tile_sz;  /* transfer size per descriptor */
+    uint32_t mode;     /* 0..8 probe mode */
+    uint32_t iters;    /* number of passes */
+    uint32_t y_off;    /* output offset in g_io_base for uint32_t results[8] */
+} q4_cmd_dma_probe_t;
+
+typedef struct {
+    uint32_t op;           /* Q4_OP_HMX_DELTANET */
+    uint32_t seq;
+    uint32_t batch;        /* B = 1..128 (1 or 2 WY chunks of C=64) */
+    uint32_t base_va;      /* DSP VA of staging buffer (e.g. ec->miss_va) */
+    uint32_t q_off;        /* offset in base_va: __fp16 Q[B][16][128] */
+    uint32_t k_off;        /* offset in base_va: __fp16 K[B][16][128] */
+    uint32_t v_off;        /* offset in base_va: __fp16 V[B][32][128] */
+    uint32_t z_off;        /* offset in base_va: __fp16 Z[B][32][128] */
+    uint32_t s_off;        /* offset in base_va: __fp16 S[32][128][128] (updated in-place!) */
+    uint32_t meta_off;     /* offset in base_va: a[128][32], b[128][32], A_exp[32], dt_bias[32], la_norm[128] */
+    uint32_t y_off;        /* offset in g_io_base: y_norm[B][4096] (FP16 or FP32) */
+    uint32_t s_out_io_off; /* offset in g_io_base: optional S_out[32][128][128] FP16 when Q4_DN_F_EXPORT_S */
+    uint32_t flags;        /* Q4_DN_F_* */
+    uint32_t head_range;   /* (h1 << 16) | h0; 0 -> [0..32) */
+    uint32_t qkv_io_off;   /* offset in g_io_base: __fp16 qkv[B][8192] when Q4_DN_F_DSP_CONV */
+    uint32_t z_io_off;     /* offset in g_io_base: __fp16 z[B][4096] when Q4_DN_F_DSP_CONV */
+    uint32_t conv_w_off;   /* offset in base_va: float conv_w[4][8192] when Q4_DN_F_DSP_CONV */
+    uint32_t conv_s_off;   /* offset in base_va: float conv_s[3][8192] (updated in-place!) */
+    uint32_t conv_out_off; /* offset in g_io_base: exported conv_s[3][8192] when Q4_DN_F_EXPORT_S|Q4_DN_F_DSP_CONV */
+} q4_cmd_hmx_dn_t;
+
+typedef struct {
+    uint32_t op;         /* Q4_OP_HMX_FA */
+    uint32_t seq;
+    uint32_t batch;      /* B = 1..128 query tokens */
+    uint32_t base_pos;   /* causal position of query token 0 */
+    uint32_t kv_len;     /* total valid KV tokens (= base_pos + B) */
+    uint32_t base_va;    /* DSP VA of staging buffer (ec->miss_va) */
+    uint32_t q_off;      /* offset in base_va: __fp16 Q[16][B][256] (head-major) */
+    uint32_t gate_off;   /* offset in base_va: __fp16 Gate[16][B][256] (head-major) */
+    uint32_t k_off;      /* offset in base_va: __fp16 K[n_blk][2][64][256] (64-tok block-major) */
+    uint32_t v_off;      /* offset in base_va: __fp16 V[n_blk][2][64][256] (64-tok block-major) */
+    uint32_t o_off;      /* offset in g_io_base: gated O[B][4096] (FP16 or FP32) */
+    uint32_t flags;      /* Q4_FA_F_* */
+    uint32_t mask_off;   /* [ceil(kv_len/64)][B] uint16_t, one bit per 4 keys */
+} q4_cmd_hmx_fa_t;
+
+typedef struct {
+    uint32_t op;         /* Q4_OP_PRELOAD_VTCM */
+    uint32_t seq;
+    uint32_t src_va;     /* DSP VA of contiguous tile32 matrix */
+    uint32_t bytes;      /* byte length (<= vtcm_dma_scratch size, e.g. 4.5 MiB la_out/fa_o) */
+} q4_cmd_preload_t;
 
 typedef union {
     struct { uint32_t op; uint32_t seq; } hdr;
@@ -145,8 +275,14 @@ typedef union {
     q4_cmd_moe_batch_t moe_b;
     q4_cmd_out_hc_t    out_hc;
     q4_cmd_moe_macro_t moe_macro;
+    q4_cmd_moe_list_t  moe_list;
+    q4_cmd_dma_probe_t dma_probe;
+    q4_cmd_hmx_dn_t    dn;
+    q4_cmd_hmx_fa_t    fa;
+    q4_cmd_preload_t   preload;
     uint8_t            raw[128];
 } q4_npu_cmd_t;
+_Static_assert(sizeof(q4_npu_cmd_t) == 128, "FastRPC command packet size");
 
 typedef struct {
     uint32_t seq;

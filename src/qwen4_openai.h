@@ -471,6 +471,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
         }
     }
     q4_model_t *m = &g_srv.model;
+    m->lm_topk_hint = Q4_LM_TOPK;
     if (m->loop.loaded) {
         m->loop.mode = g_srv.loop_mode;
         m->loop.prompt_tail_w = 1;

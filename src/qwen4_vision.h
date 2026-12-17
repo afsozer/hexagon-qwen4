@@ -284,7 +284,7 @@ static void q4v_gemm_q8_slice(int tid, int nt, void *vctx) {
                     vd0 = q4_usdot_u8(vd0, vld1q_u8(wg + i),      vld1q_s8(qg + i));
                     vd1 = q4_usdot_u8(vd1, vld1q_u8(wg + i + 16), vld1q_s8(qg + i + 16));
                 }
-                acc += (bf16_to_f32(sr[g]) * qb->sc[g]) * (float)(vaddvq_s32(vaddq_s32(vd0, vd1)) + q4_u8_bias(qb, g)) + bf16_to_f32(br[g]) * qb->sx[g];
+                acc += (bf16_to_f32(sr[g]) * qb->sc[g]) * (float)(vaddvq_s32(vaddq_s32(vd0, vd1)) + q4_u8_bias(qb->sq[g])) + bf16_to_f32(br[g]) * qb->sx[g];
             }
             c->y_all[(size_t)b * (size_t)ys + r] = acc;
         }

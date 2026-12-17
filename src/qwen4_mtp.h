@@ -59,7 +59,9 @@ typedef struct {
     float margin_thr;    /* adaptive K=1 <-> K=0 logit margin gate (0 = always K>=1) */
     float k2_margin_thr; /* adaptive K=2 gate on seed_margin (default 1.8f stock) */
     float k2_second_thr; /* adaptive K=2 gate on 2nd draft margin (default 0.8f stock) */
-    int user_thr_override; /* 1 if CLI explicitly set --mtp-margin / --k2-margin */
+    float k3_margin_thr; /* adaptive K=3 gate on seed_margin (default 2.6f stock) */
+    float k3_third_thr;  /* adaptive K=3 gate on 2nd/3rd draft margin (default 1.2f stock) */
+    int user_thr_override; /* 1 if CLI explicitly set --mtp-margin / --k2-margin / --k3-margin */
     float ema_accept;
     float seed_H[Q4_CD];
 
@@ -350,6 +352,8 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
     mtp->margin_thr = 0.40f;    /* F1a: B=2 is ~1.15x B=1 -> skip only truly uncertain drafts */
     mtp->k2_margin_thr = 1.8f;  /* F3-4: tuned on SM8750 (1.48->1.56 tok/r, +2.7% decode) */
     mtp->k2_second_thr = 0.8f;
+    mtp->k3_margin_thr = 2.6f;
+    mtp->k3_third_thr  = 1.2f;
     mtp->ema_accept = 0.80f;
 
     /* F1b: Zero-copy shared 65K shortlist prefix of main lm_head_lo (+104 MiB rpcmem saved!) */

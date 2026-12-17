@@ -1456,6 +1456,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         }
     }
     q4_model_t *m = &g_srv.model;
+    m->lm_topk_hint = Q4_LM_TOPK;
     if (reset) {
         q4_state_reset(&m->state, m->layers);
         q4_mtp_reset(&g_srv.mtp);
@@ -2241,6 +2242,7 @@ static void handle_title_req(int cfd, const char *body) {
         }
     }
     q4_model_t *m = &g_srv.model;
+    m->lm_topk_hint = Q4_LM_TOPK;
     q4_state_t tmp_st;
     q4_state_init(&tmp_st, m->layers, 1024);
     int alloc_ok = (tmp_st.ple_conv_state != NULL);
