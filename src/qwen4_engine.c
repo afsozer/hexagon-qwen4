@@ -241,6 +241,7 @@ typedef struct {
     _Atomic uint32_t pending;
     _Atomic uint32_t sleeping;
     _Atomic uint32_t stop;
+    _Atomic int active;
 } cpu_pool_t;
 
 typedef struct { cpu_pool_t *p; int tid; } pool_arg_t;
@@ -271,6 +272,11 @@ static inline void futex_wake_all(_Atomic uint32_t *addr) {
 #endif
 }
 
+static inline void cpu_pool_set_active(cpu_pool_t *p, int active) {
+    if (!p) return;
+    atomic_store_explicit(&p->active, active ? 1 : 0, memory_order_release);
+}
+
 static void *cpu_pool_worker(void *arg) {
     pool_arg_t *a = (pool_arg_t *)arg;
     cpu_pool_t *p = a->p;
@@ -282,7 +288,9 @@ static void *cpu_pool_worker(void *arg) {
         uint32_t g;
         while ((g = atomic_load_explicit(&p->gen, memory_order_acquire)) == last_gen) {
             if (atomic_load_explicit(&p->stop, memory_order_relaxed)) return NULL;
-            if (++spins < 2000u) {
+            /* Active requests keep 2000-spin grace; idle server drops to 200 spins (0% idle CPU/battery) */
+            uint32_t spin_lim = atomic_load_explicit(&p->active, memory_order_relaxed) ? 2000u : 200u;
+            if (++spins < spin_lim) {
                 cpu_relax();
             } else {
                 atomic_fetch_or_explicit(&p->sleeping, my_bit, memory_order_seq_cst);
@@ -311,6 +319,7 @@ static void cpu_pool_init(cpu_pool_t *p, int nt) {
     atomic_init(&p->pending, 0);
     atomic_init(&p->sleeping, 0);
     atomic_init(&p->stop, 0);
+    atomic_init(&p->active, 1);
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
@@ -331,7 +340,11 @@ static void cpu_pool_run(cpu_pool_t *p, pool_fn_t fn, void *ctx) {
         futex_wake_all(&p->gen);
     }
     fn(0, p->nt, ctx);
-    while (atomic_load_explicit(&p->pending, memory_order_acquire) != 0) cpu_relax();
+    uint32_t wspins = 0;
+    while (atomic_load_explicit(&p->pending, memory_order_acquire) != 0) {
+        if (++wspins < 500000u) cpu_relax();
+        else { sched_yield(); wspins = 0; }
+    }
 }
 
 static void cpu_pool_destroy(cpu_pool_t *p) {
@@ -2195,9 +2208,11 @@ static void bf16_gemv_par(cpu_pool_t *pool, const uint16_t *w, int M, int K, con
 
 /* ---------------- Runtime State & Model Container ---------------- */
 #define Q4_KV_PAGE_TOKENS 32
-#define Q4_KV_MAX_PAGES   4096 /* up to 131,072 (128K) tokens dynamically paged! */
-#define Q4_KV_NOPE_GROUPS 3    /* 192 NoPE K dims = 3 x 64 */
-#define Q4_KV_V_GROUPS    4    /* 256 V dims = 4 x 64 */
+#define Q4_KV_MAX_PAGES   16384 /* up to 524,288 (512K) tokens dynamically paged! */
+#define Q4_KV_NOPE_GROUPS 3     /* 192 NoPE K dims = 3 x 64 */
+#define Q4_KV_V_GROUPS    4     /* 256 V dims = 4 x 64 */
+#define Q4_QSA_SB_SHIFT   4     /* 16 QSA blocks (64 tokens) per Cauchy-Schwarz super-block */
+#define Q4_QSA_SB_SIZE    (1 << Q4_QSA_SB_SHIFT)
 
 #if defined(__aarch64__)
 typedef __fp16 q4_state_f16_t;
@@ -2225,6 +2240,8 @@ typedef struct {
 _Static_assert(sizeof(kv_page_t) == 20480, "kv_page_t must be exact 20 KiB on ARM64");
 #endif
 
+#include "qwen4_mflash_kv.h"
+
 typedef struct {
     int64_t ple_prev1, ple_prev2;
     float *ple_conv_state;
@@ -2232,10 +2249,15 @@ typedef struct {
     q4_state_f16_t *la_S[Q4_LAYERS];
     int max_seq, pos, rope_delta;
     kv_page_t *fa_pages[Q4_FA_NUM][Q4_KV_MAX_PAGES];
-    /* F2b-2: Flat contiguous INT8 QSA block keys (132 B/block -> 20.6 MiB @ 64K, 41.2 MiB @ 128K!) */
+    /* F2b-2: Flat contiguous INT8 QSA block keys (132 B/block) */
     int8_t  *qsa_bk_q[Q4_FA_NUM];
     float   *qsa_bk_s[Q4_FA_NUM];
     int      qsa_bk_cap;
+    /* Exact Cauchy-Schwarz 64-tok (16-block) QSA super-blocks (136 B/sb -> 10.6 MiB @ 512K) */
+    int8_t  *qsa_sb_q[Q4_FA_NUM];
+    float   *qsa_sb_s[Q4_FA_NUM];
+    float   *qsa_sb_r[Q4_FA_NUM]; /* exact max L2 radius (1e30f = uninitialized fail-closed) */
+    int      qsa_sb_cap;
     float qsa_pending_k[Q4_FA_NUM][Q4_QSA_BLOCK][Q4_QSA_HD]; /* 20 KB partial 4-tok QSA key accumulator */
     int qsa_blk_pos3d[Q4_FA_NUM][3];                         /* 3D MRoPE start pos of current 4-tok QSA block */
     float rope_inv_freq[Q4_FA_ROTARY / 2];
@@ -2244,10 +2266,12 @@ typedef struct {
     int      kvlog_synced_pos;
     uint64_t kvlog_file_off;
     char     kvlog_path[540];
-    /* F3-4: 128K APK cold-page .kvswap LMK insurance (unlinked temp file, auto-reclaimed on exit/crash!) */
+    /* F3-4: 128K/512K APK cold-page .kvswap LMK insurance (unlinked temp file, auto-reclaimed on exit/crash!) */
     int      kvswap_fd;
     int      kvswap_n_evicted;
     uint64_t kv_swapped[Q4_FA_NUM][(Q4_KV_MAX_PAGES + 63) / 64];
+    /* QSA + MFlashKV-Edge Exact-LRU-K 4 KiB-aligned KV Block Pool */
+    q4_mflash_pool_t mflash;
 } q4_state_t;
 
 static inline uint64_t q4_new_kvlog_epoch(void) {
@@ -2258,12 +2282,23 @@ static inline uint64_t q4_new_kvlog_epoch(void) {
     return x ? x : 1ULL;
 }
 
+static inline int q4_qsa_cs_enabled(void) {
+    static int s_cs = -1;
+    if (s_cs < 0) {
+        const char *ev = getenv("Q4_QSA_CS");
+        s_cs = (ev && atoi(ev) == 1) ? 1 : 0; /* opt-in: 8-core parallel vdotq_s32 beats 128D L2 sphere pruning */
+    }
+    return s_cs;
+}
+
 static void q4_qsa_ensure_cap(q4_state_t *st, int need_blocks) {
     if (need_blocks <= st->qsa_bk_cap) return;
     int new_cap = (need_blocks + 255) & ~255;
     int max_blks = (Q4_KV_PAGE_TOKENS * Q4_KV_MAX_PAGES) / Q4_QSA_BLOCK;
     if (new_cap > max_blks) new_cap = max_blks;
     if (new_cap <= st->qsa_bk_cap) return;
+    int use_cs = q4_qsa_cs_enabled();
+    int new_sb_cap = use_cs ? ((new_cap + Q4_QSA_SB_SIZE - 1) >> Q4_QSA_SB_SHIFT) : 0;
     for (int f = 0; f < Q4_FA_NUM; f++) {
         int8_t *nq = (int8_t *)realloc(st->qsa_bk_q[f], (size_t)new_cap * Q4_QSA_HD);
         float  *ns = (float  *)realloc(st->qsa_bk_s[f], (size_t)new_cap * sizeof(float));
@@ -2272,9 +2307,83 @@ static void q4_qsa_ensure_cap(q4_state_t *st, int need_blocks) {
         memset(ns + (size_t)st->qsa_bk_cap, 0, (size_t)(new_cap - st->qsa_bk_cap) * sizeof(float));
         st->qsa_bk_q[f] = nq;
         st->qsa_bk_s[f] = ns;
+        if (use_cs && new_sb_cap > st->qsa_sb_cap) {
+            int8_t *sq = (int8_t *)realloc(st->qsa_sb_q[f], (size_t)new_sb_cap * Q4_QSA_HD);
+            float  *ss = (float  *)realloc(st->qsa_sb_s[f], (size_t)new_sb_cap * sizeof(float));
+            float  *sr = (float  *)realloc(st->qsa_sb_r[f], (size_t)new_sb_cap * sizeof(float));
+            if (!sq || !ss || !sr) { fprintf(stderr, "FATAL: OOM growing QSA super-blocks to %d\n", new_sb_cap); exit(1); }
+            memset(sq + (size_t)st->qsa_sb_cap * Q4_QSA_HD, 0, (size_t)(new_sb_cap - st->qsa_sb_cap) * Q4_QSA_HD);
+            memset(ss + (size_t)st->qsa_sb_cap, 0, (size_t)(new_sb_cap - st->qsa_sb_cap) * sizeof(float));
+            for (int sb = st->qsa_sb_cap; sb < new_sb_cap; sb++) sr[sb] = 1e30f; /* fail-closed until built */
+            st->qsa_sb_q[f] = sq;
+            st->qsa_sb_s[f] = ss;
+            st->qsa_sb_r[f] = sr;
+        }
     }
     st->qsa_bk_cap = new_cap;
+    if (new_sb_cap > st->qsa_sb_cap) st->qsa_sb_cap = new_sb_cap;
 }
+
+static inline void q4_qsa_update_superblock(q4_state_t *st, int fi, int sb) {
+    if (!st || fi < 0 || fi >= Q4_FA_NUM || sb < 0 || sb >= st->qsa_sb_cap) return;
+    int b0 = sb << Q4_QSA_SB_SHIFT;
+    if (b0 + Q4_QSA_SB_SIZE > st->qsa_bk_cap || !st->qsa_bk_q[fi] || !st->qsa_sb_q[fi]) return;
+    float mean[Q4_QSA_HD];
+    memset(mean, 0, sizeof(mean));
+    const int8_t *bk_base = st->qsa_bk_q[fi];
+    const float  *bs_base = st->qsa_bk_s[fi];
+    for (int i = 0; i < Q4_QSA_SB_SIZE; i++) {
+        const int8_t *bk = bk_base + (size_t)(b0 + i) * Q4_QSA_HD;
+        float sc = bs_base[b0 + i];
+        for (int d = 0; d < Q4_QSA_HD; d++) mean[d] += (float)bk[d] * sc;
+    }
+    const float inv_n = 1.0f / (float)Q4_QSA_SB_SIZE;
+    float max_a = 0.0f;
+    for (int d = 0; d < Q4_QSA_HD; d++) {
+        mean[d] *= inv_n;
+        float a = fabsf(mean[d]);
+        if (a > max_a) max_a = a;
+    }
+    float cs = (max_a > 0.0f) ? (max_a / 127.0f) : 0.0f;
+    float inv_cs = (cs > 0.0f) ? (1.0f / cs) : 0.0f;
+    int8_t *cq = st->qsa_sb_q[fi] + (size_t)sb * Q4_QSA_HD;
+    float c_deq[Q4_QSA_HD];
+    for (int d = 0; d < Q4_QSA_HD; d++) {
+        int v = (int)lrintf(mean[d] * inv_cs);
+        if (v > 127) v = 127; else if (v < -127) v = -127;
+        cq[d] = (int8_t)v;
+        c_deq[d] = (float)v * cs;
+    }
+    st->qsa_sb_s[fi][sb] = cs;
+
+    float max_r2 = 0.0f;
+    for (int i = 0; i < Q4_QSA_SB_SIZE; i++) {
+        const int8_t *bk = bk_base + (size_t)(b0 + i) * Q4_QSA_HD;
+        float sc = bs_base[b0 + i];
+        float r2 = 0.0f;
+        for (int d = 0; d < Q4_QSA_HD; d++) {
+            float diff = (float)bk[d] * sc - c_deq[d];
+            r2 += diff * diff;
+        }
+        if (r2 > max_r2) max_r2 = r2;
+    }
+    st->qsa_sb_r[fi][sb] = sqrtf(max_r2) * 1.0005f + 1e-5f; /* strict FP upper bound */
+}
+
+static inline void q4_qsa_rebuild_superblocks(q4_state_t *st, int n_blocks) {
+    if (!st || n_blocks < Q4_QSA_SB_SIZE) return;
+    int n_sb = n_blocks >> Q4_QSA_SB_SHIFT;
+    if (n_sb > st->qsa_sb_cap) n_sb = st->qsa_sb_cap;
+    for (int f = 0; f < Q4_FA_NUM; f++) {
+        for (int sb = 0; sb < n_sb; sb++) q4_qsa_update_superblock(st, f, sb);
+    }
+}
+
+#if defined(__ANDROID__) || defined(Q4_LINUX_NPU)
+static int g_kv_pool_mb = 160; /* QSA + MFlashKV-Edge Exact-LRU-K 4 KiB pool (160 MiB -> bounds 128K/512K KV RAM!) */
+#else
+static int g_kv_pool_mb = 0;
+#endif
 
 static void q4_state_init(q4_state_t *st, const layer_weights_t *layers, int max_seq) {
     memset(st, 0, sizeof(*st));
@@ -2298,10 +2407,12 @@ static void q4_state_init(q4_state_t *st, const layer_weights_t *layers, int max
 }
 
 static inline int q4_kv_is_swapped(const q4_state_t *st, int fi, int pg) {
+    if (st->mflash.enabled) return q4_mflash_is_on_disk(&st->mflash, fi, pg);
     return (st->kvswap_fd >= 0 && ((st->kv_swapped[fi][pg >> 6] >> (pg & 63)) & 1ULL) != 0ULL);
 }
 
 static inline int q4_kv_pread_page(const q4_state_t *st, int fi, int pg, kv_page_t *dst) {
+    if (st->mflash.enabled) return q4_mflash_io_pread(&st->mflash, fi, pg, dst);
     off_t off = (off_t)((size_t)fi * Q4_KV_MAX_PAGES + (size_t)pg) * (off_t)sizeof(kv_page_t);
     uint8_t *p = (uint8_t *)dst;
     size_t got = 0;
@@ -2323,6 +2434,11 @@ static inline const kv_page_t *q4_kv_get_page(const q4_state_t *st, int fi, int 
 }
 
 static inline kv_page_t *q4_kv_ensure_page(q4_state_t *st, int fi, int page_idx) {
+    if (st->mflash.enabled) {
+        kv_page_t *p = q4_mflash_ensure_write(&st->mflash, st->fa_pages, fi, page_idx, st->pos, st->kvlog_epoch);
+        st->kvswap_n_evicted = st->mflash.n_evicted;
+        return p;
+    }
     if (!st->fa_pages[fi][page_idx]) {
         st->fa_pages[fi][page_idx] = (kv_page_t *)calloc(1, sizeof(kv_page_t));
         if (st->fa_pages[fi][page_idx] && q4_kv_is_swapped(st, fi, page_idx)) {
@@ -2338,6 +2454,7 @@ static inline kv_page_t *q4_kv_ensure_page(q4_state_t *st, int fi, int page_idx)
 /* F3-4: Evict up to max_page_idxs cold KV page indices (1..cur_pg-17; keeps sink pg 0 + recent 512 toks in RAM!)
  * into an immediately-unlinked temp file (0 orphaned files on crash/LMK!). Returns total pages evicted across layers. */
 static int q4_kv_evict_cold_pages(q4_state_t *st, const char *swap_dir, int max_page_idxs) {
+    if (st->mflash.enabled) return 0; /* MFlashKV-Edge caps KV RAM automatically with Exact-LRU-K */
     int cur_pg = (st->pos > 0) ? ((st->pos - 1) / Q4_KV_PAGE_TOKENS) : 0;
     int last_evict = cur_pg - 16; /* keep page 0 (sink) + 16 recent pages (512 tokens) hot in RAM */
     if (last_evict < 1 || max_page_idxs <= 0) return 0;
@@ -2392,17 +2509,27 @@ static int q4_kv_evict_cold_pages(q4_state_t *st, const char *swap_dir, int max_
 }
 
 static void q4_state_free_pages(q4_state_t *st) {
-    for (int f = 0; f < Q4_FA_NUM; f++) {
-        for (int p = 0; p < Q4_KV_MAX_PAGES; p++) {
-            if (st->fa_pages[f][p]) {
-                free(st->fa_pages[f][p]);
-                st->fa_pages[f][p] = NULL;
+    if (st->mflash.enabled) {
+        q4_mflash_reset(&st->mflash, st->fa_pages);
+    } else {
+        for (int f = 0; f < Q4_FA_NUM; f++) {
+            for (int p = 0; p < Q4_KV_MAX_PAGES; p++) {
+                if (st->fa_pages[f][p]) {
+                    free(st->fa_pages[f][p]);
+                    st->fa_pages[f][p] = NULL;
+                }
             }
         }
+    }
+    for (int f = 0; f < Q4_FA_NUM; f++) {
         free(st->qsa_bk_q[f]); st->qsa_bk_q[f] = NULL;
         free(st->qsa_bk_s[f]); st->qsa_bk_s[f] = NULL;
+        free(st->qsa_sb_q[f]); st->qsa_sb_q[f] = NULL;
+        free(st->qsa_sb_s[f]); st->qsa_sb_s[f] = NULL;
+        free(st->qsa_sb_r[f]); st->qsa_sb_r[f] = NULL;
     }
     st->qsa_bk_cap = 0;
+    st->qsa_sb_cap = 0;
     if (st->kvswap_fd >= 0) { close(st->kvswap_fd); st->kvswap_fd = -1; }
     st->kvswap_n_evicted = 0;
     memset(st->kv_swapped, 0, sizeof(st->kv_swapped));
@@ -2410,6 +2537,7 @@ static void q4_state_free_pages(q4_state_t *st) {
 
 static void q4_state_destroy(q4_state_t *st) {
     q4_state_free_pages(st);
+    q4_mflash_destroy(&st->mflash, st->fa_pages);
     free(st->ple_conv_state);
     st->ple_conv_state = NULL;
     for (int l = 0; l < Q4_LAYERS; l++) {
@@ -2939,6 +3067,13 @@ static int q4_model_load(q4_model_t *m, const char *dir, const char *dense_name,
     }
 
     q4_state_init(&m->state, m->layers, max_seq);
+    if (g_kv_pool_mb > 0) {
+        if (q4_mflash_init(&m->state.mflash, g_kv_pool_mb, m->kvswap_dir) == 0) {
+            fprintf(stderr, "[MFlashKV] Exact-LRU-K 4KiB pool enabled: budget=%d MiB (%d x 20KiB pages, ~%d tok/layer hot)\n",
+                    g_kv_pool_mb, m->state.mflash.max_slots,
+                    (m->state.mflash.max_slots / Q4_FA_NUM) * Q4_KV_PAGE_TOKENS);
+        }
+    }
     return 0;
 }
 
@@ -3682,6 +3817,11 @@ static inline void qsa_push_key_3d(q4_state_t *st, const layer_weights_t *lw, in
         int blk = pos >> 2;
         q4_qsa_ensure_cap(st, blk + 1);
         quantize_vec128_i8(bk, st->qsa_bk_q[fi] + (size_t)blk * Q4_QSA_HD, &st->qsa_bk_s[fi][blk]);
+        if ((blk & (Q4_QSA_SB_SIZE - 1)) == (Q4_QSA_SB_SIZE - 1)) {
+            q4_qsa_update_superblock(st, fi, blk >> Q4_QSA_SB_SHIFT);
+        } else if (st->qsa_sb_r[fi] && (blk >> Q4_QSA_SB_SHIFT) < st->qsa_sb_cap) {
+            st->qsa_sb_r[fi][blk >> Q4_QSA_SB_SHIFT] = 1e30f; /* partial super-block: fail-closed */
+        }
     }
 }
 
@@ -3810,8 +3950,202 @@ static inline void qsa_pick_topk_from_scores(const float *scores, int n_complete
     for (int i = 0; i < pin_local; i++) out_blocks[pin_sink + k_mid + i] = mid_end + i;
 }
 
+typedef struct {
+    const q4_state_t *st;
+    int fi;
+    int n_sb;
+    int8_t qq[Q4_QSA_HQ][Q4_QSA_HD] __attribute__((aligned(64)));
+    float  qsc[Q4_QSA_HQ];
+    float  qnorm[Q4_QSA_HQ];
+    float *ub;
+} qsa_sb_ub_ctx_t;
+
+static void qsa_sb_ub_worker(int tid, int nt, void *vctx) {
+    const qsa_sb_ub_ctx_t *c = (const qsa_sb_ub_ctx_t *)vctx;
+    int s0 = (c->n_sb * tid) / nt;
+    int s1 = (c->n_sb * (tid + 1)) / nt;
+    const int8_t *sq_base = c->st->qsa_sb_q[c->fi];
+    const float  *ss_base = c->st->qsa_sb_s[c->fi];
+    const float  *sr_base = c->st->qsa_sb_r[c->fi];
+    const int8_t *q0 = c->qq[0], *q1 = c->qq[1], *q2 = c->qq[2], *q3 = c->qq[3];
+    const float sc0 = c->qsc[0], sc1 = c->qsc[1], sc2 = c->qsc[2], sc3 = c->qsc[3];
+    const float qn0 = c->qnorm[0], qn1 = c->qnorm[1], qn2 = c->qnorm[2], qn3 = c->qnorm[3];
+    for (int sb = s0; sb < s1; sb++) {
+        float rad = sr_base[sb];
+        if (rad >= 1e29f) { c->ub[sb] = 1e30f; continue; }
+        const int8_t *sq = sq_base + (size_t)sb * Q4_QSA_HD;
+        float ss = ss_base[sb];
+#if defined(__ARM_FEATURE_DOTPROD)
+        int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0), a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+        for (int d = 0; d < Q4_QSA_HD; d += 32) {
+            int8x16_t k0 = vld1q_s8(sq + d), k1 = vld1q_s8(sq + d + 16);
+            a0 = vdotq_s32(vdotq_s32(a0, vld1q_s8(q0 + d), k0), vld1q_s8(q0 + d + 16), k1);
+            a1 = vdotq_s32(vdotq_s32(a1, vld1q_s8(q1 + d), k0), vld1q_s8(q1 + d + 16), k1);
+            a2 = vdotq_s32(vdotq_s32(a2, vld1q_s8(q2 + d), k0), vld1q_s8(q2 + d + 16), k1);
+            a3 = vdotq_s32(vdotq_s32(a3, vld1q_s8(q3 + d), k0), vld1q_s8(q3 + d + 16), k1);
+        }
+        float r0 = (float)vaddvq_s32(a0) * (sc0 * ss) + qn0 * rad;
+        float r1 = (float)vaddvq_s32(a1) * (sc1 * ss) + qn1 * rad;
+        float r2 = (float)vaddvq_s32(a2) * (sc2 * ss) + qn2 * rad;
+        float r3 = (float)vaddvq_s32(a3) * (sc3 * ss) + qn3 * rad;
+#else
+        float r0 = (float)dot_i8_128(q0, sq) * (sc0 * ss) + qn0 * rad;
+        float r1 = (float)dot_i8_128(q1, sq) * (sc1 * ss) + qn1 * rad;
+        float r2 = (float)dot_i8_128(q2, sq) * (sc2 * ss) + qn2 * rad;
+        float r3 = (float)dot_i8_128(q3, sq) * (sc3 * ss) + qn3 * rad;
+#endif
+        c->ub[sb] = (r0 > 0.0f ? r0 : 0.0f) + (r1 > 0.0f ? r1 : 0.0f)
+                  + (r2 > 0.0f ? r2 : 0.0f) + (r3 > 0.0f ? r3 : 0.0f);
+    }
+}
+
+static inline float qsa_score_one_block(const int8_t *bk_base, const float *bs_base,
+                                        const int8_t qq[Q4_QSA_HQ][Q4_QSA_HD],
+                                        const float qsc[Q4_QSA_HQ], int b) {
+    const int8_t *bk = bk_base + (size_t)b * Q4_QSA_HD;
+    float bs = bs_base[b];
+#if defined(__ARM_FEATURE_DOTPROD)
+    int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0), a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+    for (int d = 0; d < Q4_QSA_HD; d += 32) {
+        int8x16_t k0 = vld1q_s8(bk + d), k1 = vld1q_s8(bk + d + 16);
+        a0 = vdotq_s32(vdotq_s32(a0, vld1q_s8(qq[0] + d), k0), vld1q_s8(qq[0] + d + 16), k1);
+        a1 = vdotq_s32(vdotq_s32(a1, vld1q_s8(qq[1] + d), k0), vld1q_s8(qq[1] + d + 16), k1);
+        a2 = vdotq_s32(vdotq_s32(a2, vld1q_s8(qq[2] + d), k0), vld1q_s8(qq[2] + d + 16), k1);
+        a3 = vdotq_s32(vdotq_s32(a3, vld1q_s8(qq[3] + d), k0), vld1q_s8(qq[3] + d + 16), k1);
+    }
+    float r0 = (float)vaddvq_s32(a0) * (qsc[0] * bs);
+    float r1 = (float)vaddvq_s32(a1) * (qsc[1] * bs);
+    float r2 = (float)vaddvq_s32(a2) * (qsc[2] * bs);
+    float r3 = (float)vaddvq_s32(a3) * (qsc[3] * bs);
+#else
+    float r0 = (float)dot_i8_128(qq[0], bk) * (qsc[0] * bs);
+    float r1 = (float)dot_i8_128(qq[1], bk) * (qsc[1] * bs);
+    float r2 = (float)dot_i8_128(qq[2], bk) * (qsc[2] * bs);
+    float r3 = (float)dot_i8_128(qq[3], bk) * (qsc[3] * bs);
+#endif
+    return (r0 > 0.0f ? r0 : 0.0f) + (r1 > 0.0f ? r1 : 0.0f)
+         + (r2 > 0.0f ? r2 : 0.0f) + (r3 > 0.0f ? r3 : 0.0f);
+}
+
+/* Exact 0-approximation Cauchy-Schwarz super-block pruned top-K QSA selector for long contexts (>=16K..512K) */
+static void qsa_select_topk_blocks_cs(const q4_state_t *st, int fi,
+                                      const int8_t qq[Q4_QSA_HQ][Q4_QSA_HD],
+                                      const float qsc[Q4_QSA_HQ],
+                                      int n_complete, int32_t *out_blocks, cpu_pool_t *pool) {
+    const int pin_sink  = 1;
+    const int pin_local = 16;
+    const int mid_start = pin_sink;
+    const int mid_end   = n_complete - pin_local;
+    const int k_mid     = Q4_QSA_TOPK - pin_sink - pin_local;
+    const int n_sb      = mid_end >> Q4_QSA_SB_SHIFT;
+
+    float *ub = (float *)malloc((size_t)n_sb * sizeof(float));
+    qsa_sb_ub_ctx_t uctx;
+    uctx.st = st; uctx.fi = fi; uctx.n_sb = n_sb; uctx.ub = ub;
+    for (int h = 0; h < Q4_QSA_HQ; h++) {
+        memcpy(uctx.qq[h], qq[h], Q4_QSA_HD);
+        uctx.qsc[h] = qsc[h];
+        double n2 = 0.0;
+        for (int d = 0; d < Q4_QSA_HD; d++) n2 += (double)qq[h][d] * (double)qq[h][d];
+        uctx.qnorm[h] = (float)sqrt(n2) * qsc[h];
+    }
+    if (pool && n_sb >= 256) cpu_pool_run(pool, qsa_sb_ub_worker, &uctx);
+    else qsa_sb_ub_worker(0, 1, &uctx);
+
+    /* Find top-64 highest-UB super-blocks first to tighten the min-heap threshold immediately */
+    int seed_k = (n_sb > 64) ? 64 : n_sb;
+    qsa_heap_ent_t sb_top[64];
+    for (int i = 0; i < seed_k; i++) { sb_top[i].score = ub[i]; sb_top[i].id = i; }
+    for (int i = (seed_k >> 1) - 1; i >= 0; i--) qsa_heap_sift_down(sb_top, seed_k, i);
+    for (int sb = seed_k; sb < n_sb; sb++) {
+        if (ub[sb] > sb_top[0].score) {
+            sb_top[0].score = ub[sb];
+            sb_top[0].id = sb;
+            qsa_heap_sift_down(sb_top, seed_k, 0);
+        }
+    }
+
+    const int8_t *bk_base = st->qsa_bk_q[fi];
+    const float  *bs_base = st->qsa_bk_s[fi];
+    uint8_t *visited = (uint8_t *)calloc((size_t)n_sb, 1);
+    qsa_heap_ent_t heap[Q4_QSA_TOPK];
+    int hsz = 0;
+
+    #define QSA_HEAP_PUSH(BID, SC) do { \
+        if (hsz < k_mid) { \
+            heap[hsz].score = (SC); heap[hsz].id = (BID); hsz++; \
+            if (hsz == k_mid) { \
+                for (int _i = (k_mid >> 1) - 1; _i >= 0; _i--) qsa_heap_sift_down(heap, k_mid, _i); \
+            } \
+        } else if ((SC) > heap[0].score) { \
+            heap[0].score = (SC); heap[0].id = (BID); \
+            qsa_heap_sift_down(heap, k_mid, 0); \
+        } \
+    } while (0)
+
+    /* 1. Evaluate highest-UB seed super-blocks first to maximize pruning rate */
+    for (int i = 0; i < seed_k; i++) {
+        int sb = sb_top[i].id;
+        visited[sb] = 1;
+        int b0 = sb << Q4_QSA_SB_SHIFT;
+        int start = (b0 < mid_start) ? mid_start : b0;
+        int end   = b0 + Q4_QSA_SB_SIZE;
+        if (end > mid_end) end = mid_end;
+        for (int b = start; b < end; b++) {
+            float sc = qsa_score_one_block(bk_base, bs_base, qq, qsc, b);
+            QSA_HEAP_PUSH(b, sc);
+        }
+    }
+    /* 2. Evaluate trailing partial super-block [n_sb*16 .. mid_end) */
+    for (int b = n_sb << Q4_QSA_SB_SHIFT; b < mid_end; b++) {
+        if (b < mid_start) continue;
+        float sc = qsa_score_one_block(bk_base, bs_base, qq, qsc, b);
+        QSA_HEAP_PUSH(b, sc);
+    }
+    /* 3. Exact Cauchy-Schwarz branch-and-bound over remaining super-blocks */
+    for (int sb = 0; sb < n_sb; sb++) {
+        if (visited[sb]) continue;
+        if (hsz == k_mid && ub[sb] <= heap[0].score) continue; /* 100% mathematically exact prune! */
+        int b0 = sb << Q4_QSA_SB_SHIFT;
+        int start = (b0 < mid_start) ? mid_start : b0;
+        int end   = b0 + Q4_QSA_SB_SIZE;
+        if (end > mid_end) end = mid_end;
+        for (int b = start; b < end; b++) {
+            float sc = qsa_score_one_block(bk_base, bs_base, qq, qsc, b);
+            QSA_HEAP_PUSH(b, sc);
+        }
+    }
+    #undef QSA_HEAP_PUSH
+    free(visited);
+    free(ub);
+
+    out_blocks[0] = 0;
+    for (int i = 0; i < k_mid; i++) out_blocks[pin_sink + i] = heap[i].id;
+    int32_t *mid_out = out_blocks + pin_sink;
+    for (int gap = k_mid >> 1; gap > 0; gap >>= 1) {
+        for (int i = gap; i < k_mid; i++) {
+            int32_t tmp = mid_out[i];
+            int j = i;
+            while (j >= gap && mid_out[j - gap] > tmp) {
+                mid_out[j] = mid_out[j - gap];
+                j -= gap;
+            }
+            mid_out[j] = tmp;
+        }
+    }
+    for (int i = 0; i < pin_local; i++) out_blocks[pin_sink + k_mid + i] = mid_end + i;
+}
+
 static void qsa_select_topk_blocks(const q4_state_t *st, int fi, const float *q_idx,
                                    int n_complete, int32_t *out_blocks, cpu_pool_t *pool) {
+    if (n_complete >= 4096 && q4_qsa_cs_enabled() && st->qsa_sb_q[fi] &&
+        (n_complete >> Q4_QSA_SB_SHIFT) <= st->qsa_sb_cap) {
+        int8_t qq[Q4_QSA_HQ][Q4_QSA_HD] __attribute__((aligned(64)));
+        float  qsc[Q4_QSA_HQ];
+        for (int h = 0; h < Q4_QSA_HQ; h++) quantize_vec128_i8(q_idx + h * Q4_QSA_HD, qq[h], &qsc[h]);
+        qsa_select_topk_blocks_cs(st, fi, qq, qsc, n_complete, out_blocks, pool);
+        return;
+    }
     float scores_stack[2048];
     float *scores = (n_complete <= 2048) ? scores_stack : (float *)malloc((size_t)n_complete * sizeof(float));
     qsa_score_ctx_t sc;
@@ -4040,6 +4374,10 @@ static void gemv_fa_kvqsa_slice(int tid, int nt, void *vctx) {
 }
 #endif
 
+static void q4_mflash_cpu_pool_run(void *ud, void (*fn)(int, int, void *), void *ctx) {
+    cpu_pool_run((cpu_pool_t *)ud, fn, ctx);
+}
+
 static void run_full_attn(q4_model_t *m, int l, const float *x, float *out) {
     const layer_weights_t *lw = &m->layers[l];
     double t0 = now_s();
@@ -4109,6 +4447,12 @@ static void run_full_attn(q4_model_t *m, int l, const float *x, float *out) {
         fc.sel_blocks = sel_blocks;
         seed_t0 = sel_blocks[0] * Q4_QSA_BLOCK;
         seed_tl = (fc.tail_start < seq_len) ? (seq_len - 1) : (sel_blocks[Q4_QSA_TOPK - 1] * Q4_QSA_BLOCK + Q4_QSA_BLOCK - 1);
+        if (m->state.mflash.enabled) {
+            q4_mflash_prefetch_qsa_blocks_ex(&m->state.mflash, m->state.fa_pages, fi,
+                                             sel_blocks, Q4_QSA_TOPK, seq_len, m->state.kvlog_epoch,
+                                             q4_mflash_cpu_pool_run, &m->pool);
+            m->state.kvswap_n_evicted = m->state.mflash.n_evicted;
+        }
     }
 
     const float scale = 1.0f / sqrtf((float)Q4_FA_HD);
@@ -4128,6 +4472,7 @@ static void run_full_attn(q4_model_t *m, int l, const float *x, float *out) {
     free(seed_scr0); free(seed_scrl);
     if (fc.seq_len < 16) fa_flash_worker(0, 1, &fc);
     else cpu_pool_run(&m->pool, fa_flash_worker, &fc);
+    if (m->state.mflash.enabled) q4_mflash_unpin_all(&m->state.mflash);
 
     /* Merge FlashDecoding splits + output sigmoid gate */
     float o_in[Q4_FA_HQ * Q4_FA_HD];
@@ -4454,6 +4799,7 @@ static int npu_run_q6_top48_single(npu_ctx_t *npu, const qmat_t *mat, const floa
 #endif
 
 static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int B);
+static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B, float *out_all, const float *H_post_attn);
 static void run_moe_mlp_batch(q4_model_t *m, int l, const float *x_all, int B, float *out_all);
 
 /* Single-layer step helper for single-token decode & commit_p1 shadow loop passes.
@@ -4504,7 +4850,7 @@ static void q4_run_layer_tok_ex(q4_model_t *m, int l, float *H, float *Hn, float
     m->dense_compute_s += now_s() - td0;
 
     /* Unified B=1 MoE path: consumes x_proxy hits, folds shared_expert into NPU, LBA-sorted pure-IO + Tier-2->1 promotion! */
-    run_moe_mlp_batch(m, l, x_in, 1, y_sub);
+    run_moe_mlp_batch_ex(m, l, x_in, 1, y_sub, (la_mode == 0) ? H : NULL);
 
     for (int s = 0; s < Q4_C; s++) {
         float w = inj[s];
@@ -4689,6 +5035,10 @@ int main(int argc, char **argv) {
     float k2_m1 = -1.0f, k2_m2 = -1.0f;
     int mtp_thr_user = 0;
     int kvswap_test_pages = 0;
+    {
+        const char *ev_kvp = getenv("Q4_KV_POOL_MB");
+        if (ev_kvp) g_kv_pool_mb = atoi(ev_kvp);
+    }
     int verify_q6s = 0;
     const char *image_rgb_path = NULL;
     const char *verify_vis_rgb = NULL;
@@ -4737,7 +5087,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--k2-margin") == 0 && i + 2 < argc) {
             k2_m1 = (float)atof(argv[++i]); k2_m2 = (float)atof(argv[++i]); mtp_thr_user = 1;
         }
-        else if (strcmp(argv[i], "--kvswap-test") == 0 && i + 1 < argc) kvswap_test_pages = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--kvswap-test") == 0 && i + 1 < argc) { kvswap_test_pages = atoi(argv[++i]); g_kv_pool_mb = 0; }
+        else if (strcmp(argv[i], "--kv-pool-mb") == 0 && i + 1 < argc) g_kv_pool_mb = atoi(argv[++i]);
         else if (strcmp(argv[i], "--npu-hc") == 0) npu_hc = 1;
         else if (strcmp(argv[i], "--cpu-hc") == 0) npu_hc = 0;
         else if (strcmp(argv[i], "--npu-gemm-out") == 0) npu_gemm_out = 1;
@@ -5029,6 +5380,16 @@ int main(int argc, char **argv) {
     int32_t next_tok = q4_model_argmax(&m, 0, logits, &best_v);
     fprintf(stderr, "Prefill %d tok in %.2fs (%.2f tok/s) | first_tok=%d (logit=%.4f)\n",
             n_ids, tp_dt, n_ids / tp_dt, next_tok, best_v);
+    if (m.state.mflash.enabled && (m.state.mflash.evicts_dirty > 0 || m.state.mflash.misses > 0)) {
+        fprintf(stderr, "  [MFlashKV prefill] %d/%d slots (%.1f/%d MiB) | evict=%lluD/%lluC | io=%.1fms (W=%.1fMB R=%.1fMB)\n",
+                m.state.mflash.used_slots, m.state.mflash.max_slots,
+                (double)m.state.mflash.alloc_slots * (double)sizeof(kv_page_t) / (1024.0 * 1024.0),
+                m.state.mflash.budget_mb,
+                (unsigned long long)m.state.mflash.evicts_dirty, (unsigned long long)m.state.mflash.evicts_clean,
+                m.state.mflash.io_s * 1000.0,
+                (double)m.state.mflash.bytes_written / (1024.0 * 1024.0),
+                (double)m.state.mflash.bytes_read / (1024.0 * 1024.0));
+    }
 
     if (mtp_k > 0 && mtp.enabled) {
         double ts0 = now_s();
@@ -5049,6 +5410,10 @@ int main(int argc, char **argv) {
     fflush(stdout);
 
     m.experts.hits = m.experts.misses = 0;
+    m.state.mflash.hits = m.state.mflash.misses = 0;
+    m.state.mflash.evicts_dirty = m.state.mflash.evicts_clean = 0;
+    m.state.mflash.bytes_written = m.state.mflash.bytes_read = 0;
+    m.state.mflash.io_s = 0.0;
     m.experts.io_time_s = m.ple_io_s = m.moe_compute_s = m.dense_compute_s = m.lm_head_s = 0.0;
     m.p_hc_s = m.p_la_proj_s = m.p_la_state_s = m.p_fa_proj_s = m.p_fa_attn_s = 0.0;
     m.p_router_s = m.p_sh_exp_s = m.p_moe_npu_s = m.p_ple_comp_s = 0.0;
@@ -5128,6 +5493,19 @@ int main(int argc, char **argv) {
     fprintf(stderr, "  Expert cache : %llu hits / %llu misses (%.1f%% hit rate)\n",
             (unsigned long long)m.experts.hits, (unsigned long long)m.experts.misses,
             tot_exp ? (100.0 * m.experts.hits / tot_exp) : 0.0);
+    if (m.state.mflash.enabled && (m.state.mflash.hits > 0 || m.state.mflash.misses > 0 || m.state.mflash.evicts_dirty > 0)) {
+        uint64_t mf_tot = m.state.mflash.hits + m.state.mflash.misses;
+        fprintf(stderr, "  MFlashKV pool: %d/%d slots (%.1f/%d MiB) | hits=%llu misses=%llu (%.1f%%) | evict=%lluD/%lluC | io=%.1fms (W=%.1fMB R=%.1fMB)\n",
+                m.state.mflash.used_slots, m.state.mflash.max_slots,
+                (double)m.state.mflash.alloc_slots * (double)sizeof(kv_page_t) / (1024.0 * 1024.0),
+                m.state.mflash.budget_mb,
+                (unsigned long long)m.state.mflash.hits, (unsigned long long)m.state.mflash.misses,
+                mf_tot ? (100.0 * m.state.mflash.hits / mf_tot) : 100.0,
+                (unsigned long long)m.state.mflash.evicts_dirty, (unsigned long long)m.state.mflash.evicts_clean,
+                m.state.mflash.io_s * 1000.0,
+                (double)m.state.mflash.bytes_written / (1024.0 * 1024.0),
+                (double)m.state.mflash.bytes_read / (1024.0 * 1024.0));
+    }
     if (m.loop.loaded && m.loop.stat_tokens > 0) {
         double avg_t = (double)(m.loop.stat_p1 + 2 * m.loop.stat_p2 + 3 * m.loop.stat_p3) / (double)m.loop.stat_tokens;
         fprintf(stderr, "  Loop stats   : T_avg=%.2f | T1=%llu (%.1f%%) T2=%llu (%.1f%%) T3=%llu (%.1f%%) | sidecar=%.2f ms/tok\n",

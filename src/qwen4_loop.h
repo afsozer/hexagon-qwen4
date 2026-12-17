@@ -531,6 +531,9 @@ static inline void q4_loop_qsa_snap_restore(q4_state_t *st, const q4_loop_qsa_to
     if (in->has_blk_backup && st->qsa_bk_q[fi] && in->blk_idx < st->qsa_bk_cap) {
         memcpy(st->qsa_bk_q[fi] + (size_t)in->blk_idx * Q4_QSA_HD, in->qsa_bk_q, Q4_QSA_HD);
         st->qsa_bk_s[fi][in->blk_idx] = in->qsa_bk_s;
+        if ((in->blk_idx & (Q4_QSA_SB_SIZE - 1)) == (Q4_QSA_SB_SIZE - 1)) {
+            q4_qsa_update_superblock(st, fi, in->blk_idx >> Q4_QSA_SB_SHIFT);
+        }
     }
 }
 

@@ -1,6 +1,8 @@
 #ifndef QWEN4_MTP_H
 #define QWEN4_MTP_H
 
+#include "qwen4_sam.h"
+
 /*
  * Native Qwen4 Multi-Token Prediction (MTP) Draft Model + Lossless Speculative Decoding.
  * Matches Qwen4ExpMTPDraftModel (qwen4_exp_mtp.py) + AutoregressiveMTPDraftModel (mtp_base.py):
@@ -64,6 +66,13 @@ typedef struct {
     /* Rollback snapshots for main model's DeltaNet/PLE state */
     q4_mtp_snaps_t snaps;
 
+    /* Lossless zero-weight SAM + Prompt-Lookup + 32K Session Ring pre-drafter (Q4_SAM=1 default) */
+    q4_sam_t sam;
+    int sam_pending;
+    int32_t sam_drafts[Q4_MTP_MAX_SNAPS];
+    float *sam_verify_H;       /* (Q4_MTP_MAX_SNAPS + 1) * Q4_CD */
+    float *sam_verify_logits;  /* lazy (Q4_MTP_MAX_SNAPS + 1) * Q4_VOCAB when sam_k > caller_K */
+
     /* Stats */
     uint64_t rounds;
     uint64_t skipped_rounds;
@@ -88,11 +97,29 @@ static void q4_mtp_reset(q4_mtp_t *mtp) {
     mtp->ema_accept = 0.80f;
     mtp->rounds = mtp->skipped_rounds = mtp->total_drafts = mtp->total_accepted = 0;
     mtp->draft_time_s = mtp->verify_time_s = 0.0;
+    mtp->sam_pending = 0;
+    if (mtp->sam.enabled) {
+        q4_sam_reset_state(&mtp->sam);
+        q4_sam_reset_stats(&mtp->sam);
+    }
 }
 
 static void q4_mtp_free(q4_mtp_t *mtp) {
     if (!mtp->enabled) return;
+    if (mtp->sam.enabled && mtp->sam.sam_rounds > 0) {
+        fprintf(stderr, "  [SAM] stats  : rounds=%llu accept=%llu/%llu (%.1f%%) zero_acc=%llu pl_hits=%llu ring_hits=%llu\n",
+                (unsigned long long)mtp->sam.sam_rounds,
+                (unsigned long long)mtp->sam.sam_accepted,
+                (unsigned long long)mtp->sam.sam_drafts,
+                mtp->sam.sam_drafts ? (100.0 * mtp->sam.sam_accepted / mtp->sam.sam_drafts) : 0.0,
+                (unsigned long long)mtp->sam.sam_zero_acc,
+                (unsigned long long)mtp->sam.pl_hits,
+                (unsigned long long)mtp->sam.ring_hits);
+    }
     q4_mtp_reset(mtp);
+    q4_sam_free(&mtp->sam);
+    free(mtp->sam_verify_H);
+    free(mtp->sam_verify_logits);
     q4_mtp_snaps_free(&mtp->snaps);
     if (mtp->head_id_map_owned) free(mtp->head_id_map);
     free(mtp->scr_buf);
@@ -282,9 +309,42 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
     mtp->final_hc.down    = dense_qmat(&mtp->dense, "mtp.hyper_connection_mixer.input_mix_weight_down", 256, 8192, 8, 64);
     mtp->final_hc.up      = dense_qmat(&mtp->dense, "mtp.hyper_connection_mixer.input_mix_weight_up",   8192, 256, 8, 64);
 
+    int sam_on = 1;
+    const char *env_sam = getenv("Q4_SAM");
+    if (env_sam && (strcmp(env_sam, "0") == 0 || strcmp(env_sam, "off") == 0 ||
+                    strcmp(env_sam, "false") == 0 || strcmp(env_sam, "no") == 0)) {
+        sam_on = 0;
+    }
+    int sam_k = Q4_MTP_MAX_SNAPS;
+    const char *env_sam_k = getenv("Q4_SAM_K");
+    if (env_sam_k && env_sam_k[0]) {
+        int v = atoi(env_sam_k);
+        if (v >= 1 && v <= Q4_MTP_MAX_SNAPS) sam_k = v;
+    }
+    int sam_min = 4;
+    const char *env_sam_min = getenv("Q4_SAM_MIN");
+    if (env_sam_min && env_sam_min[0]) {
+        int v = atoi(env_sam_min);
+        if (v >= 2 && v <= 12) sam_min = v;
+    }
+    int sam_cd = 6;
+    const char *env_sam_cd = getenv("Q4_SAM_COOLDOWN");
+    if (env_sam_cd && env_sam_cd[0]) {
+        int v = atoi(env_sam_cd);
+        if (v >= 0 && v <= 32) sam_cd = v;
+    }
+
     if (max_drafts < 1) max_drafts = 1;
     if (max_drafts > Q4_MTP_MAX_SNAPS) max_drafts = Q4_MTP_MAX_SNAPS;
-    q4_mtp_snaps_init(&mtp->snaps, main_m->layers, max_drafts);
+    int snap_k = max_drafts;
+    if (sam_on && sam_k > snap_k) snap_k = sam_k;
+    if (snap_k > Q4_MTP_MAX_SNAPS) snap_k = Q4_MTP_MAX_SNAPS;
+    q4_mtp_snaps_init(&mtp->snaps, main_m->layers, snap_k);
+    if (sam_on) {
+        if (q4_sam_init(&mtp->sam, sam_k, sam_min, sam_cd) == 0) {
+            mtp->sam_verify_H = (float *)malloc((size_t)(Q4_MTP_MAX_SNAPS + 1) * Q4_CD * sizeof(float));
+        }
+    }
     mtp->scr_buf = (float *)malloc((size_t)(4 * 7 * Q4_CD) * sizeof(float));
     mtp->seed_margin = 10.0f;
     mtp->margin_thr = 0.40f;    /* F1a: B=2 is ~1.15x B=1 -> skip only truly uncertain drafts */
@@ -352,13 +412,15 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
 #endif
 
     mtp->enabled = 1;
-    fprintf(stderr, "[MTP] Loaded Qwen4 MTP drafter (dense=%.1f MB [npu=%d, sh_npu=%d], expert_cache=%d slots [%.0f MB], shortlist=%d [%dN+%dC], snaps=%d | MemAvail=%ld MB)\n",
+    fprintf(stderr, "[MTP] Loaded Qwen4 MTP drafter (dense=%.1f MB [npu=%d, sh_npu=%d], expert_cache=%d slots [%.0f MB], shortlist=%d [%dN+%dC], snaps=%d, sam=%s(K=%d,min=%d,cd=%d,ring=%d) | MemAvail=%ld MB)\n",
             tot / (1024.0 * 1024.0), mtp_npu_mapped, lw->sh_exp_va != 0u, mtp->experts.n_slots,
             (mtp->experts.n_slots * (double)Q4_EXPERT_STRIDE) / (1024.0 * 1024.0),
             mtp->has_shortlist ? (mtp->head_mat.out_dim + mtp->head_cpu_rows) : Q4_VOCAB,
             mtp->has_shortlist ? mtp->head_mat.out_dim : 0,
             mtp->has_shortlist ? mtp->head_cpu_rows : 0,
-            max_drafts, get_mem_avail_mb());
+            mtp->snaps.n_snaps,
+            mtp->sam.enabled ? "on" : "off", mtp->sam.max_k, mtp->sam.min_match, mtp->sam.miss_cooldown,
+            mtp->sam.ring_enabled, get_mem_avail_mb());
     return 0;
 }
 
@@ -1134,6 +1196,19 @@ static void mtp_seed_from_tail_vis_multi(q4_model_t *m, q4_mtp_t *mtp, const int
     mtp_draft_argmax(m, mtp, x_last, logits_scratch, &mtp->seed_tok, &mtp->seed_margin);
     mtp->has_seed = 1;
     mtp->round_appended = 0;
+
+    if (mtp->sam.enabled) {
+        q4_sam_push_batch(&mtp->sam, ids, n_ids);
+        q4_sam_push(&mtp->sam, bonus_tok);
+        int32_t cd[Q4_MTP_MAX_SNAPS];
+        int nc = q4_sam_draft(&mtp->sam, cd, mtp->snaps.n_snaps);
+        if (nc >= 2 && cd[0] == mtp->seed_tok) {
+            for (int i = 0; i < nc; i++) mtp->sam_drafts[i] = cd[i];
+            mtp->sam_pending = nc;
+        } else {
+            mtp->sam_pending = 0;
+        }
+    }
 }
 
 static void mtp_seed_from_tail_vis(q4_model_t *m, q4_mtp_t *mtp, const int32_t *ids, int n_ids,
@@ -1174,82 +1249,135 @@ static inline void mtp_eff_thresholds(const q4_model_t *m, const q4_mtp_t *mtp,
 static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
                                        int32_t *cur_tok, int32_t *out_toks,
                                        float *verify_logits, float *verify_H) {
-    if (K < 1) K = 1;
-    if (K > mtp->snaps.n_snaps) K = mtp->snaps.n_snaps;
+    int caller_K = K;
+    if (caller_K < 1) caller_K = 1;
+    if (caller_K > mtp->snaps.n_snaps) caller_K = mtp->snaps.n_snaps;
+    K = caller_K;
 
     float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f;
     mtp_eff_thresholds(m, mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2);
 
-    /* Adaptive K=0 <-> K=1 <-> K=2 Gate (auto-tightened when loop mode != OFF):
-     * - seed_margin < eff_margin: skip to fast B=1 (K=0)
-     * - K >= 2 && seed_margin < eff_k2_m1: cap this round to eff_K=1 (B=2)
-     * - K >= 2 && seed_margin >= eff_k2_m1: draft 2nd token and keep eff_K=2 only if margin >= eff_k2_m2 */
-    if (mtp->has_seed && eff_margin > 0.0f && mtp->seed_margin < eff_margin) {
-        double tv0 = now_s();
-        q4_forward_token_h(m, *cur_tok, verify_logits, verify_H, 0);
-        int32_t bonus_tok = q4_model_argmax(m, 0, verify_logits, NULL);
-        mtp->verify_time_s += now_s() - tv0;
-
-        double td1 = now_s();
-        float x_seed[Q4_D];
-        mtp_forward_tokens(m, mtp, &bonus_tok, verify_H, 1, x_seed, mtp->seed_H);
-        mtp_draft_argmax(m, mtp, x_seed, verify_logits, &mtp->seed_tok, &mtp->seed_margin);
-        mtp->has_seed = 1;
-        mtp->round_appended = 0;
-        mtp->draft_time_s += now_s() - td1;
-        mtp->skipped_rounds++;
-        out_toks[0] = bonus_tok;
-        *cur_tok = bonus_tok;
-        return 1;
-    }
-
-    int eff_K = K;
-    if (eff_K >= 2 && eff_k2_m1 > 0.0f && mtp->seed_margin < eff_k2_m1) {
-        eff_K = 1;
-    }
-
-    double td0 = now_s();
     int32_t drafts[Q4_MTP_MAX_SNAPS];
-    float h_prev[Q4_CD];
-    int n_draft = 0;
-    mtp->round_appended = 0;
+    int used_sam = 0;
+    float *vl_use = verify_logits;
+    float *vh_use = verify_H;
 
-    if (mtp->has_seed) {
-        drafts[n_draft++] = mtp->seed_tok;
-        memcpy(h_prev, mtp->seed_H, sizeof(h_prev));
-        mtp->has_seed = 0;
-    } else {
-        /* Should not normally happen after seed; fallback single step */
-        q4_forward_token(m, *cur_tok, verify_logits, 0);
-        int32_t nt = q4_model_argmax(m, 0, verify_logits, NULL);
-        out_toks[0] = nt;
-        *cur_tok = nt;
-        return 1;
-    }
-
-    float x_d[Q4_D], h_next[Q4_CD];
-    while (n_draft < eff_K) {
-        int32_t prev_t = drafts[n_draft - 1];
-        mtp_forward_tokens(m, mtp, &prev_t, h_prev, 1, x_d, h_next);
-        mtp->round_appended++;
-        float d_margin = 10.0f;
-        int32_t d_tok = 0;
-        mtp_draft_argmax(m, mtp, x_d, verify_logits, &d_tok, &d_margin);
-        if (n_draft == 1 && eff_k2_m2 > 0.0f && d_margin < eff_k2_m2) {
-            /* Second draft uncertain -> trim tentative MTP step and verify K=1 (B=2) instead of B=3! */
-            mtp->pos--;
-            int rel_end = mtp->pos - mtp->kv_base;
-            if (rel_end < 0) rel_end = 0;
-            if (mtp->kv_len < Q4_MTP_RING_CAP) mtp->kv_len = rel_end;
-            mtp->round_appended--;
-            eff_K = 1;
-            break;
+    if (mtp->sam.enabled && mtp->sam_pending > 0) {
+        int use_k = mtp->sam_pending;
+        if (use_k > mtp->snaps.n_snaps) use_k = mtp->snaps.n_snaps;
+        if (use_k > caller_K) {
+            if (!mtp->sam_verify_logits) {
+                mtp->sam_verify_logits = (float *)malloc((size_t)(Q4_MTP_MAX_SNAPS + 1) * Q4_VOCAB * sizeof(float));
+            }
+            if (mtp->sam_verify_H && mtp->sam_verify_logits) {
+                vh_use = mtp->sam_verify_H;
+                vl_use = mtp->sam_verify_logits;
+            } else {
+                use_k = caller_K;
+            }
         }
-        drafts[n_draft++] = d_tok;
-        memcpy(h_prev, h_next, sizeof(h_prev));
+        for (int i = 0; i < use_k; i++) drafts[i] = mtp->sam_drafts[i];
+        K = use_k;
+        mtp->sam_pending = 0;
+        mtp->has_seed = 0;
+        mtp->round_appended = 0;
+        used_sam = 1;
+    } else {
+        if (mtp->has_seed && eff_margin > 0.0f && mtp->seed_margin < eff_margin) {
+            double tv0 = now_s();
+            q4_forward_token_h(m, *cur_tok, verify_logits, verify_H, 0);
+            int32_t bonus_tok = q4_model_argmax(m, 0, verify_logits, NULL);
+            mtp->verify_time_s += now_s() - tv0;
+
+            int n_next_sam = 0;
+            if (mtp->sam.enabled) {
+                q4_sam_push(&mtp->sam, bonus_tok);
+                if (mtp->sam.streak >= 1 && bonus_tok != Q4_TOK_EOS && bonus_tok != Q4_TOK_IM_END) {
+                    n_next_sam = q4_sam_draft(&mtp->sam, mtp->sam_drafts, mtp->snaps.n_snaps);
+                }
+            }
+
+            double td1 = now_s();
+            if (n_next_sam > 0) {
+                mtp_forward_tokens(m, mtp, &bonus_tok, verify_H, 1, NULL, NULL);
+                mtp->sam_pending = n_next_sam;
+                mtp->has_seed = 0;
+            } else {
+                float x_seed[Q4_D];
+                mtp_forward_tokens(m, mtp, &bonus_tok, verify_H, 1, x_seed, mtp->seed_H);
+                mtp_draft_argmax(m, mtp, x_seed, verify_logits, &mtp->seed_tok, &mtp->seed_margin);
+                mtp->has_seed = 1;
+                mtp->sam_pending = 0;
+                if (mtp->sam.enabled && bonus_tok != Q4_TOK_EOS && bonus_tok != Q4_TOK_IM_END) {
+                    int32_t cd[Q4_MTP_MAX_SNAPS];
+                    int nc = q4_sam_draft(&mtp->sam, cd, mtp->snaps.n_snaps);
+                    if (nc >= 2 && cd[0] == mtp->seed_tok) {
+                        for (int i = 0; i < nc; i++) mtp->sam_drafts[i] = cd[i];
+                        mtp->sam_pending = nc;
+                    }
+                }
+            }
+            mtp->round_appended = 0;
+            mtp->draft_time_s += now_s() - td1;
+            mtp->skipped_rounds++;
+            out_toks[0] = bonus_tok;
+            *cur_tok = bonus_tok;
+            return 1;
+        }
+
+        int eff_K = K;
+        if (eff_K >= 2 && eff_k2_m1 > 0.0f && mtp->seed_margin < eff_k2_m1) {
+            eff_K = 1;
+        }
+
+        double td0 = now_s();
+        float h_prev[Q4_CD];
+        int n_draft = 0;
+        mtp->round_appended = 0;
+
+        if (mtp->has_seed) {
+            drafts[n_draft++] = mtp->seed_tok;
+            memcpy(h_prev, mtp->seed_H, sizeof(h_prev));
+            mtp->has_seed = 0;
+        } else {
+            q4_forward_token(m, *cur_tok, verify_logits, 0);
+            int32_t nt = q4_model_argmax(m, 0, verify_logits, NULL);
+            if (mtp->sam.enabled) {
+                q4_sam_push(&mtp->sam, nt);
+                mtp->sam_pending = q4_sam_draft(&mtp->sam, mtp->sam_drafts, mtp->snaps.n_snaps);
+            }
+            out_toks[0] = nt;
+            *cur_tok = nt;
+            return 1;
+        }
+
+        float x_d[Q4_D], h_next[Q4_CD];
+        while (n_draft < eff_K) {
+            int32_t prev_t = drafts[n_draft - 1];
+            if (prev_t == Q4_TOK_EOS || prev_t == Q4_TOK_IM_END) {
+                eff_K = n_draft;
+                break;
+            }
+            mtp_forward_tokens(m, mtp, &prev_t, h_prev, 1, x_d, h_next);
+            mtp->round_appended++;
+            float d_margin = 10.0f;
+            int32_t d_tok = 0;
+            mtp_draft_argmax(m, mtp, x_d, verify_logits, &d_tok, &d_margin);
+            if (n_draft == 1 && eff_k2_m2 > 0.0f && d_margin < eff_k2_m2) {
+                mtp->pos--;
+                int rel_end = mtp->pos - mtp->kv_base;
+                if (rel_end < 0) rel_end = 0;
+                if (mtp->kv_len < Q4_MTP_RING_CAP) mtp->kv_len = rel_end;
+                mtp->round_appended--;
+                eff_K = 1;
+                break;
+            }
+            drafts[n_draft++] = d_tok;
+            memcpy(h_prev, h_next, sizeof(h_prev));
+        }
+        K = eff_K;
+        mtp->draft_time_s += now_s() - td0;
     }
-    K = eff_K;
-    mtp->draft_time_s += now_s() - td0;
 
     /* 2. Target model batched verify: [cur_tok, draft[0], ..., draft[K-1]] (B = K + 1) */
     double tv0 = now_s();
@@ -1258,13 +1386,13 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     for (int k = 0; k < K; k++) vtoks[k + 1] = drafts[k];
 
     int start_pos = m->state.pos;
-    q4_forward_batch(m, vtoks, K + 1, verify_logits, 1, verify_H, &mtp->snaps);
+    q4_forward_batch(m, vtoks, K + 1, vl_use, 1, vh_use, &mtp->snaps);
 
     /* 3. Exact lossless greedy verification */
     int accepted = 0;
     int32_t bonus_tok = 0;
     for (int k = 0; k < K; k++) {
-        int32_t target_tok = q4_model_argmax(m, k, verify_logits + (size_t)k * Q4_VOCAB, NULL);
+        int32_t target_tok = q4_model_argmax(m, k, vl_use + (size_t)k * Q4_VOCAB, NULL);
         if (target_tok == drafts[k]) {
             out_toks[accepted++] = drafts[k];
         } else {
@@ -1273,7 +1401,7 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
         }
     }
     if (accepted == K) {
-        bonus_tok = q4_model_argmax(m, K, verify_logits + (size_t)K * Q4_VOCAB, NULL);
+        bonus_tok = q4_model_argmax(m, K, vl_use + (size_t)K * Q4_VOCAB, NULL);
     }
     out_toks[accepted] = bonus_tok;
     int n_emitted = accepted + 1;
@@ -1285,7 +1413,16 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     }
     mtp->verify_time_s += now_s() - tv0;
 
-    /* 5. Sync MTP cache & produce next round's seed_tok (matches mtp_base.py accept_verified_tokens!) */
+    int n_next_sam = 0;
+    if (mtp->sam.enabled) {
+        if (used_sam) q4_sam_feedback(&mtp->sam, K, accepted);
+        q4_sam_push_batch(&mtp->sam, out_toks, n_emitted);
+        if (mtp->sam.streak >= 1 && bonus_tok != Q4_TOK_EOS && bonus_tok != Q4_TOK_IM_END) {
+            n_next_sam = q4_sam_draft(&mtp->sam, mtp->sam_drafts, mtp->snaps.n_snaps);
+        }
+    }
+
+    /* 5. Sync MTP cache & produce next round's seed_tok (or skip argmax scan on hot SAM streak!) */
     double td1 = now_s();
     int keep_appended = (accepted < mtp->round_appended) ? accepted : mtp->round_appended;
     int trim = mtp->round_appended - keep_appended;
@@ -1301,17 +1438,32 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     int n_sync = 0;
     for (int j = keep_appended; j < accepted; j++) {
         sync_toks[n_sync] = drafts[j];
-        memcpy(sync_H + (size_t)n_sync * Q4_CD, verify_H + (size_t)j * Q4_CD, Q4_CD * sizeof(float));
+        memcpy(sync_H + (size_t)n_sync * Q4_CD, vh_use + (size_t)j * Q4_CD, Q4_CD * sizeof(float));
         n_sync++;
     }
     sync_toks[n_sync] = bonus_tok;
-    memcpy(sync_H + (size_t)n_sync * Q4_CD, verify_H + (size_t)accepted * Q4_CD, Q4_CD * sizeof(float));
+    memcpy(sync_H + (size_t)n_sync * Q4_CD, vh_use + (size_t)accepted * Q4_CD, Q4_CD * sizeof(float));
     n_sync++;
 
-    float x_seed[Q4_D];
-    mtp_forward_tokens(m, mtp, sync_toks, sync_H, n_sync, x_seed, mtp->seed_H);
-    mtp_draft_argmax(m, mtp, x_seed, verify_logits, &mtp->seed_tok, &mtp->seed_margin);
-    mtp->has_seed = 1;
+    if (n_next_sam > 0) {
+        mtp_forward_tokens(m, mtp, sync_toks, sync_H, n_sync, NULL, NULL);
+        mtp->sam_pending = n_next_sam;
+        mtp->has_seed = 0;
+    } else {
+        float x_seed[Q4_D];
+        mtp_forward_tokens(m, mtp, sync_toks, sync_H, n_sync, x_seed, mtp->seed_H);
+        mtp_draft_argmax(m, mtp, x_seed, verify_logits, &mtp->seed_tok, &mtp->seed_margin);
+        mtp->has_seed = 1;
+        mtp->sam_pending = 0;
+        if (mtp->sam.enabled && bonus_tok != Q4_TOK_EOS && bonus_tok != Q4_TOK_IM_END) {
+            int32_t cd[Q4_MTP_MAX_SNAPS];
+            int nc = q4_sam_draft(&mtp->sam, cd, mtp->snaps.n_snaps);
+            if (nc >= 2 && cd[0] == mtp->seed_tok) {
+                for (int i = 0; i < nc; i++) mtp->sam_drafts[i] = cd[i];
+                mtp->sam_pending = nc;
+            }
+        }
+    }
     mtp->round_appended = 0;
     mtp->draft_time_s += now_s() - td1;
 
