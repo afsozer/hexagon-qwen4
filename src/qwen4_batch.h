@@ -1650,7 +1650,7 @@ static void bf16_gemm_par(cpu_pool_t *pool, const uint16_t *w, int M, int K, con
                                         vcvt_bf16_f32(vld1q_f32(x_all + i + 4)));
         vst1q_u16(x_bf16 + i, vreinterpretq_u16_bf16(bv));
     }
-    bf16_gemm_ctx_t c = { w, M, K, B, x_all, x_bf16, y_all };
+    bf16_gemm_ctx_t c = { w, M, K, B, x_all, x_bf16, y_all, NULL };
     cpu_pool_run(pool, bf16_gemm_slice, &c);
     if (x_bf16 != x_bf16_stack) free(x_bf16);
 #elif defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
@@ -6776,7 +6776,6 @@ static void batch_miss_io_worker(int tid, int nt, void *vctx) {
     expert_cache_t *ec = io->ec;
     /* Cap concurrent O_DIRECT readers at 4 to keep UFS 4.0 queue depth optimal without thrashing */
     if (tid >= 4) return;
-    int fd = (ec->fd_direct >= 0) ? ec->fd_direct : ec->fd_normal;
     uint8_t *bnc = (ec->npu_backed && ec->direct_bounce[tid]) ? ec->direct_bounce[tid] : NULL;
 
     for (;;) {
@@ -6784,25 +6783,8 @@ static void batch_miss_io_worker(int tid, int nt, void *vctx) {
         if (m >= io->n_miss) break;
         uniq_exp_t *ue = &io->uexps[io->miss_indices[m]];
         int key = io->layer * Q4_N_EXPERTS + ue->exp_id;
-        off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE;
         uint8_t *rd = bnc ? bnc : ue->host_ptr;
-        size_t done = 0;
-        while (done < Q4_EXPERT_STRIDE) {
-            ssize_t r = pread(fd, rd + done, Q4_EXPERT_STRIDE - done, off + (off_t)done);
-            if (r <= 0) {
-                if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
-                    done = 0;
-                    while (done < Q4_EXPERT_STRIDE) {
-                        ssize_t r2 = pread(ec->fd_normal, rd + done, Q4_EXPERT_STRIDE - done, off + (off_t)done);
-                        if (r2 <= 0) { fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1); }
-                        done += (size_t)r2;
-                    }
-                    break;
-                }
-                fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1);
-            }
-            done += (size_t)r;
-        }
+        ec_pread_expert_full(ec, key, rd);
         if (bnc && ue->host_ptr != bnc) memcpy(ue->host_ptr, bnc, Q4_EXPERT_STRIDE);
     }
 }
@@ -7032,7 +7014,7 @@ static void spec_pure_io_worker(int tid, int nt, void *vctx) {
     int fd = (ec->fd_direct >= 0) ? ec->fd_direct : ec->fd_normal;
 
     const int init_nc = atomic_load_explicit(&s->n_cand, memory_order_acquire);
-    const int parts = s->piece_mode ? 3 : expert_read_parts(init_nc);
+    const int parts = ec->xd.enabled ? 1 : (s->piece_mode ? 3 : expert_read_parts(init_nc));
     const size_t bytes = Q4_EXPERT_STRIDE / parts;
     for (;;) {
         if (atomic_load_explicit(&s->cancel, memory_order_acquire)) break;
@@ -7042,26 +7024,30 @@ static void spec_pure_io_worker(int tid, int nt, void *vctx) {
         int j = job / parts;
         int p = job % parts;
         if (s->piece_mode && !atomic_load_explicit(&s->needed[j], memory_order_acquire)) continue;
-        size_t start = (size_t)p * bytes;
         int key = s->layer * Q4_N_EXPERTS + s->exp_ids[j];
-        off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE + (off_t)start;
-        uint8_t *rd = g_spec_buf[j] + start;
-        size_t done = 0;
-        while (done < bytes) {
-            ssize_t r = pread(fd, rd + done, bytes - done, off + (off_t)done);
-            if (r <= 0) {
-                if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
-                    done = 0;
-                    while (done < bytes) {
-                        ssize_t r2 = pread(ec->fd_normal, rd + done, bytes - done, off + (off_t)done);
-                        if (r2 <= 0) { fprintf(stderr, "FATAL: spec expert pread errno=%d\n", errno); exit(1); }
-                        done += (size_t)r2;
+        if (ec->xd.enabled) {
+            ec_pread_expert_full(ec, key, g_spec_buf[j]);
+        } else {
+            size_t start = (size_t)p * bytes;
+            off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE + (off_t)start;
+            uint8_t *rd = g_spec_buf[j] + start;
+            size_t done = 0;
+            while (done < bytes) {
+                ssize_t r = pread(fd, rd + done, bytes - done, off + (off_t)done);
+                if (r <= 0) {
+                    if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
+                        done = 0;
+                        while (done < bytes) {
+                            ssize_t r2 = pread(ec->fd_normal, rd + done, bytes - done, off + (off_t)done);
+                            if (r2 <= 0) { fprintf(stderr, "FATAL: spec expert pread errno=%d\n", errno); exit(1); }
+                            done += (size_t)r2;
+                        }
+                        break;
                     }
-                    break;
+                    fprintf(stderr, "FATAL: spec expert pread errno=%d\n", errno); exit(1);
                 }
-                fprintf(stderr, "FATAL: spec expert pread errno=%d\n", errno); exit(1);
+                done += (size_t)r;
             }
-            done += (size_t)r;
         }
         if (s->piece_mode) {
             atomic_fetch_or_explicit(&s->piece_mask[j], (uint8_t)(1u << p), memory_order_release);
@@ -7212,7 +7198,7 @@ static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int
     g_spec_io.ec = &m->experts;
     g_spec_io.layer = l;
     atomic_init(&g_spec_io.n_cand, nc);
-    g_spec_io.piece_mode = q4_io_coord_enabled();
+    g_spec_io.piece_mode = m->experts.xd.enabled ? 0 : q4_io_coord_enabled();
     for (int i = 0; i < nc; i++) {
         g_spec_io.exp_ids[i] = cands[i];
         atomic_init(&g_spec_io.needed[i], 1);
@@ -7249,35 +7235,39 @@ static void batch_miss_pure_io_worker(int tid, int nt, void *vctx) {
     expert_cache_t *ec = w->ec;
     int fd = (ec->fd_direct >= 0) ? ec->fd_direct : ec->fd_normal;
 
-    const int parts = w->piece_mode ? 3 : expert_read_parts(w->n_indices);
+    const int parts = ec->xd.enabled ? 1 : (w->piece_mode ? 3 : expert_read_parts(w->n_indices));
     const size_t bytes = Q4_EXPERT_STRIDE / parts;
     for (;;) {
         int job = atomic_fetch_add_explicit(&w->next_io, 1, memory_order_relaxed);
         if (job >= w->n_indices * parts) break;
         int j = job / parts;
         int p = job % parts;
-        size_t start = (size_t)p * bytes;
         const uniq_exp_t *ue = &w->uexps[w->indices[j]];
         int key = w->layer * Q4_N_EXPERTS + ue->exp_id;
-        off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE + (off_t)start;
-        uint8_t *rd = w->miss_ptrs[j] + start;
+        if (ec->xd.enabled) {
+            ec_pread_expert_full(ec, key, w->miss_ptrs[j]);
+        } else {
+            size_t start = (size_t)p * bytes;
+            off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE + (off_t)start;
+            uint8_t *rd = w->miss_ptrs[j] + start;
 
-        size_t done = 0;
-        while (done < bytes) {
-            ssize_t r = pread(fd, rd + done, bytes - done, off + (off_t)done);
-            if (r <= 0) {
-                if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
-                    done = 0;
-                    while (done < bytes) {
-                        ssize_t r2 = pread(ec->fd_normal, rd + done, bytes - done, off + (off_t)done);
-                        if (r2 <= 0) { fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1); }
-                        done += (size_t)r2;
+            size_t done = 0;
+            while (done < bytes) {
+                ssize_t r = pread(fd, rd + done, bytes - done, off + (off_t)done);
+                if (r <= 0) {
+                    if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
+                        done = 0;
+                        while (done < bytes) {
+                            ssize_t r2 = pread(ec->fd_normal, rd + done, bytes - done, off + (off_t)done);
+                            if (r2 <= 0) { fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1); }
+                            done += (size_t)r2;
+                        }
+                        break;
                     }
-                    break;
+                    fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1);
                 }
-                fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1);
+                done += (size_t)r;
             }
-            done += (size_t)r;
         }
         if (w->piece_mode) {
             atomic_fetch_or_explicit(&w->piece_mask[j], (uint8_t)(1u << p), memory_order_release);
@@ -8031,7 +8021,7 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
         g_f1a_io.indices    = rem_indices;
         g_f1a_io.miss_ptrs  = rem_miss_ptrs;
         g_f1a_io.n_indices  = n_rem_miss;
-        g_f1a_io.piece_mode = pm;
+        g_f1a_io.piece_mode = ec->xd.enabled ? 0 : pm;
         atomic_init(&g_f1a_io.next_io, 0);
         uint8_t n_parts = pm ? 3u : (uint8_t)expert_read_parts(n_rem_miss);
         for (int j = 0; j < n_rem_miss; j++) {
@@ -9051,24 +9041,8 @@ static void *npu_macro_prefetch_worker(void *arg) {
 }
 
 static void npu_macro_pread_expert(expert_cache_t *ec, int fd, int key, uint8_t *dst_buf) {
-    off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE;
-    size_t done = 0;
-    while (done < Q4_EXPERT_STRIDE) {
-        ssize_t r = pread(fd, dst_buf + done, Q4_EXPERT_STRIDE - done, off + (off_t)done);
-        if (r <= 0) {
-            if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
-                done = 0;
-                while (done < Q4_EXPERT_STRIDE) {
-                    ssize_t r2 = pread(ec->fd_normal, dst_buf + done, Q4_EXPERT_STRIDE - done, off + (off_t)done);
-                    if (r2 <= 0) { fprintf(stderr, "FATAL: npu macro pread errno=%d\n", errno); exit(1); }
-                    done += (size_t)r2;
-                }
-                break;
-            }
-            fprintf(stderr, "FATAL: npu macro pread errno=%d\n", errno); exit(1);
-        }
-        done += (size_t)r;
-    }
+    (void)fd;
+    ec_pread_expert_full(ec, key, dst_buf);
 }
 
 #ifdef Q4_EXPERIMENTAL_HMX
@@ -9661,7 +9635,6 @@ static void macro_moe_worker(int tid, int nt, void *vctx) {
     macro_moe_ctx_t *w = (macro_moe_ctx_t *)vctx;
     expert_cache_t *ec = w->ec;
 
-    int fd = (ec->fd_direct >= 0) ? ec->fd_direct : ec->fd_normal;
     uint8_t *local_buf = w->local_bufs[tid];
     if (!local_buf) return;
 
@@ -9699,27 +9672,10 @@ static void macro_moe_worker(int tid, int nt, void *vctx) {
              * If warming an empty Tier-2 Host-RAM slot (4KB-aligned), O_DIRECT reads STRAIGHT into it (0 memcpy!). */
             double tpr0 = g_pf_prof ? now_s() : 0.0;
             int key = w->layer * Q4_N_EXPERTS + ue->exp_id;
-            off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE;
             int ws = ue->warm_slot;
             int direct_t2 = (ws >= 0 && (!ec->npu_backed || ws >= ec->n_tier1));
             uint8_t *rd_buf = direct_t2 ? ec->slots[ws].host : local_buf;
-            size_t done = 0;
-            while (done < Q4_EXPERT_STRIDE) {
-                ssize_t r = pread(fd, rd_buf + done, Q4_EXPERT_STRIDE - done, off + (off_t)done);
-                if (r <= 0) {
-                    if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
-                        done = 0;
-                        while (done < Q4_EXPERT_STRIDE) {
-                            ssize_t r2 = pread(ec->fd_normal, rd_buf + done, Q4_EXPERT_STRIDE - done, off + (off_t)done);
-                            if (r2 <= 0) { fprintf(stderr, "FATAL: macro pread errno=%d\n", errno); exit(1); }
-                            done += (size_t)r2;
-                        }
-                        break;
-                    }
-                    fprintf(stderr, "FATAL: macro pread errno=%d\n", errno); exit(1);
-                }
-                done += (size_t)r;
-            }
+            ec_pread_expert_full(ec, key, rd_buf);
             if (ws >= 0 && !direct_t2) {
                 memcpy(ec->slots[ws].host, rd_buf, Q4_EXPERT_STRIDE);
             }

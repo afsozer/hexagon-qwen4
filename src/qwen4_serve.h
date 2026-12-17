@@ -153,15 +153,17 @@ static int srv_validate_model_dir(const char *dir) {
         unsigned char c = (unsigned char)dir[i];
         if (c < 0x20 || c == '"' || c == '\\') return 0;
     }
-    char tok[320], emb[320], eng[320], exp[320], dq4[320], d8[320];
+    char tok[320], emb[320], eng[320], exp[320], exp_xd[320], dq4[320], d8[320];
     q4_resolve_file(dir, "qwen4_tok.bin", tok, sizeof(tok));
     q4_resolve_embed_file(dir, emb, sizeof(emb));
     q4_resolve_engram_file(dir, eng, sizeof(eng));
     snprintf(exp, sizeof(exp), "%s/qwen4_experts.bin", dir);
+    snprintf(exp_xd, sizeof(exp_xd), "%s/qwen4_experts.q4xd", dir);
     snprintf(dq4, sizeof(dq4), "%s/qwen4_dense_q4.bin", dir);
     snprintf(d8, sizeof(d8), "%s/qwen4_dense.bin", dir);
     return (access(tok, R_OK) == 0 && access(emb, R_OK) == 0 &&
-            access(eng, R_OK) == 0 && access(exp, R_OK) == 0 &&
+            access(eng, R_OK) == 0 &&
+            (access(exp, R_OK) == 0 || access(exp_xd, R_OK) == 0) &&
             (access(dq4, R_OK) == 0 || access(d8, R_OK) == 0));
 }
 
@@ -200,7 +202,12 @@ static uint32_t srv_compute_model_fp(const char *dir) {
         if (access(dq4, R_OK) == 0) h = srv_hash_file_head(h, dq4);
         else if (access(d8, R_OK) == 0) h = srv_hash_file_head(h, d8);
         snprintf(exp, sizeof(exp), "%s/qwen4_experts.bin", dir);
-        h = srv_hash_file_head(h, exp);
+        if (access(exp, R_OK) == 0) {
+            h = srv_hash_file_head(h, exp);
+        } else {
+            snprintf(exp, sizeof(exp), "%s/qwen4_experts.q4xd", dir);
+            h = srv_hash_file_head(h, exp);
+        }
         if (h == 2166136261u) h = srv_fnv1a_bytes(h, dir, strlen(dir));
     }
     return h ? h : 1u;
@@ -583,6 +590,7 @@ static void q4_model_free(q4_model_t *m) {
     q4_state_free_pages(&m->state);
 
     /* Free expert cache */
+    q4_xd_close(&m->experts.xd);
     if (m->experts.fd_direct >= 0) close(m->experts.fd_direct);
     if (m->experts.fd_normal >= 0) close(m->experts.fd_normal);
     expert_cache_shrink_tier2(&m->experts, 0);
@@ -617,7 +625,7 @@ static void q4_model_free(q4_model_t *m) {
     q4_loop_destroy(&m->loop);
 
     memset(m, 0, sizeof(*m));
-    m->fd_embed = m->fd_engram = m->dense.fd = m->experts.fd_direct = m->experts.fd_normal = -1;
+    m->fd_embed = m->fd_engram = m->dense.fd = m->experts.fd_direct = m->experts.fd_normal = m->experts.xd.fd = -1;
 }
 
 static int srv_ensure_loaded_locked(void) {

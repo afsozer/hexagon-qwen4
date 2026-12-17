@@ -33,6 +33,7 @@
 #endif
 
 #include "q4_tile32.h"
+#include "qwen4_xor_delta.h"
 
 #ifdef Q4_HAS_HEXAGON_NPU
 #include <dlfcn.h>
@@ -1625,6 +1626,7 @@ typedef struct {
 typedef struct {
     int fd_direct;
     int fd_normal;
+    q4_xd_t xd;            /* Optional Q4XD0001 per-expert lossless XOR delta symbiosis */
     uint8_t *cpu_pool;
     slot_loc_t *slots;
     int n_slots;
@@ -1653,6 +1655,43 @@ typedef struct {
     uint64_t seen_in_step[Q4_LAYERS][4]; /* 1.28 KB bitmap: at most 1 W-TinyLFU touch per (layer, exp) across loop passes */
     uint8_t *direct_bounce[Q4_TOP_K]; /* 8 dedicated 1.77 MB 4KB-aligned buffers (zero aliasing for 1..8 misses) */
 } expert_cache_t;
+
+static inline void ec_pread_expert_full(const expert_cache_t *ec, int key, uint8_t *dst) {
+    if (ec->xd.enabled && ec->xd.entries[key].mode == Q4_XD_RAW_FULL) {
+        if (q4_xd_apply(&ec->xd, key, dst) != 0) {
+            fprintf(stderr, "FATAL: xor-delta raw read failed key=%d\n", key);
+            exit(1);
+        }
+        return;
+    }
+    int fd = (ec->fd_direct >= 0) ? ec->fd_direct : ec->fd_normal;
+    off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE;
+    size_t done = 0;
+    while (done < (size_t)Q4_EXPERT_STRIDE) {
+        ssize_t r = pread(fd, dst + done, (size_t)Q4_EXPERT_STRIDE - done, off + (off_t)done);
+        if (r <= 0) {
+            if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
+                done = 0;
+                while (done < (size_t)Q4_EXPERT_STRIDE) {
+                    ssize_t r2 = pread(ec->fd_normal, dst + done, (size_t)Q4_EXPERT_STRIDE - done, off + (off_t)done);
+                    if (r2 <= 0) { fprintf(stderr, "FATAL: expert pread errno=%d key=%d\n", errno, key); exit(1); }
+                    done += (size_t)r2;
+                }
+                break;
+            }
+            fprintf(stderr, "FATAL: expert pread errno=%d key=%d\n", errno, key);
+            exit(1);
+        }
+        done += (size_t)r;
+    }
+    if (ec->xd.enabled) {
+        int xrc = q4_xd_apply(&ec->xd, key, dst);
+        if (xrc != 0) {
+            fprintf(stderr, "FATAL: xor-delta apply failed rc=%d key=%d\n", xrc, key);
+            exit(1);
+        }
+    }
+}
 
 static inline void ec_step_reset_seen(expert_cache_t *ec) {
     memset(ec->seen_in_step, 0, sizeof(ec->seen_in_step));
@@ -1746,19 +1785,12 @@ typedef struct {
 static void ec_prewarm_worker(int tid, int nt, void *vctx) {
     const ec_prewarm_ctx_t *c = (const ec_prewarm_ctx_t *)vctx;
     expert_cache_t *ec = c->ec;
-    int fd = ec->fd_normal;
     int s0 = (c->n_warm * tid) / nt;
     int s1 = (c->n_warm * (tid + 1)) / nt;
     for (int s = s0; s < s1; s++) {
         int key = c->keys[s];
         uint8_t *dst = ec->slots[s].host;
-        off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE;
-        size_t done = 0;
-        while (done < (size_t)Q4_EXPERT_STRIDE) {
-            ssize_t r = pread(fd, dst + done, (size_t)Q4_EXPERT_STRIDE - done, off + (off_t)done);
-            if (r <= 0) break;
-            done += (size_t)r;
-        }
+        ec_pread_expert_full(ec, key, dst);
     }
 }
 
@@ -1870,13 +1902,66 @@ static int expert_cache_init(expert_cache_t *ec, const char *path, int cache_mb
 #endif
 ) {
     memset(ec, 0, sizeof(*ec));
-    ec->fd_normal = open(path, O_RDONLY);
+    ec->fd_direct = -1;
+    ec->fd_normal = -1;
+    ec->xd.fd     = -1;
+
+    /* Auto-detect Q4XD0001 lossless XOR delta symbiosis:
+     * Used automatically when `<dir>/qwen4_experts.q4xd` exists and `qwen4_experts.bin` is absent,
+     * OR explicitly forced via Q4_USE_XOR_DELTA=1 for bit-exact A/B testing. */
+    char xd_path[560];
+    xd_path[0] = '\0';
+    {
+        const char *slash = strrchr(path, '/');
+        if (slash) {
+            size_t dlen = (size_t)(slash - path);
+            if (dlen + 24 < sizeof(xd_path)) {
+                memcpy(xd_path, path, dlen);
+                snprintf(xd_path + dlen, sizeof(xd_path) - dlen, "/qwen4_experts.q4xd");
+            }
+        } else {
+            snprintf(xd_path, sizeof(xd_path), "qwen4_experts.q4xd");
+        }
+    }
+    const char *base_nm = strrchr(path, '/');
+    base_nm = base_nm ? (base_nm + 1) : path;
+    int is_main_experts = (strcmp(base_nm, "qwen4_experts.bin") == 0);
+    const char *env_xd = getenv("Q4_USE_XOR_DELTA");
+    int force_xd = (env_xd && atoi(env_xd) != 0);
+    int use_xd = (is_main_experts && xd_path[0] && access(xd_path, R_OK) == 0 && (force_xd || access(path, R_OK) != 0));
+    char base_path[560];
+    const char *open_path = path;
+    if (use_xd) {
+        const char *env_base = getenv("Q4_BASE_EXPERTS");
+        if (env_base && env_base[0]) {
+            snprintf(base_path, sizeof(base_path), "%s", env_base);
+        } else if (g_shared_model_dir[0]) {
+            snprintf(base_path, sizeof(base_path), "%s/qwen4_experts.bin", g_shared_model_dir);
+        } else {
+            snprintf(base_path, sizeof(base_path), "/data/local/tmp/qwen4/qwen4_experts.bin");
+        }
+        open_path = base_path;
+    }
+
+    ec->fd_normal = open(open_path, O_RDONLY);
     if (ec->fd_normal < 0) { perror("open experts"); return -1; }
 #ifdef O_DIRECT
-    ec->fd_direct = open(path, O_RDONLY | O_DIRECT);
+    ec->fd_direct = open(open_path, O_RDONLY | O_DIRECT);
 #else
     ec->fd_direct = -1;
 #endif
+    if (use_xd) {
+        int xrc = q4_xd_open(&ec->xd, xd_path, ec->fd_normal, Q4_LAYERS * Q4_N_EXPERTS, Q4_EXPERT_STRIDE);
+        if (xrc != 0) {
+            fprintf(stderr, "FATAL: failed opening XOR delta %s against base %s (rc=%d)\n", xd_path, open_path, xrc);
+            close(ec->fd_normal);
+            if (ec->fd_direct >= 0) close(ec->fd_direct);
+            return -1;
+        }
+        HEXA_LOG("[XOR-DELTA] Loaded %s (%.2f GiB) over base %s (%.1f%% of 16.87 GiB, lossless bit-exact)",
+                 xd_path, (double)ec->xd.file_size / (1024.0 * 1024.0 * 1024.0), open_path,
+                 100.0 * (double)ec->xd.file_size / ((double)Q4_LAYERS * Q4_N_EXPERTS * Q4_EXPERT_STRIDE));
+    }
     ec->key_to_slot = (int32_t *)malloc(Q4_LAYERS * Q4_N_EXPERTS * sizeof(int32_t));
     for (int i = 0; i < Q4_LAYERS * Q4_N_EXPERTS; i++) ec->key_to_slot[i] = -1;
     ec->key_freq = (uint8_t *)calloc(Q4_LAYERS * Q4_N_EXPERTS, 1);
@@ -5572,6 +5657,11 @@ int main(int argc, char **argv) {
     const char *dir = "./packed";
     const char *dense_name = "qwen4_dense.bin";
     const char *prompt = "The capital of France is";
+    const char *prompt_file = NULL;
+    char *prompt_file_buf = NULL;
+    const char *kv_dir_arg = NULL;
+    int prefill_only = 0;
+    int kv_save_flag = 0;
     int n_gen = 12;
 #if defined(Q4_LINUX_NPU)
     int auto_pin = 1, nthreads = -1;
@@ -5651,6 +5741,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--preload") == 0) serve_preload = 1;
         else if (strcmp(argv[i], "--idle-unload") == 0 && i + 1 < argc) serve_idle_unload = atoi(argv[++i]);
         else if (strcmp(argv[i], "--prefill-bench") == 0 && i + 1 < argc) prefill_bench = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--prompt-file") == 0 && i + 1 < argc) prompt_file = argv[++i];
+        else if (strcmp(argv[i], "--kv-dir") == 0 && i + 1 < argc) kv_dir_arg = argv[++i];
+        else if (strcmp(argv[i], "--prefill-only") == 0) { prefill_only = 1; kv_save_flag = 1; }
+        else if (strcmp(argv[i], "--kv-save") == 0) kv_save_flag = 1;
         else if (strcmp(argv[i], "--needle-bench") == 0 && i + 1 < argc) needle_bench = atoi(argv[++i]);
         else if (strcmp(argv[i], "--needle-pos") == 0 && i + 1 < argc) needle_pos = atoi(argv[++i]);
         else if (strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) { mtp_k = atoi(argv[++i]); mtp_user = 1; }
@@ -5907,6 +6001,22 @@ int main(int argc, char **argv) {
         chat_mode = 1;
     }
 
+    if (prompt_file) {
+        FILE *pf = fopen(prompt_file, "rb");
+        if (!pf) { perror("open --prompt-file"); return 1; }
+        fseek(pf, 0, SEEK_END);
+        long psz = ftell(pf);
+        fseek(pf, 0, SEEK_SET);
+        if (psz < 0) { fclose(pf); return 1; }
+        prompt_file_buf = (char *)malloc((size_t)psz + 1u);
+        if (!prompt_file_buf || (psz > 0 && fread(prompt_file_buf, 1, (size_t)psz, pf) != (size_t)psz)) {
+            fclose(pf); free(prompt_file_buf); return 1;
+        }
+        prompt_file_buf[psz] = '\0';
+        fclose(pf);
+        prompt = prompt_file_buf;
+    }
+
     int ids_cap = m.state.max_seq;
     if (ids_cap < 4096) ids_cap = 4096;
     int32_t *ids = (int32_t *)malloc((size_t)ids_cap * sizeof(int32_t));
@@ -6019,9 +6129,68 @@ int main(int argc, char **argv) {
     int tail_start = n_ids - n_tail;
     float *tail_H = (mtp_k > 0) ? (float *)malloc((size_t)n_tail * Q4_CD * sizeof(float)) : NULL;
 
+    char kv_dir_buf[512];
+    kv_dir_buf[0] = '\0';
+    if (kv_dir_arg && kv_dir_arg[0]) {
+        snprintf(kv_dir_buf, sizeof(kv_dir_buf), "%s", kv_dir_arg);
+        setenv("Q4_KVCACHE_DIR", kv_dir_buf, 1);
+    } else if (getenv("Q4_KVCACHE_DIR") && getenv("Q4_KVCACHE_DIR")[0]) {
+        snprintf(kv_dir_buf, sizeof(kv_dir_buf), "%s", getenv("Q4_KVCACHE_DIR"));
+    } else if (kv_save_flag) {
+        q4_pc_get_dir(dir, kv_dir_buf, sizeof(kv_dir_buf));
+    }
+
+    int restored_n = 0;
     double tp0 = now_s();
-    q4_prefill_chunked_vis_ex(&m, ids, n_ids, vis_inj.emb ? &vis_inj : NULL, logits, tail_H, n_tail, NULL, NULL, NULL);
+    if (kv_dir_buf[0] && !prefill_only && !vis_inj.emb && q4_pc_enabled()) {
+        int r_toks = 0;
+        double ld_ms = 0.0;
+        uint64_t ld_bytes = 0;
+        if (q4_pc_try_restore(kv_dir_buf, &m, mtp.enabled ? &mtp : NULL,
+                              ids, n_ids, 0, &r_toks, &ld_ms, &ld_bytes) > 0 && r_toks > 0 && r_toks < n_ids) {
+            restored_n = r_toks;
+            fprintf(stderr, "[KV-CARTRIDGE] Restored %d/%d tokens from %s in %.1f ms (%.1f MiB, %.0f MB/s)\n",
+                    restored_n, n_ids, kv_dir_buf, ld_ms,
+                    (double)ld_bytes / (1024.0 * 1024.0),
+                    (ld_ms > 0.0) ? ((double)ld_bytes / (ld_ms * 1000.0)) : 0.0);
+        }
+    }
+
+    int rem_ids = n_ids - restored_n;
+    int tail_take = (n_tail < rem_ids) ? n_tail : rem_ids;
+    float *tail_dst = (tail_H && tail_take > 0) ? (tail_H + (size_t)(n_tail - tail_take) * Q4_CD) : NULL;
+    q4_prefill_chunked_vis_ex(&m, ids + restored_n, rem_ids, vis_inj.emb ? &vis_inj : NULL,
+                              logits, tail_dst, tail_take, NULL, NULL, NULL);
     double tp_dt = now_s() - tp0;
+
+    if (kv_save_flag && kv_dir_buf[0] && !vis_inj.emb) {
+        double sv_ms = 0.0;
+        uint64_t sv_bytes = 0;
+        int src = q4_pc_save(kv_dir_buf, &m, mtp.enabled ? &mtp : NULL, ids, n_ids, &sv_ms, &sv_bytes);
+        if (src == 0) {
+            uint64_t fp = q4_pc_model_fingerprint(&m);
+            uint64_t th = q4_pc_fnv1a(ids, (size_t)n_ids * sizeof(int32_t), 14695981039346656037ULL);
+            char saved_path[600];
+            q4_pc_make_path(kv_dir_buf, fp, (uint32_t)n_ids, th, saved_path, sizeof(saved_path));
+            fprintf(stderr, "[KV-CARTRIDGE] Saved %d tok to %s (%.1f MiB in %.1f ms | fp=0x%016llx)\n",
+                    n_ids, saved_path, (double)sv_bytes / (1024.0 * 1024.0), sv_ms,
+                    (unsigned long long)fp);
+        } else {
+            fprintf(stderr, "WARN: [KV-CARTRIDGE] Save failed rc=%d (dir=%s)\n", src, kv_dir_buf);
+        }
+    }
+
+    if (prefill_only) {
+        fprintf(stderr, "Prefill-only complete: %d tok in %.2fs (%.2f tok/s)\n",
+                n_ids, tp_dt, n_ids / (tp_dt + 1e-9));
+        free(logits); free(tail_H); free(ids); free(prompt_file_buf); free(vis_emb);
+        q4_xd_close(&m.experts.xd);
+#ifdef Q4_HAS_HEXAGON_NPU
+        npu_shutdown(&m.npu);
+#endif
+        cpu_pool_destroy(&m.pool);
+        return 0;
+    }
 
     float best_v = 0;
     int32_t next_tok = q4_model_argmax(&m, 0, logits, &best_v);
@@ -6045,10 +6214,21 @@ int main(int argc, char **argv) {
     }
     if (mtp_k > 0 && mtp.enabled) {
         double ts0 = now_s();
-        mtp.pos = tail_start;
-        mtp.kv_base = tail_start;
-        mtp.kv_len = 0;
-        mtp_seed_from_tail_vis(&m, &mtp, ids, n_ids, tail_start, vis_inj.emb ? &vis_inj : NULL, tail_H, next_tok, logits);
+        if (restored_n > 0 && tail_take < n_tail) {
+            /* Cartridge restored prefix; seed MTP cleanly from the newly prefilled tail */
+            int mtp_start = restored_n;
+            if (mtp_start < tail_start) mtp_start = tail_start;
+            mtp.pos = mtp_start;
+            mtp.kv_base = mtp_start;
+            mtp.kv_len = 0;
+            mtp_seed_from_tail_vis(&m, &mtp, ids, n_ids, mtp_start, vis_inj.emb ? &vis_inj : NULL,
+                                   tail_H + (size_t)(mtp_start - tail_start) * Q4_CD, next_tok, logits);
+        } else {
+            mtp.pos = tail_start;
+            mtp.kv_base = tail_start;
+            mtp.kv_len = 0;
+            mtp_seed_from_tail_vis(&m, &mtp, ids, n_ids, tail_start, vis_inj.emb ? &vis_inj : NULL, tail_H, next_tok, logits);
+        }
         fprintf(stderr, "[MTP] Seeded %d/%d tok in %.1f ms (first draft=%d)\n",
                 n_tail, n_ids, (now_s() - ts0) * 1000.0, mtp.seed_tok);
     }
