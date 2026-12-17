@@ -7222,18 +7222,88 @@ typedef struct {
     uint8_t **miss_ptrs;
     int n_indices;
     int piece_mode; /* Step 3: 3x 576KiB projection pieces [gate, up, down] for piece-wise compute overlap */
+    int xd_par3;    /* XOR-Delta 3-way parallel read: base_lo + base_hi + delta simultaneously for 1..2 misses */
     _Atomic int next_io;
     _Atomic uint8_t remaining[Q4_N_EXPERTS];
     _Atomic uint8_t piece_mask[Q4_N_EXPERTS];
+    _Atomic uint8_t xd_io_rem[4];
+    size_t          xd_lead[4];
 } f1a_pure_io_t;
 
 static f1a_pure_io_t g_f1a_io;
+static uint8_t *g_xd_stage_buf[4] = { NULL, NULL, NULL, NULL };
+#define Q4_XD_STAGE_CAP ((size_t)Q4_EXPERT_STRIDE + 16384u)
+
+static inline void q4_xd_ensure_stage_bufs(void) {
+    if (g_xd_stage_buf[0]) return;
+    for (int i = 0; i < 4; i++) {
+        void *p = NULL;
+        if (posix_memalign(&p, 4096, Q4_XD_STAGE_CAP) == 0 && p) g_xd_stage_buf[i] = (uint8_t *)p;
+    }
+}
+
+static inline void q4_pread_slice_direct(const expert_cache_t *ec, int fd, int key,
+                                         size_t start, size_t bytes, uint8_t *rd) {
+    off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE + (off_t)start;
+    size_t done = 0;
+    while (done < bytes) {
+        ssize_t r = pread(fd, rd + done, bytes - done, off + (off_t)done);
+        if (r <= 0) {
+            if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
+                done = 0;
+                while (done < bytes) {
+                    ssize_t r2 = pread(ec->fd_normal, rd + done, bytes - done, off + (off_t)done);
+                    if (r2 <= 0) { fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1); }
+                    done += (size_t)r2;
+                }
+                break;
+            }
+            fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1);
+        }
+        done += (size_t)r;
+    }
+}
 
 static void batch_miss_pure_io_worker(int tid, int nt, void *vctx) {
     (void)tid; (void)nt;
     f1a_pure_io_t *w = (f1a_pure_io_t *)vctx;
     expert_cache_t *ec = w->ec;
     int fd = (ec->fd_direct >= 0) ? ec->fd_direct : ec->fd_normal;
+
+    if (ec->xd.enabled && w->xd_par3) {
+        /* 3-part parallel XOR-Delta: p=0 base_lo (884KB), p=1 base_hi (884KB), p=2 delta (O_DIRECT) */
+        const size_t half = (size_t)Q4_EXPERT_STRIDE / 2u; /* 884,736 B = 216 * 4096 B */
+        for (;;) {
+            int job = atomic_fetch_add_explicit(&w->next_io, 1, memory_order_relaxed);
+            if (job >= w->n_indices * 3) break;
+            int j = job / 3;
+            int p = job % 3;
+            const uniq_exp_t *ue = &w->uexps[w->indices[j]];
+            int key = w->layer * Q4_N_EXPERTS + ue->exp_id;
+            if (p == 0) {
+                if (ec->xd.entries[key].mode != Q4_XD_RAW_FULL)
+                    q4_pread_slice_direct(ec, fd, key, 0, half, w->miss_ptrs[j]);
+            } else if (p == 1) {
+                if (ec->xd.entries[key].mode != Q4_XD_RAW_FULL)
+                    q4_pread_slice_direct(ec, fd, key, half, half, w->miss_ptrs[j] + half);
+            } else {
+                size_t lead = 0;
+                if (q4_xd_stage_read(&ec->xd, key, g_xd_stage_buf[j], Q4_XD_STAGE_CAP, &lead) != 0) {
+                    fprintf(stderr, "FATAL: xor-delta stage read failed key=%d\n", key);
+                    exit(1);
+                }
+                w->xd_lead[j] = lead;
+            }
+            if (atomic_fetch_sub_explicit(&w->xd_io_rem[j], 1, memory_order_acq_rel) == 1) {
+                if (q4_xd_apply_staged(&ec->xd, key, g_xd_stage_buf[j], w->xd_lead[j], w->miss_ptrs[j]) != 0) {
+                    fprintf(stderr, "FATAL: xor-delta staged apply failed key=%d\n", key);
+                    exit(1);
+                }
+                atomic_store_explicit(&w->remaining[j], 0, memory_order_release);
+            }
+        }
+        return;
+    }
 
     const int parts = ec->xd.enabled ? 1 : (w->piece_mode ? 3 : expert_read_parts(w->n_indices));
     const size_t bytes = Q4_EXPERT_STRIDE / parts;
@@ -7248,26 +7318,7 @@ static void batch_miss_pure_io_worker(int tid, int nt, void *vctx) {
             ec_pread_expert_full(ec, key, w->miss_ptrs[j]);
         } else {
             size_t start = (size_t)p * bytes;
-            off_t off = (off_t)key * (off_t)Q4_EXPERT_STRIDE + (off_t)start;
-            uint8_t *rd = w->miss_ptrs[j] + start;
-
-            size_t done = 0;
-            while (done < bytes) {
-                ssize_t r = pread(fd, rd + done, bytes - done, off + (off_t)done);
-                if (r <= 0) {
-                    if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
-                        done = 0;
-                        while (done < bytes) {
-                            ssize_t r2 = pread(ec->fd_normal, rd + done, bytes - done, off + (off_t)done);
-                            if (r2 <= 0) { fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1); }
-                            done += (size_t)r2;
-                        }
-                        break;
-                    }
-                    fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1);
-                }
-                done += (size_t)r;
-            }
+            q4_pread_slice_direct(ec, fd, key, start, bytes, w->miss_ptrs[j] + start);
         }
         if (w->piece_mode) {
             atomic_fetch_or_explicit(&w->piece_mask[j], (uint8_t)(1u << p), memory_order_release);
@@ -8022,11 +8073,21 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
         g_f1a_io.miss_ptrs  = rem_miss_ptrs;
         g_f1a_io.n_indices  = n_rem_miss;
         g_f1a_io.piece_mode = ec->xd.enabled ? 0 : pm;
+        int xd_p3 = (ec->xd.enabled && n_rem_miss >= 1 && n_rem_miss <= 3);
+        if (xd_p3) {
+            q4_xd_ensure_stage_bufs();
+            if (!g_xd_stage_buf[0]) xd_p3 = 0;
+        }
+        g_f1a_io.xd_par3 = xd_p3;
         atomic_init(&g_f1a_io.next_io, 0);
-        uint8_t n_parts = pm ? 3u : (uint8_t)expert_read_parts(n_rem_miss);
+        uint8_t n_parts = ec->xd.enabled ? 1u : (pm ? 3u : (uint8_t)expert_read_parts(n_rem_miss));
         for (int j = 0; j < n_rem_miss; j++) {
             atomic_init(&g_f1a_io.remaining[j], n_parts);
             atomic_init(&g_f1a_io.piece_mask[j], 0);
+            if (xd_p3) {
+                atomic_init(&g_f1a_io.xd_io_rem[j], 3);
+                g_f1a_io.xd_lead[j] = 0;
+            }
         }
         if (g_batch_dcopy.n_copies > 0) {
             io_pool_start_raw2(batch_miss_pure_io_worker, batch_miss_deferred_copy_worker, &g_f1a_io);
