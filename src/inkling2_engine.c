@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,6 +27,11 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <limits.h>
+#endif
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -125,39 +131,101 @@ static inline void ik_cpu_relax(void) {
 #endif
 }
 
-/* ---------------- Persistent Spin-Barrier Thread Pool ---------------- */
+static inline void ik_futex_wait(atomic_uint *addr, uint32_t expected) {
+#if defined(__linux__)
+    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT_PRIVATE, expected, NULL, NULL, 0);
+#else
+    (void)addr; (void)expected;
+    sched_yield();
+#endif
+}
+
+static inline void ik_futex_wake_all(atomic_uint *addr) {
+#if defined(__linux__)
+    syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+#else
+    (void)addr;
+#endif
+}
+
+/* ---------------- Persistent Futex/Spin Thread Pool (Zero 12-on-8 CFS Contention!) ---------------- */
 #define IK_MAX_THREADS 8
 typedef void (*ik_fn_t)(int tid, int nt, void *ctx);
 
-typedef struct {
+typedef struct ik_pool_s ik_pool_t;
+typedef struct { ik_pool_t *p; int tid; } ik_parg_t;
+
+struct ik_pool_s {
     int nt;
     pthread_t th[IK_MAX_THREADS];
-    int tids[IK_MAX_THREADS];
+    ik_parg_t pargs[IK_MAX_THREADS];
     ik_fn_t fn;
     void *ctx;
     atomic_uint gen;
     atomic_uint done;
+    atomic_uint sleeping;
     atomic_int stop;
-} ik_pool_t;
-
-typedef struct { ik_pool_t *p; int tid; } ik_parg_t;
-static ik_parg_t g_ik_pargs[IK_MAX_THREADS];
+    atomic_int active;
+    uint32_t   spin_lim;
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+};
 
 static void *ik_pool_worker(void *v) {
     ik_parg_t *a = (ik_parg_t *)v;
     ik_pool_t *p = a->p;
     int tid = a->tid;
     uint32_t last = 0;
+#if defined(__linux__)
+    uint32_t my_bit = 1u << tid;
+#endif
     for (;;) {
         uint32_t g, spins = 0;
         while ((g = atomic_load_explicit(&p->gen, memory_order_acquire)) == last) {
-            if (atomic_load_explicit(&p->stop, memory_order_relaxed)) return NULL;
-            if (++spins < 200000u) ik_cpu_relax();
-            else { usleep(50); spins = 0; }
+            if (atomic_load_explicit(&p->stop, memory_order_acquire)) return NULL;
+            if (atomic_load_explicit(&p->active, memory_order_relaxed)) {
+#if defined(__linux__)
+                if (++spins < p->spin_lim) {
+                    ik_cpu_relax();
+                } else {
+                    atomic_fetch_or_explicit(&p->sleeping, my_bit, memory_order_seq_cst);
+                    if (atomic_load_explicit(&p->gen, memory_order_seq_cst) == last &&
+                        !atomic_load_explicit(&p->stop, memory_order_relaxed)) {
+                        ik_futex_wait(&p->gen, last);
+                    }
+                    atomic_fetch_and_explicit(&p->sleeping, ~my_bit, memory_order_relaxed);
+                    spins = 0;
+                }
+#else
+                if (++spins < 400000u) ik_cpu_relax();
+                else { sched_yield(); spins = 0; }
+#endif
+            } else {
+                pthread_mutex_lock(&p->mu);
+                while (atomic_load_explicit(&p->gen, memory_order_acquire) == last &&
+                       !atomic_load_explicit(&p->active, memory_order_acquire) &&
+                       !atomic_load_explicit(&p->stop, memory_order_acquire)) {
+                    pthread_cond_wait(&p->cv, &p->mu);
+                }
+                pthread_mutex_unlock(&p->mu);
+                spins = 0;
+            }
         }
+        if (atomic_load_explicit(&p->stop, memory_order_acquire)) return NULL;
         last = g;
         p->fn(tid, p->nt, p->ctx);
         atomic_fetch_add_explicit(&p->done, 1u, memory_order_release);
+    }
+}
+
+static void ik_pool_set_active(ik_pool_t *p, int active) {
+    if (!p || p->nt <= 1) return;
+    int prev = atomic_exchange_explicit(&p->active, active ? 1 : 0, memory_order_acq_rel);
+    if (active && !prev) {
+        pthread_mutex_lock(&p->mu);
+        pthread_cond_broadcast(&p->cv);
+        pthread_mutex_unlock(&p->mu);
+        ik_futex_wake_all(&p->gen);
     }
 }
 
@@ -166,26 +234,46 @@ static void ik_pool_init(ik_pool_t *p, int nt) {
     if (nt < 1) nt = 1;
     if (nt > IK_MAX_THREADS) nt = IK_MAX_THREADS;
     p->nt = nt;
+    p->spin_lim = 120000u;
+    pthread_mutex_init(&p->mu, NULL);
+    pthread_cond_init(&p->cv, NULL);
+    atomic_store_explicit(&p->active, 1, memory_order_relaxed);
     for (int t = 1; t < nt; t++) {
-        g_ik_pargs[t].p = p; g_ik_pargs[t].tid = t;
-        pthread_create(&p->th[t], NULL, ik_pool_worker, &g_ik_pargs[t]);
+        p->pargs[t].p = p; p->pargs[t].tid = t;
+        pthread_create(&p->th[t], NULL, ik_pool_worker, &p->pargs[t]);
     }
 }
 
 static void ik_pool_run(ik_pool_t *p, ik_fn_t fn, void *ctx) {
     if (p->nt <= 1) { fn(0, 1, ctx); return; }
+    if (!atomic_load_explicit(&p->active, memory_order_relaxed)) ik_pool_set_active(p, 1);
     p->fn = fn;
     p->ctx = ctx;
     atomic_store_explicit(&p->done, 0u, memory_order_relaxed);
-    atomic_fetch_add_explicit(&p->gen, 1u, memory_order_release);
+    atomic_fetch_add_explicit(&p->gen, 1u, memory_order_seq_cst);
+    if (atomic_load_explicit(&p->sleeping, memory_order_seq_cst) != 0u) {
+        ik_futex_wake_all(&p->gen);
+    }
     fn(0, p->nt, ctx);
     uint32_t want = (uint32_t)(p->nt - 1);
-    while (atomic_load_explicit(&p->done, memory_order_acquire) < want) ik_cpu_relax();
+    uint32_t wspins = 0;
+    while (atomic_load_explicit(&p->done, memory_order_acquire) < want) {
+        if (++wspins < 200000u) ik_cpu_relax();
+        else { sched_yield(); wspins = 0; }
+    }
 }
 
 static void ik_pool_destroy(ik_pool_t *p) {
-    atomic_store_explicit(&p->stop, 1, memory_order_release);
+    if (!p || p->nt <= 0) return;
+    pthread_mutex_lock(&p->mu);
+    atomic_store_explicit(&p->stop, 1, memory_order_seq_cst);
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    ik_futex_wake_all(&p->gen);
     for (int t = 1; t < p->nt; t++) pthread_join(p->th[t], NULL);
+    pthread_cond_destroy(&p->cv);
+    pthread_mutex_destroy(&p->mu);
+    p->nt = 0;
 }
 
 /* ---------------- Q4TOK001 BPE Tokenizer ---------------- */
@@ -398,8 +486,13 @@ static int ik_npu_init(ik_npu_t *n, const char *skel_dir) {
         setenv("ADSP_LIBRARY_PATH", eb, 1);
         setenv("DSP_LIBRARY_PATH", eb, 1);
     }
+#ifdef HEXA_JNI_LIB
+    n->lib = dlopen("libcdsprpc.so", RTLD_NOW);
+    if (!n->lib) n->lib = dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW);
+#else
     n->lib = dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW);
     if (!n->lib) n->lib = dlopen("libcdsprpc.so", RTLD_NOW);
+#endif
     if (!n->lib) return -1;
     int (*sess_ctrl)(uint32_t, void *, uint32_t) = dlsym(n->lib, "remote_session_control");
     int (*h_open)(const char *, ik_handle64 *) = dlsym(n->lib, "remote_handle64_open");
@@ -546,7 +639,9 @@ static ik_q4_t ik_get_q4(const ik_dense_t *d, const char *prefix, int M, int K) 
     return q;
 }
 
-/* ---------------- Quantized X + Fast ARM64 i8mm/SDOT Q4_g64 GEMV ---------------- */
+/* ---------------- Quantized X + Fast ARM64 i8mm/SDOT 4-Row Q4_g64 GEMV ---------------- */
+static inline float ik_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+
 typedef struct {
     int8_t q[4096] __attribute__((aligned(64)));
     float  sc[64];
@@ -557,6 +652,36 @@ static void ik_quant_x(const float *x, int K, ik_xq_t *xq) {
     int ng = K / IK_GS;
     for (int g = 0; g < ng; g++) {
         const float *xg = x + g * IK_GS;
+#if defined(__aarch64__)
+        float32x4_t vmx0 = vdupq_n_f32(0.0f), vmx1 = vdupq_n_f32(0.0f);
+        float32x4_t vsx0 = vdupq_n_f32(0.0f), vsx1 = vdupq_n_f32(0.0f);
+        for (int i = 0; i < IK_GS; i += 8) {
+            float32x4_t a = vld1q_f32(xg + i);
+            float32x4_t b = vld1q_f32(xg + i + 4);
+            vmx0 = vmaxq_f32(vmx0, vabsq_f32(a));
+            vmx1 = vmaxq_f32(vmx1, vabsq_f32(b));
+            vsx0 = vaddq_f32(vsx0, a);
+            vsx1 = vaddq_f32(vsx1, b);
+        }
+        float mx = vmaxvq_f32(vmaxq_f32(vmx0, vmx1));
+        float sx = vaddvq_f32(vaddq_f32(vsx0, vsx1));
+        float sc = mx / 127.0f;
+        float inv = (sc > 0.0f) ? (127.0f / mx) : 0.0f;
+        xq->sc[g] = sc;
+        xq->sx[g] = sx;
+        int8_t *qg = xq->q + g * IK_GS;
+        float32x4_t vinv = vdupq_n_f32(inv);
+        int32x4_t vlo = vdupq_n_s32(-127), vhi = vdupq_n_s32(127);
+        for (int i = 0; i < IK_GS; i += 16) {
+            int32x4_t q0 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xg + i +  0), vinv)), vlo), vhi);
+            int32x4_t q1 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xg + i +  4), vinv)), vlo), vhi);
+            int32x4_t q2 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xg + i +  8), vinv)), vlo), vhi);
+            int32x4_t q3 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xg + i + 12), vinv)), vlo), vhi);
+            int16x8_t p01 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            int16x8_t p23 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+            vst1q_s8(qg + i, vcombine_s8(vqmovn_s16(p01), vqmovn_s16(p23)));
+        }
+#else
         float mx = 0.0f, sx = 0.0f;
         for (int i = 0; i < IK_GS; i++) {
             float v = xg[i];
@@ -575,9 +700,11 @@ static void ik_quant_x(const float *x, int K, ik_xq_t *xq) {
             if (qv < -127) qv = -127;
             qg[i] = (int8_t)qv;
         }
+#endif
     }
 }
 
+#if defined(__aarch64__)
 static inline int32x4_t ik_usdot4(int32x4_t acc, uint8x16_t wu, int8x16_t xs) {
 #if defined(__ARM_FEATURE_MATMUL_INT8)
     return vusdotq_s32(acc, wu, xs);
@@ -588,44 +715,79 @@ static inline int32x4_t ik_usdot4(int32x4_t acc, uint8x16_t wu, int8x16_t xs) {
 #endif
 }
 
-typedef struct {
-    const ik_q4_t *m;
-    const float   *x;
-    const ik_xq_t *xq;
-    float         *y;
-} ik_gemv_ctx_t;
+static inline int32x4_t ik_q4_g64_dot(const uint8_t *wg, uint8x16_t mask0f,
+                                      int8x16_t x0, int8x16_t x1, int8x16_t x2, int8x16_t x3) {
+    uint8x16_t r0v = vld1q_u8(wg);
+    uint8x16_t r1v = vld1q_u8(wg + 16);
+    uint8x16x2_t z0 = vzipq_u8(vandq_u8(r0v, mask0f), vshrq_n_u8(r0v, 4));
+    uint8x16x2_t z1 = vzipq_u8(vandq_u8(r1v, mask0f), vshrq_n_u8(r1v, 4));
+    int32x4_t d0 = ik_usdot4(ik_usdot4(vdupq_n_s32(0), z0.val[0], x0), z1.val[0], x2);
+    int32x4_t d1 = ik_usdot4(ik_usdot4(vdupq_n_s32(0), z0.val[1], x1), z1.val[1], x3);
+    return vaddq_s32(d0, d1);
+}
+#endif
 
-static void ik_gemv_q4_worker(int tid, int nt, void *vctx) {
-    const ik_gemv_ctx_t *c = (const ik_gemv_ctx_t *)vctx;
-    const ik_q4_t *m = c->m;
-    const int M = m->M, K = m->K, ng = K / IK_GS;
-    const int r0 = (M * tid) / nt, r1 = (M * (tid + 1)) / nt;
+static void ik_gemv_q4_rows(const ik_q4_t *m, const float *x, const ik_xq_t *xq, float *y, int r0, int r1) {
+    const int K = m->K, ng = K / IK_GS;
+    const size_t row_w = (size_t)(K / 2);
     const uint8_t *w4 = (const uint8_t *)m->w;
 #if defined(IK_HAS_ARM_DOT)
+    (void)x;
     const uint8x16_t mask0f = vdupq_n_u8(0x0f);
-    const ik_xq_t *xq = c->xq;
-    for (int r = r0; r < r1; r++) {
-        const uint8_t  *wr = w4 + (size_t)r * (size_t)(K / 2);
+    int r = r0;
+    for (; r + 3 < r1; r += 4) {
+        const uint8_t  *wr0 = w4 + (size_t)(r + 0) * row_w;
+        const uint8_t  *wr1 = w4 + (size_t)(r + 1) * row_w;
+        const uint8_t  *wr2 = w4 + (size_t)(r + 2) * row_w;
+        const uint8_t  *wr3 = w4 + (size_t)(r + 3) * row_w;
+        const uint16_t *sr0 = m->s + (size_t)(r + 0) * (size_t)ng;
+        const uint16_t *sr1 = m->s + (size_t)(r + 1) * (size_t)ng;
+        const uint16_t *sr2 = m->s + (size_t)(r + 2) * (size_t)ng;
+        const uint16_t *sr3 = m->s + (size_t)(r + 3) * (size_t)ng;
+        const uint16_t *br0 = m->b + (size_t)(r + 0) * (size_t)ng;
+        const uint16_t *br1 = m->b + (size_t)(r + 1) * (size_t)ng;
+        const uint16_t *br2 = m->b + (size_t)(r + 2) * (size_t)ng;
+        const uint16_t *br3 = m->b + (size_t)(r + 3) * (size_t)ng;
+        float32x4_t acc4 = vdupq_n_f32(0.0f);
+        for (int g = 0; g < ng; g++) {
+            const int8_t *qg = xq->q + g * 64;
+            int8x16_t x0 = vld1q_s8(qg +  0);
+            int8x16_t x1 = vld1q_s8(qg + 16);
+            int8x16_t x2 = vld1q_s8(qg + 32);
+            int8x16_t x3 = vld1q_s8(qg + 48);
+            int32x4_t s0 = ik_q4_g64_dot(wr0 + g * 32, mask0f, x0, x1, x2, x3);
+            int32x4_t s1 = ik_q4_g64_dot(wr1 + g * 32, mask0f, x0, x1, x2, x3);
+            int32x4_t s2 = ik_q4_g64_dot(wr2 + g * 32, mask0f, x0, x1, x2, x3);
+            int32x4_t s3 = ik_q4_g64_dot(wr3 + g * 32, mask0f, x0, x1, x2, x3);
+            int32x4_t d4 = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+            uint16_t st[4] = { sr0[g], sr1[g], sr2[g], sr3[g] };
+            uint16_t bt[4] = { br0[g], br1[g], br2[g], br3[g] };
+            float32x4_t vs = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(st), 16));
+            float32x4_t vb = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(bt), 16));
+            acc4 = vfmaq_f32(acc4, vmulq_f32(vs, vdupq_n_f32(xq->sc[g])), vcvtq_f32_s32(d4));
+            acc4 = vfmaq_f32(acc4, vb, vdupq_n_f32(xq->sx[g]));
+        }
+        vst1q_f32(y + r, acc4);
+    }
+    for (; r < r1; r++) {
+        const uint8_t  *wr = w4 + (size_t)r * row_w;
         const uint16_t *sr = m->s + (size_t)r * (size_t)ng;
         const uint16_t *br = m->b + (size_t)r * (size_t)ng;
         float acc = 0.0f;
         for (int g = 0; g < ng; g++) {
-            const uint8_t *wg = wr + g * 32;
-            const int8_t  *qg = xq->q + g * 64;
-            uint8x16_t r0v = vld1q_u8(wg), r1v = vld1q_u8(wg + 16);
-            uint8x16x2_t z0 = vzipq_u8(vandq_u8(r0v, mask0f), vshrq_n_u8(r0v, 4));
-            uint8x16x2_t z1 = vzipq_u8(vandq_u8(r1v, mask0f), vshrq_n_u8(r1v, 4));
-            int32x4_t d0 = ik_usdot4(ik_usdot4(vdupq_n_s32(0), z0.val[0], vld1q_s8(qg)),      z1.val[0], vld1q_s8(qg + 32));
-            int32x4_t d1 = ik_usdot4(ik_usdot4(vdupq_n_s32(0), z0.val[1], vld1q_s8(qg + 16)), z1.val[1], vld1q_s8(qg + 48));
-            acc += (ik_bf16_to_f32(sr[g]) * xq->sc[g]) * (float)vaddvq_s32(vaddq_s32(d0, d1))
+            const int8_t *qg = xq->q + g * 64;
+            int32x4_t s0 = ik_q4_g64_dot(wr + g * 32, mask0f,
+                                         vld1q_s8(qg), vld1q_s8(qg + 16),
+                                         vld1q_s8(qg + 32), vld1q_s8(qg + 48));
+            acc += (ik_bf16_to_f32(sr[g]) * xq->sc[g]) * (float)vaddvq_s32(s0)
                  + ik_bf16_to_f32(br[g]) * xq->sx[g];
         }
-        c->y[r] = acc;
+        y[r] = acc;
     }
 #else
-    const float *x = c->x;
+    (void)xq;
     for (int r = r0; r < r1; r++) {
-        const uint8_t  *wr = w4 + (size_t)r * (size_t)(K / 2);
+        const uint8_t  *wr = w4 + (size_t)r * row_w;
         const uint16_t *sr = m->s + (size_t)r * (size_t)ng;
         const uint16_t *br = m->b + (size_t)r * (size_t)ng;
         float acc = 0.0f;
@@ -639,9 +801,95 @@ static void ik_gemv_q4_worker(int tid, int nt, void *vctx) {
             }
             acc += ik_bf16_to_f32(sr[g]) * sw + ik_bf16_to_f32(br[g]) * sx;
         }
-        c->y[r] = acc;
+        y[r] = acc;
     }
 #endif
+}
+
+/* Fused 2-gate + 2-up Q4_g64 GEMV + Inkling2 softcapped SwiGLU (shares xq loads 4x!) */
+static void ik_gemv_q4_gu_swiglu_rows(const ik_q4_t *mg, const ik_q4_t *mu,
+                                      const float *x, const ik_xq_t *xq,
+                                      float *fg_out, int r0, int r1) {
+    const int K = mg->K, ng = K / IK_GS;
+    const size_t row_w = (size_t)(K / 2);
+    const uint8_t *wg4 = (const uint8_t *)mg->w;
+    const uint8_t *wu4 = (const uint8_t *)mu->w;
+#if defined(IK_HAS_ARM_DOT)
+    (void)x;
+    const uint8x16_t mask0f = vdupq_n_u8(0x0f);
+    int r = r0;
+    for (; r + 1 < r1; r += 2) {
+        const uint8_t  *g0 = wg4 + (size_t)(r + 0) * row_w;
+        const uint8_t  *g1 = wg4 + (size_t)(r + 1) * row_w;
+        const uint8_t  *u0 = wu4 + (size_t)(r + 0) * row_w;
+        const uint8_t  *u1 = wu4 + (size_t)(r + 1) * row_w;
+        const uint16_t *gs0 = mg->s + (size_t)(r + 0) * (size_t)ng;
+        const uint16_t *gs1 = mg->s + (size_t)(r + 1) * (size_t)ng;
+        const uint16_t *us0 = mu->s + (size_t)(r + 0) * (size_t)ng;
+        const uint16_t *us1 = mu->s + (size_t)(r + 1) * (size_t)ng;
+        const uint16_t *gb0 = mg->b + (size_t)(r + 0) * (size_t)ng;
+        const uint16_t *gb1 = mg->b + (size_t)(r + 1) * (size_t)ng;
+        const uint16_t *ub0 = mu->b + (size_t)(r + 0) * (size_t)ng;
+        const uint16_t *ub1 = mu->b + (size_t)(r + 1) * (size_t)ng;
+        float32x4_t acc4 = vdupq_n_f32(0.0f);
+        for (int g = 0; g < ng; g++) {
+            const int8_t *qg = xq->q + g * 64;
+            int8x16_t x0 = vld1q_s8(qg +  0);
+            int8x16_t x1 = vld1q_s8(qg + 16);
+            int8x16_t x2 = vld1q_s8(qg + 32);
+            int8x16_t x3 = vld1q_s8(qg + 48);
+            int32x4_t s0 = ik_q4_g64_dot(g0 + g * 32, mask0f, x0, x1, x2, x3);
+            int32x4_t s1 = ik_q4_g64_dot(g1 + g * 32, mask0f, x0, x1, x2, x3);
+            int32x4_t s2 = ik_q4_g64_dot(u0 + g * 32, mask0f, x0, x1, x2, x3);
+            int32x4_t s3 = ik_q4_g64_dot(u1 + g * 32, mask0f, x0, x1, x2, x3);
+            int32x4_t d4 = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+            uint16_t st[4] = { gs0[g], gs1[g], us0[g], us1[g] };
+            uint16_t bt[4] = { gb0[g], gb1[g], ub0[g], ub1[g] };
+            float32x4_t vs = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(st), 16));
+            float32x4_t vb = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(bt), 16));
+            acc4 = vfmaq_f32(acc4, vmulq_f32(vs, vdupq_n_f32(xq->sc[g])), vcvtq_f32_s32(d4));
+            acc4 = vfmaq_f32(acc4, vb, vdupq_n_f32(xq->sx[g]));
+        }
+        float res[4];
+        vst1q_f32(res, acc4);
+        float sg0 = tanhf(res[0] * (1.0f / IK_GCAP)) * IK_GCAP * ik_sigmoid(res[0]);
+        float su0 = tanhf(res[2] * (1.0f / IK_UCAP)) * IK_UCAP;
+        float sg1 = tanhf(res[1] * (1.0f / IK_GCAP)) * IK_GCAP * ik_sigmoid(res[1]);
+        float su1 = tanhf(res[3] * (1.0f / IK_UCAP)) * IK_UCAP;
+        fg_out[r + 0] = sg0 * su0;
+        fg_out[r + 1] = sg1 * su1;
+    }
+    if (r < r1) {
+        float g_v, u_v;
+        ik_gemv_q4_rows(mg, x, xq, &g_v - r, r, r + 1);
+        ik_gemv_q4_rows(mu, x, xq, &u_v - r, r, r + 1);
+        fg_out[r] = (tanhf(g_v * (1.0f / IK_GCAP)) * IK_GCAP * ik_sigmoid(g_v))
+                  * (tanhf(u_v * (1.0f / IK_UCAP)) * IK_UCAP);
+    }
+#else
+    float fu_loc[IK_INTER];
+    ik_gemv_q4_rows(mg, x, xq, fg_out, r0, r1);
+    ik_gemv_q4_rows(mu, x, xq, fu_loc, r0, r1);
+    for (int i = r0; i < r1; i++) {
+        float g = fg_out[i], u = fu_loc[i];
+        fg_out[i] = (tanhf(g * (1.0f / IK_GCAP)) * IK_GCAP * ik_sigmoid(g))
+                  * (tanhf(u * (1.0f / IK_UCAP)) * IK_UCAP);
+    }
+#endif
+}
+
+typedef struct {
+    const ik_q4_t *m;
+    const float   *x;
+    const ik_xq_t *xq;
+    float         *y;
+} ik_gemv_ctx_t;
+
+static void ik_gemv_q4_worker(int tid, int nt, void *vctx) {
+    const ik_gemv_ctx_t *c = (const ik_gemv_ctx_t *)vctx;
+    const int M = c->m->M;
+    const int r0 = (M * tid) / nt, r1 = (M * (tid + 1)) / nt;
+    ik_gemv_q4_rows(c->m, c->x, c->xq, c->y, r0, r1);
 }
 
 static void ik_gemv_q4_cpu(ik_pool_t *pool, const ik_q4_t *m, const float *x, const ik_xq_t *xq_opt, float *y) {
@@ -657,12 +905,104 @@ static void ik_gemv_q4_cpu(ik_pool_t *pool, const ik_q4_t *m, const float *x, co
     else ik_gemv_q4_worker(0, 1, &ctx);
 }
 
-static void ik_gemv_bf16(const uint16_t *w, int M, int K, const float *x, float *y) {
-    for (int r = 0; r < M; r++) {
+/* Exact BF16->F32 NEON dot product (zero BF16 truncation of x -> 100% parity!) */
+static inline float ik_dot_bf16_f32(const uint16_t *w, const float *x, int n) {
+#if defined(__aarch64__)
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        uint16x8_t w0 = vld1q_u16(w + i);
+        uint16x8_t w1 = vld1q_u16(w + i + 8);
+        float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(w0), 16));
+        float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(w0), 16));
+        float32x4_t f2 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(w1), 16));
+        float32x4_t f3 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(w1), 16));
+        a0 = vfmaq_f32(a0, f0, vld1q_f32(x + i));
+        a1 = vfmaq_f32(a1, f1, vld1q_f32(x + i + 4));
+        a2 = vfmaq_f32(a2, f2, vld1q_f32(x + i + 8));
+        a3 = vfmaq_f32(a3, f3, vld1q_f32(x + i + 12));
+    }
+    float s = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+    for (; i < n; i++) s += ik_bf16_to_f32(w[i]) * x[i];
+    return s;
+#else
+    float s = 0.0f;
+    for (int i = 0; i < n; i++) s += ik_bf16_to_f32(w[i]) * x[i];
+    return s;
+#endif
+}
+
+static void ik_gemv_bf16_rows(const uint16_t *w, int K, const float *x, float *y, int r0, int r1) {
+#if defined(__aarch64__)
+    int r = r0;
+    for (; r + 1 < r1; r += 2) {
+        const uint16_t *w0 = w + (size_t)(r + 0) * (size_t)K;
+        const uint16_t *w1 = w + (size_t)(r + 1) * (size_t)K;
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        float32x4_t b0 = vdupq_n_f32(0.0f), b1 = vdupq_n_f32(0.0f);
+        int k = 0;
+        for (; k + 7 < K; k += 8) {
+            float32x4_t x0 = vld1q_f32(x + k);
+            float32x4_t x1 = vld1q_f32(x + k + 4);
+            uint16x8_t u0 = vld1q_u16(w0 + k);
+            uint16x8_t u1 = vld1q_u16(w1 + k);
+            a0 = vfmaq_f32(a0, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(u0), 16)), x0);
+            a1 = vfmaq_f32(a1, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(u0), 16)), x1);
+            b0 = vfmaq_f32(b0, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(u1), 16)), x0);
+            b1 = vfmaq_f32(b1, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(u1), 16)), x1);
+        }
+        float s0 = vaddvq_f32(vaddq_f32(a0, a1));
+        float s1 = vaddvq_f32(vaddq_f32(b0, b1));
+        for (; k < K; k++) {
+            float xv = x[k];
+            s0 += ik_bf16_to_f32(w0[k]) * xv;
+            s1 += ik_bf16_to_f32(w1[k]) * xv;
+        }
+        y[r + 0] = s0;
+        y[r + 1] = s1;
+    }
+    for (; r < r1; r++) {
         const uint16_t *wr = w + (size_t)r * (size_t)K;
-        float s = 0.0f;
-        for (int k = 0; k < K; k++) s += ik_bf16_to_f32(wr[k]) * x[k];
-        y[r] = s;
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        int k = 0;
+        for (; k + 7 < K; k += 8) {
+            uint16x8_t u0 = vld1q_u16(wr + k);
+            a0 = vfmaq_f32(a0, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(u0), 16)),  vld1q_f32(x + k));
+            a1 = vfmaq_f32(a1, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(u0), 16)), vld1q_f32(x + k + 4));
+        }
+        float s0 = vaddvq_f32(vaddq_f32(a0, a1));
+        for (; k < K; k++) s0 += ik_bf16_to_f32(wr[k]) * x[k];
+        y[r] = s0;
+    }
+#else
+    for (int r = r0; r < r1; r++) y[r] = ik_dot_bf16_f32(w + (size_t)r * (size_t)K, x, K);
+#endif
+}
+
+static void ik_gemv_bf16(const uint16_t *w, int M, int K, const float *x, float *y) {
+    ik_gemv_bf16_rows(w, K, x, y, 0, M);
+}
+
+typedef struct {
+    const uint16_t *w;
+    int M, K;
+    const float *x;
+    float *y;
+} ik_bf16_ctx_t;
+
+static void ik_gemv_bf16_worker(int tid, int nt, void *v) {
+    const ik_bf16_ctx_t *c = (const ik_bf16_ctx_t *)v;
+    int r0 = (c->M * tid) / nt, r1 = (c->M * (tid + 1)) / nt;
+    ik_gemv_bf16_rows(c->w, c->K, c->x, c->y, r0, r1);
+}
+
+static void ik_gemv_bf16_mt(ik_pool_t *pool, const uint16_t *w, int M, int K, const float *x, float *y) {
+    if (pool && pool->nt > 1 && M >= 32) {
+        ik_bf16_ctx_t ctx = { w, M, K, x, y };
+        ik_pool_run(pool, ik_gemv_bf16_worker, &ctx);
+    } else {
+        ik_gemv_bf16_rows(w, K, x, y, 0, M);
     }
 }
 
@@ -694,20 +1034,88 @@ typedef struct {
     const float *router_b;       /* [128] */
 } ik_layer_t;
 
-/* Expert Cache (W-TinyLFU with Loop-Core Priority!) */
+/* 3x 4KB-aligned slices per expert (365 + 364 + 365 = 1094 pages = IK_EXP_STRIDE exact!):
+ * Slice 0 completes gate [0..1492992); Slice 0+1 completes up [1492992..2985984); Slice 2 = down! */
+#define IK_IO_THREADS   4
+#define IK_SPEC_MAX     3
+#define IK_IO_MAX_ITEMS (IK_SPEC_MAX + IK_TOP_K)
+#define IK_SLICES       3
+#define IK_GU_TILES     8
+#define IK_DN_TILES     8
+static const size_t IK_SLICE_OFF[IK_SLICES] = { 0u, 365u * 4096u, 729u * 4096u };
+static const size_t IK_SLICE_LEN[IK_SLICES] = { 365u * 4096u, 364u * 4096u, 365u * 4096u };
+
+/* Expert Cache (W-TinyLFU with Aging Decay + Zero-Copy Speculative Pointer-Swap!) */
 typedef struct {
     int fd_direct, fd_normal;
-    uint8_t  *pool_mem;
+    uint8_t  *arena;        /* single 4KB-aligned slab for (n_slots + IK_SPEC_MAX + IK_TOP_K) buffers */
+    uint8_t **slot_ptrs;    /* [n_slots] mutable pointers for O(1) zero-copy spec promotion */
+    uint8_t  *spec_ptrs[IK_SPEC_MAX];
+    uint8_t  *miss_bufs[IK_TOP_K];
     int       n_slots;
     int32_t  *slot_key;
     uint64_t *slot_lru;
     int32_t  *key_to_slot;
     uint8_t  *key_freq;
+    uint32_t *key_hits;
     uint64_t  clock;
+    uint64_t  accesses;
     uint64_t  hits, misses;
+    uint64_t  spec_launched, spec_hits, spec_slices_ready;
     double    io_s;
-    uint8_t  *miss_bufs[IK_TOP_K];
 } ik_ec_t;
+
+typedef struct {
+    int         key;
+    uint8_t    *dst;
+    atomic_int  needed;
+    atomic_uint slice_mask;
+} ik_io_item_t;
+
+typedef struct {
+    ik_ec_t     *ec;
+    int          n_spec;
+    int          n_items;
+    ik_io_item_t items[IK_IO_MAX_ITEMS];
+    int          task_item[IK_IO_MAX_ITEMS * IK_SLICES];
+    int          task_slice[IK_IO_MAX_ITEMS * IK_SLICES];
+    atomic_int   n_tasks;
+    atomic_int   next_task;
+    atomic_uint  wake_seq;
+    atomic_uint  waiters;
+} ik_io_coord_t;
+
+typedef struct ik_iopool_s ik_iopool_t;
+typedef struct { ik_iopool_t *ip; int wid; } ik_ioarg_t;
+
+struct ik_iopool_s {
+    pthread_t       th[IK_IO_THREADS];
+    ik_ioarg_t      args[IK_IO_THREADS];
+    pthread_mutex_t mu;
+    pthread_cond_t  cv_work;
+    pthread_cond_t  cv_idle;
+    int             inited;
+    int             stop;
+    uint64_t        kick_gen;
+    uint64_t        worker_done_gen[IK_IO_THREADS];
+    ik_io_coord_t  *coord;
+};
+
+typedef struct {
+    ik_io_coord_t *coord;
+    const uint8_t *ptrs[IK_TOP_K];
+    int            item_idx[IK_TOP_K];
+    const float   *x;
+    const ik_xq_t *xq;
+    atomic_int     gu_next[IK_TOP_K];
+    atomic_int     gu_done[IK_TOP_K];
+    atomic_int     gu_ready[IK_TOP_K];
+    atomic_int     dn_next[IK_TOP_K];
+    atomic_int     dn_done_total;
+    float          fg[IK_TOP_K][IK_INTER];
+    ik_xq_t        xq_mid[IK_TOP_K];
+    float          outs[IK_TOP_K][IK_H];
+} ik_moe_coop_t;
 
 /* Per-Visit Runtime State (48 visits!) */
 typedef struct {
@@ -724,13 +1132,16 @@ typedef struct {
 } ik_visit_state_t;
 
 typedef struct {
-    ik_pool_t   pool;
-    ik_tok_t    tok;
-    ik_dense_t  dense;
-    int         fd_embed;
-    ik_ec_t     ec;
+    ik_pool_t      pool;
+    ik_iopool_t    iopool;
+    ik_io_coord_t  io_coord;
+    ik_moe_coop_t *moe_ws;
+    ik_tok_t       tok;
+    ik_dense_t     dense;
+    int            fd_embed;
+    ik_ec_t        ec;
 #ifdef IK_HAS_NPU
-    ik_npu_t    npu;
+    ik_npu_t       npu;
 #endif
     const float *embed_norm;
     const float *final_norm;
@@ -742,25 +1153,63 @@ typedef struct {
     ik_visit_state_t vst[IK_VISITS];
     int          pos;
     int          max_seq;
-    double       t_dense_s, t_attn_s, t_moe_io_s, t_moe_comp_s, t_lm_s;
+    int          spec_k;
+    double       t_dense_s, t_attn_s, t_loop_s, t_spec_wait_s, t_moe_io_s, t_moe_comp_s, t_lm_s;
 } ik_model_t;
 
-/* ---------------- Math Primitives ---------------- */
+/* ---------------- Math Primitives (ARM64 NEON Vectorized) ---------------- */
+static inline float ik_dot_f32(const float *a, const float *b, int n) {
+#if defined(__aarch64__)
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+    float32x4_t s2 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+    int i = 0;
+    for (; i + 15 < n; i += 16) {
+        s0 = vfmaq_f32(s0, vld1q_f32(a + i +  0), vld1q_f32(b + i +  0));
+        s1 = vfmaq_f32(s1, vld1q_f32(a + i +  4), vld1q_f32(b + i +  4));
+        s2 = vfmaq_f32(s2, vld1q_f32(a + i +  8), vld1q_f32(b + i +  8));
+        s3 = vfmaq_f32(s3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
+    }
+    float s = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+#else
+    float s = 0.0f;
+    for (int i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+#endif
+}
+
 static inline void ik_unit_rms(const float *x, float *out, int n) {
-    float ss = 0.0f;
-    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    float ss = ik_dot_f32(x, x, n);
     float inv = 1.0f / sqrtf(ss / (float)n + IK_RMS_EPS);
+#if defined(__aarch64__)
+    float32x4_t vinv = vdupq_n_f32(inv);
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        vst1q_f32(out + i + 0, vmulq_f32(vld1q_f32(x + i + 0), vinv));
+        vst1q_f32(out + i + 4, vmulq_f32(vld1q_f32(x + i + 4), vinv));
+    }
+    for (; i < n; i++) out[i] = x[i] * inv;
+#else
     for (int i = 0; i < n; i++) out[i] = x[i] * inv;
+#endif
 }
 
 static inline void ik_rmsnorm(const float *x, const float *w, float *out, int n) {
-    float ss = 0.0f;
-    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    float ss = ik_dot_f32(x, x, n);
     float inv = 1.0f / sqrtf(ss / (float)n + IK_RMS_EPS);
+#if defined(__aarch64__)
+    float32x4_t vinv = vdupq_n_f32(inv);
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        vst1q_f32(out + i + 0, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 0), vinv), vld1q_f32(w + i + 0)));
+        vst1q_f32(out + i + 4, vmulq_f32(vmulq_f32(vld1q_f32(x + i + 4), vinv), vld1q_f32(w + i + 4)));
+    }
+    for (; i < n; i++) out[i] = x[i] * inv * w[i];
+#else
     for (int i = 0; i < n; i++) out[i] = x[i] * inv * w[i];
+#endif
 }
-
-static inline float ik_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 static void ik_attn_res_mix(const float *const *srcs, int n_src, const float *queries, int n_q, float *out) {
     const float scale = 1.0f / sqrtf((float)IK_H);
@@ -769,78 +1218,190 @@ static void ik_attn_res_mix(const float *const *srcs, int n_src, const float *qu
         float logits[16];
         float mx = -1e30f;
         for (int s = 0; s < n_src; s++) {
-            float d = 0.0f;
-            const float *sp = srcs[s];
-            for (int i = 0; i < IK_H; i++) d += sp[i] * qq[i];
-            logits[s] = d * scale;
-            if (logits[s] > mx) mx = logits[s];
+            float d = ik_dot_f32(srcs[s], qq, IK_H) * scale;
+            logits[s] = d;
+            if (d > mx) mx = d;
         }
         float sum = 0.0f;
         for (int s = 0; s < n_src; s++) { logits[s] = expf(logits[s] - mx); sum += logits[s]; }
         float inv = 1.0f / sum;
         float *oq = out + (size_t)q * IK_H;
+#if defined(__aarch64__)
+        {
+            float w0 = logits[0] * inv;
+            float32x4_t vw0 = vdupq_n_f32(w0);
+            const float *sp0 = srcs[0];
+            for (int i = 0; i < IK_H; i += 8) {
+                vst1q_f32(oq + i + 0, vmulq_f32(vld1q_f32(sp0 + i + 0), vw0));
+                vst1q_f32(oq + i + 4, vmulq_f32(vld1q_f32(sp0 + i + 4), vw0));
+            }
+            for (int s = 1; s < n_src; s++) {
+                float32x4_t vw = vdupq_n_f32(logits[s] * inv);
+                const float *sp = srcs[s];
+                for (int i = 0; i < IK_H; i += 8) {
+                    vst1q_f32(oq + i + 0, vfmaq_f32(vld1q_f32(oq + i + 0), vld1q_f32(sp + i + 0), vw));
+                    vst1q_f32(oq + i + 4, vfmaq_f32(vld1q_f32(oq + i + 4), vld1q_f32(sp + i + 4), vw));
+                }
+            }
+        }
+#else
         memset(oq, 0, IK_H * sizeof(float));
         for (int s = 0; s < n_src; s++) {
             float w = logits[s] * inv;
             const float *sp = srcs[s];
             for (int i = 0; i < IK_H; i++) oq[i] += w * sp[i];
         }
+#endif
     }
 }
 
-static void ik_mix_message_one(const float *x, const float *msg,
-                               const uint16_t *down_w, const uint16_t *gain_w, const uint16_t *forget_w,
-                               float *out) {
-    float zx[IK_H], zm[IK_H];
-    ik_unit_rms(x, zx, IK_H);
-    ik_unit_rms(msg, zm, IK_H);
-    float low[IK_LOOP_RANK];
-    for (int r = 0; r < IK_LOOP_RANK; r++) {
-        const uint16_t *dr = down_w + (size_t)r * (2u * IK_H);
-        float s = 0.0f;
-        for (int i = 0; i < IK_H; i++) s += ik_bf16_to_f32(dr[i]) * zx[i];
-        for (int i = 0; i < IK_H; i++) s += ik_bf16_to_f32(dr[IK_H + i]) * zm[i];
-        low[r] = ik_bf16_to_f32(ik_f32_to_bf16(s));
+/* Fused multi-stream NEON + 8-core Loop Message Mixer (down + fused gain/forget, zero internal spin-barrier!) */
+typedef struct {
+    int count;
+    const float    *x[4];
+    const float    *msg[4];
+    float          *out[4];
+    const uint16_t *down_w[4];
+    const uint16_t *gain_w[4];
+    const uint16_t *forget_w[4];
+    float           zx[4][IK_H];
+    float           zm[4][IK_H];
+    float           low[4][IK_LOOP_RANK];
+} ik_mix_batch_t;
+
+static void ik_mix_batch_down_worker(int tid, int nt, void *v) {
+    ik_mix_batch_t *c = (ik_mix_batch_t *)v;
+    int total_d = c->count * IK_LOOP_RANK;
+    int d0 = (total_d * tid) / nt, d1 = (total_d * (tid + 1)) / nt;
+    for (int j = d0; j < d1; j++) {
+        int s = j / IK_LOOP_RANK;
+        int r = j % IK_LOOP_RANK;
+        const uint16_t *dr = c->down_w[s] + (size_t)r * (2u * IK_H);
+        float sum = ik_dot_bf16_f32(dr, c->zx[s], IK_H) + ik_dot_bf16_f32(dr + IK_H, c->zm[s], IK_H);
+        c->low[s][r] = ik_bf16_to_f32(ik_f32_to_bf16(sum));
     }
-    for (int i = 0; i < IK_H; i++) {
-        const uint16_t *gr = gain_w + (size_t)i * IK_LOOP_RANK;
-        const uint16_t *fr = forget_w + (size_t)i * IK_LOOP_RANK;
-        float sg = 0.0f, sf = 0.0f;
-        for (int r = 0; r < IK_LOOP_RANK; r++) {
-            sg += ik_bf16_to_f32(gr[r]) * low[r];
-            sf += ik_bf16_to_f32(fr[r]) * low[r];
+}
+
+static void ik_mix_batch_gf_worker(int tid, int nt, void *v) {
+    ik_mix_batch_t *c = (ik_mix_batch_t *)v;
+    int total_g = c->count * IK_H;
+    int g0 = (total_g * tid) / nt, g1 = (total_g * (tid + 1)) / nt;
+    for (int j = g0; j < g1; j++) {
+        int s = j / IK_H;
+        int i = j % IK_H;
+        const uint16_t *gr = c->gain_w[s]   + (size_t)i * IK_LOOP_RANK;
+        const uint16_t *fr = c->forget_w[s] + (size_t)i * IK_LOOP_RANK;
+        const float *lw = c->low[s];
+#if defined(__aarch64__)
+        float32x4_t ag0 = vdupq_n_f32(0.0f), ag1 = vdupq_n_f32(0.0f);
+        float32x4_t af0 = vdupq_n_f32(0.0f), af1 = vdupq_n_f32(0.0f);
+        for (int r = 0; r < IK_LOOP_RANK; r += 8) {
+            float32x4_t l0 = vld1q_f32(lw + r);
+            float32x4_t l1 = vld1q_f32(lw + r + 4);
+            uint16x8_t gv = vld1q_u16(gr + r);
+            uint16x8_t fv = vld1q_u16(fr + r);
+            ag0 = vfmaq_f32(ag0, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(gv), 16)),  l0);
+            ag1 = vfmaq_f32(ag1, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(gv), 16)), l1);
+            af0 = vfmaq_f32(af0, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(fv), 16)),  l0);
+            af1 = vfmaq_f32(af1, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(fv), 16)), l1);
         }
+        float sg = vaddvq_f32(vaddq_f32(ag0, ag1));
+        float sf = vaddvq_f32(vaddq_f32(af0, af1));
+#else
+        float sg = ik_dot_bf16_f32(gr, lw, IK_LOOP_RANK);
+        float sf = ik_dot_bf16_f32(fr, lw, IK_LOOP_RANK);
+#endif
         float g = tanhf(sg);
         float f = tanhf(sf);
-        out[i] = (1.0f - f) * x[i] + g * msg[i];
+        c->out[s][i] = (1.0f - f) * c->x[s][i] + g * c->msg[s][i];
+    }
+}
+
+static void ik_mix_message_batch(ik_pool_t *pool, int count,
+                                 const float *const *xs, const float *const *msgs,
+                                 const uint16_t *const *downs, const uint16_t *const *gains,
+                                 const uint16_t *const *forgets, float *const *outs) {
+    ik_mix_batch_t b;
+    b.count = count;
+    for (int s = 0; s < count; s++) {
+        b.x[s] = xs[s]; b.msg[s] = msgs[s]; b.out[s] = outs[s];
+        b.down_w[s] = downs[s]; b.gain_w[s] = gains[s]; b.forget_w[s] = forgets[s];
+        ik_unit_rms(xs[s], b.zx[s], IK_H);
+        ik_unit_rms(msgs[s], b.zm[s], IK_H);
+    }
+    if (pool && pool->nt > 1) {
+        ik_pool_run(pool, ik_mix_batch_down_worker, &b);
+        ik_pool_run(pool, ik_mix_batch_gf_worker, &b);
+    } else {
+        ik_mix_batch_down_worker(0, 1, &b);
+        ik_mix_batch_gf_worker(0, 1, &b);
     }
 }
 
 static void ik_short_conv_step(const float *x, const float *w, float state[3][IK_H],
                                int C, float scale, const float *residual, float *out) {
+#if defined(__aarch64__)
+    float32x4_t vsc = vdupq_n_f32(scale);
+    int c = 0;
+    for (; c + 3 < C; c += 4) {
+        float32x4x4_t wt = vld4q_f32(w + (size_t)c * 4u);
+        float32x4_t s0 = vld1q_f32(&state[0][c]);
+        float32x4_t s1 = vld1q_f32(&state[1][c]);
+        float32x4_t s2 = vld1q_f32(&state[2][c]);
+        float32x4_t xc = vld1q_f32(x + c);
+        float32x4_t cv = vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(wt.val[0], s0), wt.val[1], s1), wt.val[2], s2), wt.val[3], xc);
+        float32x4_t o = vmulq_f32(vaddq_f32(cv, xc), vsc);
+        if (residual) o = vaddq_f32(vld1q_f32(residual + c), o);
+        vst1q_f32(out + c, o);
+        vst1q_f32(&state[0][c], s1);
+        vst1q_f32(&state[1][c], s2);
+        vst1q_f32(&state[2][c], xc);
+    }
+    for (; c < C; c++) {
+        const float *wc = w + (size_t)c * 4u;
+        float xc = x[c];
+        float cv = wc[0] * state[0][c] + wc[1] * state[1][c] + wc[2] * state[2][c] + wc[3] * xc;
+        float o = (cv + xc) * scale;
+        out[c] = residual ? (residual[c] + o) : o;
+        state[0][c] = state[1][c]; state[1][c] = state[2][c]; state[2][c] = xc;
+    }
+#else
     for (int c = 0; c < C; c++) {
         const float *wc = w + (size_t)c * 4u;
         float xc = x[c];
         float cv = wc[0] * state[0][c] + wc[1] * state[1][c] + wc[2] * state[2][c] + wc[3] * xc;
         float o = (cv + xc) * scale;
         out[c] = residual ? (residual[c] + o) : o;
-        state[0][c] = state[1][c];
-        state[1][c] = state[2][c];
-        state[2][c] = xc;
+        state[0][c] = state[1][c]; state[1][c] = state[2][c]; state[2][c] = xc;
     }
+#endif
 }
 
 static void ik_short_conv_kv_step(const float *x, const float *w, float state[3][IK_DKV], float *out) {
     const float scale = 1.0f / sqrtf(5.0f);
+#if defined(__aarch64__)
+    float32x4_t vsc = vdupq_n_f32(scale);
+    for (int c = 0; c < IK_DKV; c += 4) {
+        float32x4x4_t wt = vld4q_f32(w + (size_t)c * 4u);
+        float32x4_t s0 = vld1q_f32(&state[0][c]);
+        float32x4_t s1 = vld1q_f32(&state[1][c]);
+        float32x4_t s2 = vld1q_f32(&state[2][c]);
+        float32x4_t xc = vld1q_f32(x + c);
+        float32x4_t cv = vfmaq_f32(vfmaq_f32(vfmaq_f32(vmulq_f32(wt.val[0], s0), wt.val[1], s1), wt.val[2], s2), wt.val[3], xc);
+        vst1q_f32(out + c, vmulq_f32(vaddq_f32(cv, xc), vsc));
+        vst1q_f32(&state[0][c], s1);
+        vst1q_f32(&state[1][c], s2);
+        vst1q_f32(&state[2][c], xc);
+    }
+#else
     for (int c = 0; c < IK_DKV; c++) {
         const float *wc = w + (size_t)c * 4u;
         float xc = x[c];
         float cv = wc[0] * state[0][c] + wc[1] * state[1][c] + wc[2] * state[2][c] + wc[3] * xc;
         out[c] = (cv + xc) * scale;
-        state[0][c] = state[1][c];
-        state[1][c] = state[2][c];
-        state[2][c] = xc;
+        state[0][c] = state[1][c]; state[1][c] = state[2][c]; state[2][c] = xc;
     }
+#endif
 }
 
 static void ik_dyn_conv_kv_step(const float *x, const float *dyn, const float *static_w,
@@ -957,7 +1518,7 @@ static void ik_gemv1(ik_model_t *m, const ik_q4_t *mat, const float *x, const ik
     ik_gemv_q4_cpu(&m->pool, mat, x, xq, y);
 }
 
-/* ---------------- Expert Cache & Parallel MoE ---------------- */
+/* ---------------- Expert Cache, Dedicated 4-Thread O_DIRECT I/O Pool & Cooperative MoE ---------------- */
 static int ik_ec_init(ik_ec_t *ec, const char *path, int cache_mb) {
     memset(ec, 0, sizeof(*ec));
     ec->fd_normal = open(path, O_RDONLY);
@@ -971,110 +1532,355 @@ static int ik_ec_init(ik_ec_t *ec, const char *path, int cache_mb) {
     ec->key_to_slot = (int32_t *)malloc((size_t)total_keys * sizeof(int32_t));
     for (int i = 0; i < total_keys; i++) ec->key_to_slot[i] = -1;
     ec->key_freq = (uint8_t *)calloc((size_t)total_keys, 1);
+    ec->key_hits = (uint32_t *)calloc((size_t)total_keys, sizeof(uint32_t));
 
     size_t budget = (size_t)cache_mb * 1024ULL * 1024ULL;
     ec->n_slots = (int)(budget / IK_EXP_STRIDE);
     if (ec->n_slots > total_keys) ec->n_slots = total_keys;
+
+    size_t total_bufs = (size_t)ec->n_slots + (size_t)IK_SPEC_MAX + (size_t)IK_TOP_K;
+    if (posix_memalign((void **)&ec->arena, 4096, total_bufs * IK_EXP_STRIDE) != 0) {
+        ec->n_slots = 0;
+        total_bufs = (size_t)IK_SPEC_MAX + (size_t)IK_TOP_K;
+        if (posix_memalign((void **)&ec->arena, 4096, total_bufs * IK_EXP_STRIDE) != 0) return -2;
+    }
     if (ec->n_slots > 0) {
-        if (posix_memalign((void **)&ec->pool_mem, 4096, (size_t)ec->n_slots * IK_EXP_STRIDE) != 0) {
-            ec->n_slots = 0;
-        } else {
-            ec->slot_key = (int32_t *)malloc((size_t)ec->n_slots * sizeof(int32_t));
-            ec->slot_lru = (uint64_t *)calloc((size_t)ec->n_slots, sizeof(uint64_t));
-            for (int s = 0; s < ec->n_slots; s++) ec->slot_key[s] = -1;
+        ec->slot_ptrs = (uint8_t **)malloc((size_t)ec->n_slots * sizeof(uint8_t *));
+        ec->slot_key  = (int32_t *)malloc((size_t)ec->n_slots * sizeof(int32_t));
+        ec->slot_lru  = (uint64_t *)calloc((size_t)ec->n_slots, sizeof(uint64_t));
+        for (int s = 0; s < ec->n_slots; s++) {
+            ec->slot_ptrs[s] = ec->arena + (size_t)s * IK_EXP_STRIDE;
+            ec->slot_key[s] = -1;
         }
     }
-    for (int i = 0; i < IK_TOP_K; i++) {
-        if (posix_memalign((void **)&ec->miss_bufs[i], 4096, IK_EXP_STRIDE) != 0) return -2;
+    for (int i = 0; i < IK_SPEC_MAX; i++) {
+        ec->spec_ptrs[i] = ec->arena + (size_t)(ec->n_slots + i) * IK_EXP_STRIDE;
     }
-    fprintf(stderr, "[IK-EC] Expert cache: %d/%d slots (%.0f MiB, %.1f%% of model, O_DIRECT=%d)\n",
+    for (int i = 0; i < IK_TOP_K; i++) {
+        ec->miss_bufs[i] = ec->arena + (size_t)(ec->n_slots + IK_SPEC_MAX + i) * IK_EXP_STRIDE;
+    }
+    fprintf(stderr, "[IK-EC] Expert cache: %d/%d slots (%.0f MiB, %.1f%% of model, O_DIRECT=%d, 3-slice zero-copy spec=%d)\n",
             ec->n_slots, total_keys, (double)ec->n_slots * IK_EXP_STRIDE / (1024.0 * 1024.0),
-            100.0 * ec->n_slots / total_keys, ec->fd_direct >= 0);
+            100.0 * ec->n_slots / total_keys, ec->fd_direct >= 0, IK_SPEC_MAX);
     return 0;
 }
 
-static void ik_ec_pread(const ik_ec_t *ec, int key, uint8_t *dst) {
+static void ik_ec_pread_slice(const ik_ec_t *ec, int key, int sl, uint8_t *dst_base) {
     int fd = (ec->fd_direct >= 0) ? ec->fd_direct : ec->fd_normal;
-    off_t off = (off_t)key * (off_t)IK_EXP_STRIDE;
+    size_t soff = IK_SLICE_OFF[sl];
+    size_t slen = IK_SLICE_LEN[sl];
+    off_t off = (off_t)key * (off_t)IK_EXP_STRIDE + (off_t)soff;
+    uint8_t *dst = dst_base + soff;
     size_t done = 0;
-    while (done < IK_EXP_STRIDE) {
-        ssize_t r = pread(fd, dst + done, IK_EXP_STRIDE - done, off + (off_t)done);
+    while (done < slen) {
+        ssize_t r = pread(fd, dst + done, slen - done, off + (off_t)done);
         if (r <= 0) {
             if (ec->fd_normal >= 0 && fd != ec->fd_normal) {
                 done = 0;
-                while (done < IK_EXP_STRIDE) {
-                    ssize_t r2 = pread(ec->fd_normal, dst + done, IK_EXP_STRIDE - done, off + (off_t)done);
-                    if (r2 <= 0) { fprintf(stderr, "FATAL: ik_ec_pread errno=%d\n", errno); exit(1); }
+                while (done < slen) {
+                    ssize_t r2 = pread(ec->fd_normal, dst + done, slen - done, off + (off_t)done);
+                    if (r2 <= 0) { fprintf(stderr, "FATAL: ik_ec_pread_slice errno=%d\n", errno); exit(1); }
                     done += (size_t)r2;
                 }
                 return;
             }
-            fprintf(stderr, "FATAL: ik_ec_pread errno=%d\n", errno);
+            fprintf(stderr, "FATAL: ik_ec_pread_slice errno=%d\n", errno);
             exit(1);
         }
         done += (size_t)r;
     }
 }
 
-typedef struct {
-    ik_ec_t *ec;
-    int      keys[IK_TOP_K];
-    uint8_t *dsts[IK_TOP_K];
-    int      n_miss;
-    atomic_int next;
-} ik_miss_io_t;
-
-static void ik_miss_io_worker(int tid, int nt, void *v) {
-    (void)nt;
-    if (tid >= 4) return;
-    ik_miss_io_t *io = (ik_miss_io_t *)v;
+static inline int ik_io_pop_task(ik_io_coord_t *c) {
+    int cur = atomic_load_explicit(&c->next_task, memory_order_acquire);
     for (;;) {
-        int i = atomic_fetch_add(&io->next, 1);
-        if (i >= io->n_miss) break;
-        ik_ec_pread(io->ec, io->keys[i], io->dsts[i]);
+        int nt = atomic_load_explicit(&c->n_tasks, memory_order_acquire);
+        if (cur >= nt) return -1;
+        if (atomic_compare_exchange_weak_explicit(
+                &c->next_task, &cur, cur + 1,
+                memory_order_acq_rel, memory_order_acquire)) {
+            return cur;
+        }
     }
 }
 
-typedef struct {
-    const uint8_t *ptrs[IK_TOP_K];
-    float          ws[IK_TOP_K];
-    const float   *x;
-    const ik_xq_t *xq;
-    float          outs[IK_TOP_K][IK_H];
-} ik_moe_comp_t;
-
-static void ik_moe_comp_worker(int tid, int nt, void *v) {
-    ik_moe_comp_t *c = (ik_moe_comp_t *)v;
-    for (int k = tid; k < IK_TOP_K; k += nt) {
-        const uint8_t *ep = c->ptrs[k];
-        ik_q4_t mg = { (const uint32_t *)ep, (const uint16_t *)(ep + IK_EXP_PROJ_W),
-                       (const uint16_t *)(ep + IK_EXP_PROJ_W + IK_EXP_PROJ_S), IK_INTER, IK_H, 0 };
-        const uint8_t *eu = ep + IK_EXP_ONE;
-        ik_q4_t mu = { (const uint32_t *)eu, (const uint16_t *)(eu + IK_EXP_PROJ_W),
-                       (const uint16_t *)(eu + IK_EXP_PROJ_W + IK_EXP_PROJ_S), IK_INTER, IK_H, 0 };
-        const uint8_t *ed = ep + 2u * IK_EXP_ONE;
-        ik_q4_t md = { (const uint32_t *)ed, (const uint16_t *)(ed + IK_EXP_PROJ_W),
-                       (const uint16_t *)(ed + IK_EXP_PROJ_W + IK_EXP_PROJ_S), IK_H, IK_INTER, 0 };
-        float fg[IK_INTER], fu[IK_INTER];
-        ik_gemv_q4_cpu(NULL, &mg, c->x, c->xq, fg);
-        ik_gemv_q4_cpu(NULL, &mu, c->x, c->xq, fu);
-        for (int i = 0; i < IK_INTER; i++) {
-            float g = fg[i], u = fu[i];
-            float sg = tanhf(g * (1.0f / IK_GCAP)) * IK_GCAP * ik_sigmoid(g);
-            float su = tanhf(u * (1.0f / IK_UCAP)) * IK_UCAP;
-            fg[i] = sg * su;
-        }
-        ik_gemv_q4_cpu(NULL, &md, fg, NULL, c->outs[k]);
+static inline void ik_coord_signal(ik_io_coord_t *c) {
+    atomic_fetch_add_explicit(&c->wake_seq, 1u, memory_order_seq_cst);
+    if (atomic_load_explicit(&c->waiters, memory_order_seq_cst) > 0u) {
+        ik_futex_wake_all(&c->wake_seq);
     }
+}
+
+static void *ik_iopool_worker(void *arg) {
+    ik_ioarg_t *a = (ik_ioarg_t *)arg;
+    ik_iopool_t *ip = a->ip;
+    int wid = a->wid;
+    pthread_mutex_lock(&ip->mu);
+    for (;;) {
+        while (!ip->stop && ip->worker_done_gen[wid] == ip->kick_gen) {
+            pthread_cond_wait(&ip->cv_work, &ip->mu);
+        }
+        if (ip->stop) {
+            pthread_mutex_unlock(&ip->mu);
+            return NULL;
+        }
+        uint64_t g = ip->kick_gen;
+        ik_io_coord_t *c = ip->coord;
+        pthread_mutex_unlock(&ip->mu);
+
+        if (c) {
+            for (;;) {
+                int tidx = ik_io_pop_task(c);
+                if (tidx < 0) break;
+                int item = c->task_item[tidx];
+                int sl   = c->task_slice[tidx];
+                ik_io_item_t *it = &c->items[item];
+                if (!atomic_load_explicit(&it->needed, memory_order_acquire)) continue;
+                ik_ec_pread_slice(c->ec, it->key, sl, it->dst);
+                atomic_fetch_or_explicit(&it->slice_mask, 1u << sl, memory_order_release);
+                ik_coord_signal(c);
+            }
+        }
+
+        pthread_mutex_lock(&ip->mu);
+        ip->worker_done_gen[wid] = g;
+        if (g == ip->kick_gen) {
+            int all_done = 1;
+            for (int w = 0; w < IK_IO_THREADS; w++) {
+                if (ip->worker_done_gen[w] < ip->kick_gen) { all_done = 0; break; }
+            }
+            if (all_done) pthread_cond_broadcast(&ip->cv_idle);
+        }
+    }
+}
+
+static void ik_iopool_init(ik_iopool_t *ip) {
+    memset(ip, 0, sizeof(*ip));
+    pthread_mutex_init(&ip->mu, NULL);
+    pthread_cond_init(&ip->cv_work, NULL);
+    pthread_cond_init(&ip->cv_idle, NULL);
+    ip->inited = 1;
+    for (int w = 0; w < IK_IO_THREADS; w++) {
+        ip->args[w].ip = ip;
+        ip->args[w].wid = w;
+        pthread_create(&ip->th[w], NULL, ik_iopool_worker, &ip->args[w]);
+    }
+}
+
+static void ik_iopool_kick(ik_iopool_t *ip, ik_io_coord_t *coord) {
+    pthread_mutex_lock(&ip->mu);
+    ip->coord = coord;
+    ip->kick_gen++;
+    pthread_cond_broadcast(&ip->cv_work);
+    pthread_mutex_unlock(&ip->mu);
+}
+
+static void ik_iopool_wait(ik_iopool_t *ip) {
+    if (!ip || !ip->inited) return;
+    pthread_mutex_lock(&ip->mu);
+    for (;;) {
+        int all_done = 1;
+        for (int w = 0; w < IK_IO_THREADS; w++) {
+            if (ip->worker_done_gen[w] < ip->kick_gen) { all_done = 0; break; }
+        }
+        if (all_done) break;
+        pthread_cond_wait(&ip->cv_idle, &ip->mu);
+    }
+    pthread_mutex_unlock(&ip->mu);
+}
+
+static void ik_iopool_destroy(ik_iopool_t *ip) {
+    if (!ip || !ip->inited) return;
+    ik_iopool_wait(ip);
+    pthread_mutex_lock(&ip->mu);
+    ip->stop = 1;
+    pthread_cond_broadcast(&ip->cv_work);
+    pthread_mutex_unlock(&ip->mu);
+    for (int w = 0; w < IK_IO_THREADS; w++) pthread_join(ip->th[w], NULL);
+    pthread_cond_destroy(&ip->cv_idle);
+    pthread_cond_destroy(&ip->cv_work);
+    pthread_mutex_destroy(&ip->mu);
+    ip->inited = 0;
+}
+
+/* Cooperative 8-Core Row-Sliced MoE Worker:
+ * Overlaps HIT compute + piece-wise MISS compute (GU starts as soon as slices 0+1 land,
+ * DOWN starts across all 8 cores as soon as slice 2 lands -> ~0.04 ms post-I/O tail!) */
+static void ik_moe_coop_worker(int tid, int nt, void *v) {
+    (void)nt;
+    ik_moe_coop_t *c = (ik_moe_coop_t *)v;
+    const int total_dn = IK_TOP_K * IK_DN_TILES;
+    const int gu_rows = IK_INTER / IK_GU_TILES; /* 144 */
+    const int dn_rows = IK_H / IK_DN_TILES;     /* 288 */
+    int start_k = tid & (IK_TOP_K - 1);
+
+    for (;;) {
+        uint32_t seq = atomic_load_explicit(&c->coord->wake_seq, memory_order_acquire);
+        if (atomic_load_explicit(&c->dn_done_total, memory_order_acquire) >= total_dn) break;
+        int did_work = 0;
+
+        /* Priority 1: ready GATE+UP tiles (so any newly arrived miss finishes GU+quant before Slice 2 lands!) */
+        for (int step = 0; step < IK_TOP_K; step++) {
+            int k = (start_k + step) & (IK_TOP_K - 1);
+            if (atomic_load_explicit(&c->gu_next[k], memory_order_relaxed) >= IK_GU_TILES) continue;
+            int idx = c->item_idx[k];
+            if (idx >= 0) {
+                uint32_t msk = atomic_load_explicit(&c->coord->items[idx].slice_mask, memory_order_acquire);
+                if ((msk & 3u) != 3u) continue;
+            }
+            int tile = atomic_fetch_add_explicit(&c->gu_next[k], 1, memory_order_acq_rel);
+            if (tile >= IK_GU_TILES) continue;
+
+            const uint8_t *ep = c->ptrs[k];
+            const uint8_t *eu = ep + IK_EXP_ONE;
+            ik_q4_t mg = { (const uint32_t *)ep, (const uint16_t *)(ep + IK_EXP_PROJ_W),
+                           (const uint16_t *)(ep + IK_EXP_PROJ_W + IK_EXP_PROJ_S), IK_INTER, IK_H, 0 };
+            ik_q4_t mu = { (const uint32_t *)eu, (const uint16_t *)(eu + IK_EXP_PROJ_W),
+                           (const uint16_t *)(eu + IK_EXP_PROJ_W + IK_EXP_PROJ_S), IK_INTER, IK_H, 0 };
+            int r0 = tile * gu_rows;
+            ik_gemv_q4_gu_swiglu_rows(&mg, &mu, c->x, c->xq, c->fg[k], r0, r0 + gu_rows);
+            if (atomic_fetch_add_explicit(&c->gu_done[k], 1, memory_order_acq_rel) == IK_GU_TILES - 1) {
+#if defined(IK_HAS_ARM_DOT)
+                ik_quant_x(c->fg[k], IK_INTER, &c->xq_mid[k]);
+#endif
+                atomic_store_explicit(&c->gu_ready[k], 1, memory_order_release);
+                ik_coord_signal(c->coord);
+            }
+            did_work = 1;
+            break;
+        }
+        if (did_work) continue;
+
+        /* Priority 2: ready DOWN tiles */
+        for (int step = 0; step < IK_TOP_K; step++) {
+            int k = (start_k + step) & (IK_TOP_K - 1);
+            if (!atomic_load_explicit(&c->gu_ready[k], memory_order_acquire)) continue;
+            if (atomic_load_explicit(&c->dn_next[k], memory_order_relaxed) >= IK_DN_TILES) continue;
+            int idx = c->item_idx[k];
+            if (idx >= 0) {
+                uint32_t msk = atomic_load_explicit(&c->coord->items[idx].slice_mask, memory_order_acquire);
+                if ((msk & 4u) == 0u) continue;
+            }
+            int tile = atomic_fetch_add_explicit(&c->dn_next[k], 1, memory_order_acq_rel);
+            if (tile >= IK_DN_TILES) continue;
+
+            const uint8_t *ed = c->ptrs[k] + 2u * IK_EXP_ONE;
+            ik_q4_t md = { (const uint32_t *)ed, (const uint16_t *)(ed + IK_EXP_PROJ_W),
+                           (const uint16_t *)(ed + IK_EXP_PROJ_W + IK_EXP_PROJ_S), IK_H, IK_INTER, 0 };
+            int r0 = tile * dn_rows;
+            ik_gemv_q4_rows(&md, c->fg[k], &c->xq_mid[k], c->outs[k], r0, r0 + dn_rows);
+            if (atomic_fetch_add_explicit(&c->dn_done_total, 1, memory_order_release) == total_dn - 1) {
+                ik_coord_signal(c->coord);
+            }
+            did_work = 1;
+            break;
+        }
+        if (!did_work) {
+            /* Brief ~0.5 us spin, then guarded private futex sleep (zero syscalls when CPU busy!) */
+            int woke = 0;
+            for (int sp = 0; sp < 512; sp++) {
+                if (atomic_load_explicit(&c->coord->wake_seq, memory_order_acquire) != seq ||
+                    atomic_load_explicit(&c->dn_done_total, memory_order_acquire) >= total_dn) {
+                    woke = 1;
+                    break;
+                }
+                ik_cpu_relax();
+            }
+            if (!woke) {
+                atomic_fetch_add_explicit(&c->coord->waiters, 1u, memory_order_seq_cst);
+                if (atomic_load_explicit(&c->coord->wake_seq, memory_order_seq_cst) == seq &&
+                    atomic_load_explicit(&c->dn_done_total, memory_order_acquire) < total_dn) {
+                    ik_futex_wait(&c->coord->wake_seq, seq);
+                }
+                atomic_fetch_sub_explicit(&c->coord->waiters, 1u, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+/* Speculative pre-Attention cold-expert prefetch (proxy_mix router: 76-83% precision!) */
+static void ik_spec_launch(ik_model_t *m, int l, const float *pr_in) {
+    double tw0 = ik_now_s();
+    ik_iopool_wait(&m->iopool);
+    m->t_spec_wait_s += ik_now_s() - tw0;
+    ik_io_coord_t *coord = &m->io_coord;
+    coord->ec = &m->ec;
+    coord->n_spec = 0;
+    coord->n_items = 0;
+    atomic_store_explicit(&coord->n_tasks, 0, memory_order_relaxed);
+    atomic_store_explicit(&coord->next_task, 0, memory_order_relaxed);
+
+    int max_spec = m->spec_k;
+    if (max_spec <= 0 || m->ec.n_slots >= IK_LAYERS * IK_N_EXPERTS) return;
+    if (max_spec > IK_SPEC_MAX) max_spec = IK_SPEC_MAX;
+
+    const ik_layer_t *lw = &m->layers[l];
+    float logits[IK_N_EXPERTS], keys_v[IK_N_EXPERTS];
+    ik_gemv_bf16_mt(&m->pool, lw->router_w, IK_N_EXPERTS, IK_H, pr_in, logits);
+    for (int e = 0; e < IK_N_EXPERTS; e++) keys_v[e] = ik_sigmoid(logits[e]) + lw->router_b[e];
+
+    int n_spec = 0;
+    int nt = 0;
+    for (int k = 0; k < IK_TOP_K && n_spec < max_spec; k++) {
+        int best = 0;
+        float bv = -1e30f;
+        for (int e = 0; e < IK_N_EXPERTS; e++) {
+            if (keys_v[e] > bv) { bv = keys_v[e]; best = e; }
+        }
+        keys_v[best] = -1e30f;
+        int key = l * IK_N_EXPERTS + best;
+        if (m->ec.key_to_slot[key] < 0) {
+            ik_io_item_t *it = &coord->items[n_spec];
+            it->key = key;
+            it->dst = m->ec.spec_ptrs[n_spec];
+            atomic_store_explicit(&it->needed, 1, memory_order_relaxed);
+            atomic_store_explicit(&it->slice_mask, 0u, memory_order_relaxed);
+            for (int sl = 0; sl < IK_SLICES; sl++) {
+                coord->task_item[nt] = n_spec;
+                coord->task_slice[nt] = sl;
+                nt++;
+            }
+            n_spec++;
+        }
+    }
+    if (n_spec > 0) {
+        coord->n_spec = n_spec;
+        coord->n_items = n_spec;
+        m->ec.spec_launched += (uint64_t)n_spec;
+        atomic_store_explicit(&coord->n_tasks, nt, memory_order_release);
+        ik_iopool_kick(&m->iopool, coord);
+    }
+}
+
+static int ik_ec_pick_victim(ik_ec_t *ec, int key, const int *pin_slots, int n_pin) {
+    if (ec->n_slots <= 0) return -1;
+    int victim = -1;
+    int best_f = 999;
+    uint64_t best_lru = UINT64_MAX;
+    for (int s = 0; s < ec->n_slots; s++) {
+        int is_p = 0;
+        for (int p = 0; p < n_pin; p++) if (pin_slots[p] == s) { is_p = 1; break; }
+        if (is_p) continue;
+        int sk = ec->slot_key[s];
+        if (sk < 0) { victim = s; best_f = 0; break; }
+        int f = ec->key_freq[sk];
+        if (f < best_f || (f == best_f && ec->slot_lru[s] < best_lru)) {
+            best_f = f; best_lru = ec->slot_lru[s]; victim = s;
+        }
+    }
+    if (victim >= 0 && (ec->slot_key[victim] < 0 || ec->key_freq[key] >= best_f)) return victim;
+    return -1;
 }
 
 static void ik_run_moe(ik_model_t *m, int l, const float *x, float *out) {
     const ik_layer_t *lw = &m->layers[l];
     ik_ec_t *ec = &m->ec;
+    ik_io_coord_t *coord = &m->io_coord;
 
-    /* 1. Router: sigmoid scores, top-8 by (score + bias), renorm unbiased scores * 8.0 */
+    /* 1. Parallel NEON BF16 Router: sigmoid scores, top-8 by (score + bias), renorm * 8.0 */
+    double t_moe0 = ik_now_s();
     float logits[IK_N_EXPERTS], scores[IK_N_EXPERTS], keys_v[IK_N_EXPERTS];
-    ik_gemv_bf16(lw->router_w, IK_N_EXPERTS, IK_H, x, logits);
+    ik_gemv_bf16_mt(&m->pool, lw->router_w, IK_N_EXPERTS, IK_H, x, logits);
     for (int e = 0; e < IK_N_EXPERTS; e++) {
         scores[e] = ik_sigmoid(logits[e]);
         keys_v[e] = scores[e] + lw->router_b[e];
@@ -1096,102 +1902,174 @@ static void ik_run_moe(ik_model_t *m, int l, const float *x, float *out) {
     float norm = IK_ROUTE_SCALE / (wsum + 1e-20f);
     for (int k = 0; k < IK_TOP_K; k++) ws[k] *= norm;
 
-    /* 2. Lookup + W-TinyLFU with Loop-Core 3x priority */
+    /* 2. Lookup + W-TinyLFU with Periodic Aging Decay + Zero-Copy Speculative Matching */
     ec->clock++;
+    ec->accesses += IK_TOP_K;
+    if ((ec->accesses & 4095u) == 0u) {
+        int total_keys = IK_LAYERS * IK_N_EXPERTS;
+        for (int i = 0; i < total_keys; i++) ec->key_freq[i] >>= 1;
+    }
+
     const uint8_t *ptrs[IK_TOP_K];
-    int miss_k[IK_TOP_K], miss_slot[IK_TOP_K], n_miss = 0;
-    uint8_t pinned[IK_TOP_K];
+    int item_idx[IK_TOP_K];
+    int miss_k[IK_TOP_K], n_miss = 0;
+    int pin_slots[IK_TOP_K * 2];
     int n_pin = 0;
-    int pin_slots[IK_TOP_K];
+    int spec_used[IK_SPEC_MAX];
+    for (int s = 0; s < IK_SPEC_MAX; s++) spec_used[s] = 0;
+
     for (int k = 0; k < IK_TOP_K; k++) {
         int key = l * IK_N_EXPERTS + eids[k];
-        /* Give looped core layers (6..17) +2 frequency boost because they run 3x per token! */
         uint32_t inc = lw->is_core ? 2u : 1u;
         uint32_t nf = (uint32_t)ec->key_freq[key] + inc;
         ec->key_freq[key] = (nf > 255u) ? 255u : (uint8_t)nf;
+        if (ec->key_hits) ec->key_hits[key] += inc;
         int sl = ec->key_to_slot[key];
         if (sl >= 0) {
             ec->hits++;
             ec->slot_lru[sl] = ec->clock;
-            ptrs[k] = ec->pool_mem + (size_t)sl * IK_EXP_STRIDE;
+            ptrs[k] = ec->slot_ptrs[sl];
+            item_idx[k] = -1;
             pin_slots[n_pin++] = sl;
         } else {
             ec->misses++;
-            miss_k[n_miss] = k;
-            miss_slot[n_miss] = -1;
-            n_miss++;
-        }
-    }
-    (void)pinned;
-
-    if (n_miss > 0) {
-        double ti0 = ik_now_s();
-        ik_miss_io_t io;
-        io.ec = ec; io.n_miss = n_miss; atomic_init(&io.next, 0);
-        for (int i = 0; i < n_miss; i++) {
-            int k = miss_k[i];
-            int key = l * IK_N_EXPERTS + eids[k];
-            int victim = -1;
-            if (ec->n_slots > 0) {
-                int best_f = 999; uint64_t best_lru = UINT64_MAX;
-                for (int s = 0; s < ec->n_slots; s++) {
-                    int is_p = 0;
-                    for (int p = 0; p < n_pin; p++) if (pin_slots[p] == s) { is_p = 1; break; }
-                    if (is_p) continue;
-                    int sk = ec->slot_key[s];
-                    if (sk < 0) { victim = s; best_f = 0; break; }
-                    int f = ec->key_freq[sk];
-                    if (f < best_f || (f == best_f && ec->slot_lru[s] < best_lru)) {
-                        best_f = f; best_lru = ec->slot_lru[s]; victim = s;
-                    }
-                }
-                if (victim >= 0 && (ec->slot_key[victim] < 0 || ec->key_freq[key] >= best_f)) {
+            item_idx[k] = -1;
+            /* Check if speculative prefetch already launched this cold key! */
+            int matched = -1;
+            for (int s = 0; s < coord->n_spec; s++) {
+                if (coord->items[s].key == key) { matched = s; break; }
+            }
+            if (matched >= 0) {
+                spec_used[matched] = 1;
+                ec->spec_hits++;
+                uint32_t msk = atomic_load_explicit(&coord->items[matched].slice_mask, memory_order_acquire);
+                ec->spec_slices_ready += (uint64_t)(((msk & 1u) != 0u) + ((msk & 2u) != 0u) + ((msk & 4u) != 0u));
+                ptrs[k] = coord->items[matched].dst;
+                item_idx[k] = matched;
+                /* Zero-copy O(1) pointer-swap promotion into cache! */
+                int victim = ik_ec_pick_victim(ec, key, pin_slots, n_pin);
+                if (victim >= 0) {
                     int old = ec->slot_key[victim];
                     if (old >= 0) ec->key_to_slot[old] = -1;
+                    uint8_t *old_buf = ec->slot_ptrs[victim];
+                    ec->slot_ptrs[victim] = ec->spec_ptrs[matched];
+                    ec->spec_ptrs[matched] = old_buf;
                     ec->slot_key[victim] = key;
                     ec->slot_lru[victim] = ec->clock;
                     ec->key_to_slot[key] = victim;
                     pin_slots[n_pin++] = victim;
-                    miss_slot[i] = victim;
                 }
+            } else {
+                miss_k[n_miss++] = k;
             }
-            uint8_t *dst = (miss_slot[i] >= 0)
-                         ? (ec->pool_mem + (size_t)miss_slot[i] * IK_EXP_STRIDE)
-                         : ec->miss_bufs[i];
-            io.keys[i] = key;
-            io.dsts[i] = dst;
-            ptrs[k] = dst;
         }
-        ik_pool_run(&m->pool, ik_miss_io_worker, &io);
-        double dt = ik_now_s() - ti0;
-        ec->io_s += dt;
-        m->t_moe_io_s += dt;
     }
 
-    double tc0 = ik_now_s();
+    /* Cancel any unmatched speculative prefetch items immediately */
+    for (int s = 0; s < coord->n_spec; s++) {
+        if (!spec_used[s]) {
+            atomic_store_explicit(&coord->items[s].needed, 0, memory_order_release);
+        }
+    }
+
+    /* Queue unpredicted demand misses onto dedicated 4-thread ik_iopool (non-blocking!) */
+    if (n_miss > 0) {
+        int cur_items = coord->n_items;
+        int cur_tasks = atomic_load_explicit(&coord->n_tasks, memory_order_relaxed);
+        int mb_i = 0;
+        for (int i = 0; i < n_miss; i++) {
+            int k = miss_k[i];
+            int key = l * IK_N_EXPERTS + eids[k];
+            int victim = ik_ec_pick_victim(ec, key, pin_slots, n_pin);
+            uint8_t *dst;
+            if (victim >= 0) {
+                int old = ec->slot_key[victim];
+                if (old >= 0) ec->key_to_slot[old] = -1;
+                ec->slot_key[victim] = key;
+                ec->slot_lru[victim] = ec->clock;
+                ec->key_to_slot[key] = victim;
+                pin_slots[n_pin++] = victim;
+                dst = ec->slot_ptrs[victim];
+            } else {
+                dst = ec->miss_bufs[mb_i++];
+            }
+            int idx = cur_items++;
+            ik_io_item_t *it = &coord->items[idx];
+            it->key = key;
+            it->dst = dst;
+            atomic_store_explicit(&it->needed, 1, memory_order_relaxed);
+            atomic_store_explicit(&it->slice_mask, 0u, memory_order_relaxed);
+            for (int sl = 0; sl < IK_SLICES; sl++) {
+                coord->task_item[cur_tasks] = idx;
+                coord->task_slice[cur_tasks] = sl;
+                cur_tasks++;
+            }
+            ptrs[k] = dst;
+            item_idx[k] = idx;
+        }
+        coord->n_items = cur_items;
+        atomic_store_explicit(&coord->n_tasks, cur_tasks, memory_order_release);
+        ik_iopool_kick(&m->iopool, coord);
+    }
+
+    /* 3. Immediately dispatch 8-core cooperative CPU/IO-overlapped MoE compute! */
     ik_xq_t xq;
+#if defined(IK_HAS_ARM_DOT)
     ik_quant_x(x, IK_H, &xq);
-    ik_moe_comp_t mc;
-    for (int k = 0; k < IK_TOP_K; k++) { mc.ptrs[k] = ptrs[k]; mc.ws[k] = ws[k]; }
-    mc.x = x; mc.xq = &xq;
-    ik_pool_run(&m->pool, ik_moe_comp_worker, &mc);
+#endif
+    ik_moe_coop_t *mc = m->moe_ws;
+    mc->coord = coord;
+    mc->x = x;
+    mc->xq = &xq;
+    atomic_store_explicit(&mc->dn_done_total, 0, memory_order_relaxed);
+    for (int k = 0; k < IK_TOP_K; k++) {
+        mc->ptrs[k] = ptrs[k];
+        mc->item_idx[k] = item_idx[k];
+        atomic_store_explicit(&mc->gu_next[k], 0, memory_order_relaxed);
+        atomic_store_explicit(&mc->gu_done[k], 0, memory_order_relaxed);
+        atomic_store_explicit(&mc->gu_ready[k], 0, memory_order_relaxed);
+        atomic_store_explicit(&mc->dn_next[k], 0, memory_order_relaxed);
+    }
+    ik_pool_run(&m->pool, ik_moe_coop_worker, mc);
+
+    /* NEON weighted sum of 8 expert outputs */
+#if defined(__aarch64__)
+    {
+        float32x4_t vw0 = vdupq_n_f32(ws[0]);
+        for (int i = 0; i < IK_H; i += 8) {
+            vst1q_f32(out + i + 0, vmulq_f32(vld1q_f32(mc->outs[0] + i + 0), vw0));
+            vst1q_f32(out + i + 4, vmulq_f32(vld1q_f32(mc->outs[0] + i + 4), vw0));
+        }
+        for (int k = 1; k < IK_TOP_K; k++) {
+            float32x4_t vwk = vdupq_n_f32(ws[k]);
+            for (int i = 0; i < IK_H; i += 8) {
+                vst1q_f32(out + i + 0, vfmaq_f32(vld1q_f32(out + i + 0), vld1q_f32(mc->outs[k] + i + 0), vwk));
+                vst1q_f32(out + i + 4, vfmaq_f32(vld1q_f32(out + i + 4), vld1q_f32(mc->outs[k] + i + 4), vwk));
+            }
+        }
+    }
+#else
     memset(out, 0, IK_H * sizeof(float));
     for (int k = 0; k < IK_TOP_K; k++) {
         float wk = ws[k];
-        for (int i = 0; i < IK_H; i++) out[i] += wk * mc.outs[k][i];
+        for (int i = 0; i < IK_H; i++) out[i] += wk * mc->outs[k][i];
     }
-    m->t_moe_comp_s += ik_now_s() - tc0;
+#endif
+    double dt_moe = ik_now_s() - t_moe0;
+    if (n_miss > 0 || coord->n_spec > 0) m->t_moe_io_s += dt_moe;
+    else m->t_moe_comp_s += dt_moe;
 }
 
-/* ---------------- Attention (Banded Relative Bias + Sink + SWA-1024/Global) ---------------- */
+/* ---------------- Attention (Bounded Parallel Rel-Bias + NEON BF16 + Sink + SWA-1024/Global) ---------------- */
 typedef struct {
-    const float *q;     /* [24, 128] */
-    const float *rel;   /* [24, 1024] */
-    const float *sink;  /* [24] */
-    const float *gate;  /* [24, 128] */
+    const float *q;        /* [24, 128] */
+    const float *r_vec;    /* [24, 16] */
+    const float *rel_proj; /* [16, 1024] */
+    const float *sink;     /* [24] */
+    const float *gate;     /* [24, 128] */
     const ik_visit_state_t *vs;
     int pos;
-    float *out;         /* [24, 128] */
+    float *out;            /* [24, 128] */
 } ik_attn_ctx_t;
 
 static void ik_attn_worker(int tid, int nt, void *v) {
@@ -1203,11 +2081,31 @@ static void ik_attn_worker(int tid, int nt, void *v) {
     const int h0 = (IK_HQ * tid) / nt;
     const int h1 = (IK_HQ * (tid + 1)) / nt;
     const int n_kv_per_q = IK_HQ / IK_HKV; /* 3 */
+    const int rel_len = (pos + 1 < IK_REL_EXTENT) ? (pos + 1) : IK_REL_EXTENT;
+    int rel_vec = (rel_len + 3) & ~3;
+    if (rel_vec > IK_REL_EXTENT) rel_vec = IK_REL_EXTENT;
+
+    float rh_bias[IK_REL_EXTENT];
 
     for (int h = h0; h < h1; h++) {
+        /* Compute ONLY dist in [0..rel_len) for this head in L1-resident rh_bias! */
+        const float *rh = c->r_vec + (size_t)h * IK_DREL;
+        memset(rh_bias, 0, (size_t)rel_vec * sizeof(float));
+        for (int j = 0; j < IK_DREL; j++) {
+            float rv = rh[j];
+            const float *rp = c->rel_proj + (size_t)j * IK_REL_EXTENT;
+#if defined(__aarch64__)
+            float32x4_t vrv = vdupq_n_f32(rv);
+            for (int t = 0; t < rel_vec; t += 4) {
+                vst1q_f32(rh_bias + t, vfmaq_f32(vld1q_f32(rh_bias + t), vld1q_f32(rp + t), vrv));
+            }
+#else
+            for (int t = 0; t < rel_len; t++) rh_bias[t] += rv * rp[t];
+#endif
+        }
+
         int kh = h / n_kv_per_q;
         const float *qh = c->q + (size_t)h * IK_HD;
-        const float *rh = c->rel + (size_t)h * IK_REL_EXTENT;
         float m_max = c->sink[h];
         float l_sum = 1.0f; /* exp(sink - sink) = 1.0, V_sink = 0 */
         float acc[IK_HD];
@@ -1217,19 +2115,40 @@ static void ik_attn_worker(int tid, int nt, void *v) {
             int slot = vs->is_swa ? (t & (IK_SWA_WIN - 1)) : t;
             const uint16_t *kt = vs->k_buf + ((size_t)slot * IK_HKV + (size_t)kh) * IK_HD;
             const uint16_t *vt = vs->v_buf + ((size_t)slot * IK_HKV + (size_t)kh) * IK_HD;
-            float dot = 0.0f;
-            for (int d = 0; d < IK_HD; d++) dot += qh[d] * ik_bf16_to_f32(kt[d]);
+            float dot = ik_dot_bf16_f32(kt, qh, IK_HD);
             int dist = pos - t;
-            float sc = dot * scale + ((dist < IK_REL_EXTENT) ? rh[dist] : 0.0f);
+            float sc = dot * scale + ((dist < IK_REL_EXTENT) ? rh_bias[dist] : 0.0f);
             if (sc > m_max) {
                 float alpha = expf(m_max - sc);
                 l_sum = l_sum * alpha + 1.0f;
+#if defined(__aarch64__)
+                float32x4_t va = vdupq_n_f32(alpha);
+                for (int d = 0; d < IK_HD; d += 8) {
+                    uint16x8_t vv = vld1q_u16(vt + d);
+                    float32x4_t v0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vv), 16));
+                    float32x4_t v1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vv), 16));
+                    vst1q_f32(acc + d + 0, vfmaq_f32(v0, vld1q_f32(acc + d + 0), va));
+                    vst1q_f32(acc + d + 4, vfmaq_f32(v1, vld1q_f32(acc + d + 4), va));
+                }
+#else
                 for (int d = 0; d < IK_HD; d++) acc[d] = acc[d] * alpha + ik_bf16_to_f32(vt[d]);
+#endif
                 m_max = sc;
             } else {
                 float w = expf(sc - m_max);
                 l_sum += w;
+#if defined(__aarch64__)
+                float32x4_t vw = vdupq_n_f32(w);
+                for (int d = 0; d < IK_HD; d += 8) {
+                    uint16x8_t vv = vld1q_u16(vt + d);
+                    float32x4_t v0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(vv), 16));
+                    float32x4_t v1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(vv), 16));
+                    vst1q_f32(acc + d + 0, vfmaq_f32(vld1q_f32(acc + d + 0), v0, vw));
+                    vst1q_f32(acc + d + 4, vfmaq_f32(vld1q_f32(acc + d + 4), v1, vw));
+                }
+#else
                 for (int d = 0; d < IK_HD; d++) acc[d] += w * ik_bf16_to_f32(vt[d]);
+#endif
             }
         }
         float inv_l = 1.0f / l_sum;
@@ -1238,6 +2157,16 @@ static void ik_attn_worker(int tid, int nt, void *v) {
         for (int d = 0; d < IK_HD; d++) {
             oh[d] = (acc[d] * inv_l) * ik_sigmoid(gh[d]);
         }
+    }
+}
+
+static void ik_logit_softcap_worker(int tid, int nt, void *v) {
+    float *logits = (float *)v;
+    int v0 = (IK_UNPAD_VOCAB * tid) / nt;
+    int v1 = (IK_UNPAD_VOCAB * (tid + 1)) / nt;
+    const float inv_cap = 1.0f / IK_LOGIT_CAP;
+    for (int i = v0; i < v1; i++) {
+        logits[i] = tanhf(logits[i] * inv_cap) * IK_LOGIT_CAP;
     }
 }
 
@@ -1274,6 +2203,7 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
         const ik_layer_t *lw = &m->layers[l];
         ik_visit_state_t *vs = &m->vst[vis];
 
+        double t_lp0 = ik_now_s();
         if (l == IK_CORE_START && !have_prelude) {
             memcpy(pre_h, h, sizeof(h));
             pre_n_blocks = n_blocks;
@@ -1302,41 +2232,64 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
             ik_attn_res_mix(bsrcs, bank_n + 1, lw->loop_msg_q, 4, msgs[0]);
         }
 
-        /* Pre-attention AttnRes + optional loop controller + RMSNorm */
+        /* Pre-attention AttnRes + pre-MLP speculative proxy + parallel loop message mix */
         float h_n[IK_H];
         ik_unit_rms(h, h_n, IK_H);
-        float xq_raw[IK_H], xk_raw[IK_H], xv_raw[IK_H];
+        const float *srcs[10];
+        for (int b = 0; b < n_blocks; b++) srcs[b] = blocks[b];
+        srcs[n_blocks] = h_n;
+
+        float xq_raw[IK_H], xk_raw[IK_H], xv_raw[IK_H], pr_raw[IK_H];
         if (l == 0) {
             memcpy(xq_raw, h, sizeof(h));
             memcpy(xk_raw, h, sizeof(h));
             memcpy(xv_raw, h, sizeof(h));
+        } else if (lw->is_swa) {
+            ik_attn_res_mix(srcs, n_blocks + 1, lw->attn_res_q, 1, xq_raw);
+            memcpy(xk_raw, xq_raw, sizeof(h));
+            memcpy(xv_raw, xq_raw, sizeof(h));
         } else {
-            const float *srcs[10];
-            for (int b = 0; b < n_blocks; b++) srcs[b] = blocks[b];
-            srcs[n_blocks] = h_n;
-            if (lw->is_swa) {
-                ik_attn_res_mix(srcs, n_blocks + 1, lw->attn_res_q, 1, xq_raw);
-                memcpy(xk_raw, xq_raw, sizeof(h));
-                memcpy(xv_raw, xq_raw, sizeof(h));
-            } else {
-                float mix3[3 * IK_H];
-                ik_attn_res_mix(srcs, n_blocks + 1, lw->attn_res_q, 3, mix3);
-                memcpy(xq_raw, mix3 + 0 * IK_H, sizeof(h));
-                memcpy(xk_raw, mix3 + 1 * IK_H, sizeof(h));
-                memcpy(xv_raw, mix3 + 2 * IK_H, sizeof(h));
-            }
+            float mix3[3 * IK_H];
+            ik_attn_res_mix(srcs, n_blocks + 1, lw->attn_res_q, 3, mix3);
+            memcpy(xq_raw, mix3 + 0 * IK_H, sizeof(h));
+            memcpy(xk_raw, mix3 + 1 * IK_H, sizeof(h));
+            memcpy(xv_raw, mix3 + 2 * IK_H, sizeof(h));
+        }
+
+        /* Speculative proxy_mix pre-MLP input (runs concurrently with Q/K/V message mix when has_msg!) */
+        int do_spec = (m->spec_k > 0 && m->ec.n_slots < IK_LAYERS * IK_N_EXPERTS);
+        if (do_spec) {
+            ik_attn_res_mix(srcs, n_blocks + 1, lw->mlp_res_q, 1, pr_raw);
         }
 
         if (has_msg) {
-            float tx[IK_H];
             const size_t d_str = (size_t)IK_LOOP_RANK * (2u * IK_H);
             const size_t g_str = (size_t)IK_H * IK_LOOP_RANK;
-            ik_mix_message_one(xq_raw, msgs[0], lw->loop_down + 0 * d_str, lw->loop_gain + 0 * g_str, lw->loop_forget + 0 * g_str, tx);
-            memcpy(xq_raw, tx, sizeof(h));
-            ik_mix_message_one(xk_raw, msgs[1], lw->loop_down + 1 * d_str, lw->loop_gain + 1 * g_str, lw->loop_forget + 1 * g_str, tx);
-            memcpy(xk_raw, tx, sizeof(h));
-            ik_mix_message_one(xv_raw, msgs[2], lw->loop_down + 2 * d_str, lw->loop_gain + 2 * g_str, lw->loop_forget + 2 * g_str, tx);
-            memcpy(xv_raw, tx, sizeof(h));
+            const float    *xs[4] = { xq_raw, xk_raw, xv_raw, pr_raw };
+            const float    *ms[4] = { msgs[0], msgs[1], msgs[2], msgs[3] };
+            const uint16_t *ds[4] = { lw->loop_down + 0 * d_str, lw->loop_down + 1 * d_str,
+                                      lw->loop_down + 2 * d_str, lw->loop_down + 3 * d_str };
+            const uint16_t *gs[4] = { lw->loop_gain + 0 * g_str, lw->loop_gain + 1 * g_str,
+                                      lw->loop_gain + 2 * g_str, lw->loop_gain + 3 * g_str };
+            const uint16_t *fs[4] = { lw->loop_forget + 0 * g_str, lw->loop_forget + 1 * g_str,
+                                      lw->loop_forget + 2 * g_str, lw->loop_forget + 3 * g_str };
+            float          *os[4] = { xq_raw, xk_raw, xv_raw, pr_raw };
+            ik_mix_message_batch(&m->pool, do_spec ? 4 : 3, xs, ms, ds, gs, fs, os);
+        }
+
+        if (do_spec) {
+            float pr_in[IK_H];
+            ik_rmsnorm(pr_raw, lw->mlp_norm, pr_in, IK_H);
+            ik_spec_launch(m, l, pr_in);
+        } else {
+            double tw0 = ik_now_s();
+            ik_iopool_wait(&m->iopool);
+            m->t_spec_wait_s += ik_now_s() - tw0;
+            m->io_coord.ec = &m->ec;
+            m->io_coord.n_spec = 0;
+            m->io_coord.n_items = 0;
+            atomic_store_explicit(&m->io_coord.n_tasks, 0, memory_order_relaxed);
+            atomic_store_explicit(&m->io_coord.next_task, 0, memory_order_relaxed);
         }
 
         float xq[IK_H], xk[IK_H], xv[IK_H];
@@ -1351,6 +2304,7 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
             ik_rmsnorm(xk_raw, lw->k_norm, xk, IK_H);
             ik_rmsnorm(xv_raw, lw->v_norm, xv, IK_H);
         }
+        m->t_loop_s += ik_now_s() - t_lp0;
 
         /* Dense Q/K/V/R/Gate/Sink projections (Hexagon v79 Tile32 DMA when NPU enabled!) */
         double td0 = ik_now_s();
@@ -1364,12 +2318,9 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
 #ifdef IK_HAS_NPU
         if (m->npu.enabled && lw->wq.tile32_va) {
             if (lw->is_swa && !has_msg) {
-                const ik_q4_t *m1[4] = { &lw->wq, &lw->wk, &lw->wv, &lw->wr };
-                float *y1[4] = { q_vec, k_vec, v_vec, r_vec };
-                ik_npu_gemv_multi(&m->npu, xq, IK_H, 4, m1, y1);
-                const ik_q4_t *m2[1] = { &lw->wgate };
-                float *y2[1] = { gate_vec };
-                ik_npu_gemv_multi(&m->npu, xq, IK_H, 1, m2, y2);
+                const ik_q4_t *m5[5] = { &lw->wq, &lw->wk, &lw->wv, &lw->wr, &lw->wgate };
+                float *y5[5] = { q_vec, k_vec, v_vec, r_vec, gate_vec };
+                ik_npu_gemv_multi(&m->npu, xq, IK_H, 5, m5, y5);
             } else {
                 const ik_q4_t *m1[3] = { &lw->wq, &lw->wr, &lw->wgate };
                 float *y1[3] = { q_vec, r_vec, gate_vec };
@@ -1394,7 +2345,7 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
         }
         m->t_dense_s += ik_now_s() - td0;
 
-        /* Short/Dynamic Conv on K and V + L2 clip + Unit-RMS V + Rel bias + Attention */
+        /* Short/Dynamic Conv on K and V + L2 clip + Unit-RMS V + Parallel Rel-Bias + NEON Attention */
         double ta0 = ik_now_s();
         float kc[IK_DKV], vc[IK_DKV];
         if (lw->is_swa) {
@@ -1428,37 +2379,22 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
         int kv_slot = lw->is_swa ? (pos & (IK_SWA_WIN - 1)) : pos;
         for (int kh = 0; kh < IK_HKV; kh++) {
             float *khp = kc + kh * IK_HD;
-            float n2 = 0.0f;
-            for (int d = 0; d < IK_HD; d++) n2 += khp[d] * khp[d];
+            float n2 = ik_dot_f32(khp, khp, IK_HD);
             float fac = IK_QK_CLIP / (sqrtf(n2) + 1e-6f);
             if (fac > 1.0f) fac = 1.0f;
             uint16_t *kdst = vs->k_buf + ((size_t)kv_slot * IK_HKV + (size_t)kh) * IK_HD;
             for (int d = 0; d < IK_HD; d++) kdst[d] = ik_f32_to_bf16(khp[d] * fac);
 
             float *vhp = vc + kh * IK_HD;
-            float v2 = 0.0f;
-            for (int d = 0; d < IK_HD; d++) v2 += vhp[d] * vhp[d];
+            float v2 = ik_dot_f32(vhp, vhp, IK_HD);
             float vinv = 1.0f / sqrtf(v2 / (float)IK_HD + IK_RMS_EPS);
             uint16_t *vdst = vs->v_buf + ((size_t)kv_slot * IK_HKV + (size_t)kh) * IK_HD;
             for (int d = 0; d < IK_HD; d++) vdst[d] = ik_f32_to_bf16(vhp[d] * vinv);
         }
         vs->len = pos + 1;
 
-        /* rel_bias [24, 1024] = r [24, 16] @ rel_proj [16, 1024] */
-        float rel_bias[IK_HQ * IK_REL_EXTENT];
-        for (int hh = 0; hh < IK_HQ; hh++) {
-            const float *rh = r_vec + hh * IK_DREL;
-            float *dst = rel_bias + hh * IK_REL_EXTENT;
-            memset(dst, 0, IK_REL_EXTENT * sizeof(float));
-            for (int j = 0; j < IK_DREL; j++) {
-                float rv = rh[j];
-                const float *rp = lw->rel_proj + (size_t)j * IK_REL_EXTENT;
-                for (int t = 0; t < IK_REL_EXTENT; t++) dst[t] += rv * rp[t];
-            }
-        }
-
         float attn_out[IK_DQ];
-        ik_attn_ctx_t actx = { q_vec, rel_bias, sink_vec, gate_vec, vs, pos, attn_out };
+        ik_attn_ctx_t actx = { q_vec, r_vec, lw->rel_proj, sink_vec, gate_vec, vs, pos, attn_out };
         ik_pool_run(&m->pool, ik_attn_worker, &actx);
         m->t_attn_s += ik_now_s() - ta0;
 
@@ -1472,6 +2408,8 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
         float a_proj[IK_H], residual[IK_H];
         ik_gemv1(m, &lw->wo, attn_out, NULL, a_proj);
         m->t_dense_s += ik_now_s() - to0;
+
+        double t_lp1 = ik_now_s();
         ik_short_conv_step(a_proj, lw->attn_conv, vs->s_attn, IK_H, 1.0f / sqrtf(5.0f),
                            lw->is_boundary ? NULL : h, residual);
 
@@ -1483,15 +2421,20 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
         msrcs[n_blocks] = res_n;
         ik_attn_res_mix(msrcs, n_blocks + 1, lw->mlp_res_q, 1, mlp_in_raw);
         if (has_msg) {
-            float tx[IK_H];
             const size_t d_str = (size_t)IK_LOOP_RANK * (2u * IK_H);
             const size_t g_str = (size_t)IK_H * IK_LOOP_RANK;
-            ik_mix_message_one(mlp_in_raw, msgs[3], lw->loop_down + 3 * d_str, lw->loop_gain + 3 * g_str, lw->loop_forget + 3 * g_str, tx);
-            memcpy(mlp_in_raw, tx, sizeof(h));
+            const float    *xs[1] = { mlp_in_raw };
+            const float    *ms[1] = { msgs[3] };
+            const uint16_t *ds[1] = { lw->loop_down + 3 * d_str };
+            const uint16_t *gs[1] = { lw->loop_gain + 3 * g_str };
+            const uint16_t *fs[1] = { lw->loop_forget + 3 * g_str };
+            float          *os[1] = { mlp_in_raw };
+            ik_mix_message_batch(&m->pool, 1, xs, ms, ds, gs, fs, os);
         }
         ik_rmsnorm(mlp_in_raw, lw->mlp_norm, mlp_in, IK_H);
+        m->t_loop_s += ik_now_s() - t_lp1;
 
-        /* MoE (128 experts, top-8) + mlp_sconv + residual -> h */
+        /* MoE (128 experts, top-8, CPU/IO overlapped + spec prefetch) + mlp_sconv + residual -> h */
         float moe_out[IK_H];
         ik_run_moe(m, l, mlp_in, moe_out);
         ik_short_conv_step(moe_out, lw->mlp_conv, vs->s_mlp, IK_H, 1.0f / sqrtf(5.0f), residual, h);
@@ -1499,7 +2442,10 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
 
     m->pos++;
 
-    if (!logits_out) return;
+    if (!logits_out) {
+        ik_iopool_wait(&m->iopool);
+        return;
+    }
 
     /* Final readout: AttnRes + final_norm + lm_head + softcap(30.0) */
     double tl0 = ik_now_s();
@@ -1527,11 +2473,10 @@ static void ik_forward_token(ik_model_t *m, int32_t tok, float *logits_out) {
     {
         ik_gemv_q4_cpu(&m->pool, &m->lm_head, x_final, NULL, logits_out);
     }
-    for (int v = 0; v < IK_UNPAD_VOCAB; v++) {
-        logits_out[v] = tanhf(logits_out[v] * (1.0f / IK_LOGIT_CAP)) * IK_LOGIT_CAP;
-    }
+    ik_pool_run(&m->pool, ik_logit_softcap_worker, logits_out);
     for (int v = IK_UNPAD_VOCAB; v < IK_VOCAB; v++) logits_out[v] = -1e30f;
     m->t_lm_s += ik_now_s() - tl0;
+    ik_iopool_wait(&m->iopool);
 }
 
 /* ---------------- Model Loader & Main CLI ---------------- */
@@ -1539,7 +2484,11 @@ static int ik_model_load(ik_model_t *m, const char *dir, int nthreads, int cache
                          int use_npu, const char *skel_dir) {
     memset(m, 0, sizeof(*m));
     m->max_seq = max_seq;
+    m->spec_k = 2;
     ik_pool_init(&m->pool, nthreads);
+    ik_iopool_init(&m->iopool);
+    m->moe_ws = (ik_moe_coop_t *)calloc(1, sizeof(ik_moe_coop_t));
+    if (!m->moe_ws) return -5;
 
     char path[512];
     snprintf(path, sizeof(path), "%s/inkling2_tok.bin", dir);
@@ -1647,24 +2596,153 @@ static void ik_state_reset(ik_model_t *m) {
     m->pos = 0;
 }
 
+/* Persistent Hot-Expert Save & Sequential Prewarm (IKHOT001, 12 KB metadata) */
+#define IK_HOT_MAGIC "IKHOT001"
+
+static void ik_ec_save_hot_path(const ik_ec_t *ec, const char *path, uint64_t min_accesses) {
+    if (!ec || !ec->key_hits || !path || !path[0]) return;
+    if (ec->hits + ec->misses < min_accesses) return;
+    const int N = IK_LAYERS * IK_N_EXPERTS;
+    uint32_t *merged = (uint32_t *)calloc((size_t)N, sizeof(uint32_t));
+    if (!merged) return;
+    FILE *fr = fopen(path, "rb");
+    if (fr) {
+        char magic[8]; uint32_t hdr[2];
+        if (fread(magic, 1, 8, fr) == 8 && memcmp(magic, IK_HOT_MAGIC, 8) == 0 &&
+            fread(hdr, 4, 2, fr) == 2 && hdr[0] == IK_LAYERS && hdr[1] == IK_N_EXPERTS) {
+            if (fread(merged, sizeof(uint32_t), (size_t)N, fr) != (size_t)N) {
+                memset(merged, 0, (size_t)N * sizeof(uint32_t));
+            }
+        }
+        fclose(fr);
+    }
+    uint64_t new_tot = 0;
+    for (int i = 0; i < N; i++) {
+        uint64_t s = (uint64_t)merged[i] + (uint64_t)ec->key_hits[i];
+        merged[i] = (s > 0x7fffffffULL) ? 0x7fffffffu : (uint32_t)s;
+        new_tot += ec->key_hits[i];
+    }
+    if (new_tot > 0) {
+        char tmp[540];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+        FILE *fw = fopen(tmp, "wb");
+        if (fw) {
+            uint32_t hdr[2] = { IK_LAYERS, IK_N_EXPERTS };
+            if (fwrite(IK_HOT_MAGIC, 1, 8, fw) == 8 &&
+                fwrite(hdr, 4, 2, fw) == 2 &&
+                fwrite(merged, sizeof(uint32_t), (size_t)N, fw) == (size_t)N) {
+                fclose(fw);
+                if (rename(tmp, path) != 0) unlink(tmp);
+            } else {
+                fclose(fw);
+                unlink(tmp);
+            }
+        }
+    }
+    free(merged);
+}
+
+typedef struct {
+    ik_ec_t   *ec;
+    const int *keys;
+    int        n_warm;
+    atomic_int next;
+} ik_prewarm_ctx_t;
+
+static void ik_prewarm_worker(int tid, int nt, void *v) {
+    (void)nt;
+    if (tid >= IK_IO_THREADS) return;
+    ik_prewarm_ctx_t *c = (ik_prewarm_ctx_t *)v;
+    for (;;) {
+        int s = atomic_fetch_add_explicit(&c->next, 1, memory_order_acq_rel);
+        if (s >= c->n_warm) break;
+        int key = c->keys[s];
+        uint8_t *dst = c->ec->slot_ptrs[s];
+        for (int sl = 0; sl < IK_SLICES; sl++) ik_ec_pread_slice(c->ec, key, sl, dst);
+    }
+}
+
+static int ik_ec_prewarm_path(ik_ec_t *ec, ik_pool_t *pool, const char *path, int max_pct) {
+    if (!ec || ec->n_slots <= 0 || !ec->slot_ptrs || !path || !path[0]) return 0;
+    FILE *fr = fopen(path, "rb");
+    if (!fr) return 0;
+    const int N = IK_LAYERS * IK_N_EXPERTS;
+    char magic[8]; uint32_t hdr[2];
+    uint32_t *counts = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
+    if (!counts || fread(magic, 1, 8, fr) != 8 || memcmp(magic, IK_HOT_MAGIC, 8) != 0 ||
+        fread(hdr, 4, 2, fr) != 2 || hdr[0] != IK_LAYERS || hdr[1] != IK_N_EXPERTS ||
+        fread(counts, sizeof(uint32_t), (size_t)N, fr) != (size_t)N) {
+        free(counts); fclose(fr); return 0;
+    }
+    fclose(fr);
+
+    int *order = (int *)malloc((size_t)N * sizeof(int));
+    if (!order) { free(counts); return 0; }
+    int n_nz = 0;
+    for (int i = 0; i < N; i++) if (counts[i] > 0) order[n_nz++] = i;
+    if (n_nz == 0) { free(order); free(counts); return 0; }
+
+    if (max_pct < 10) max_pct = 10;
+    if (max_pct > 95) max_pct = 95;
+    int max_slots = (ec->n_slots * max_pct) / 100;
+    if (max_slots < 1) max_slots = 1;
+    int n_warm = (n_nz < max_slots) ? n_nz : max_slots;
+    for (int i = 0; i < n_warm; i++) {
+        int best = i; uint32_t bv = counts[order[i]];
+        for (int j = i + 1; j < n_nz; j++) {
+            if (counts[order[j]] > bv) { bv = counts[order[j]]; best = j; }
+        }
+        int tmp = order[i]; order[i] = order[best]; order[best] = tmp;
+    }
+    /* Sort selected keys ascending for sequential UFS 4.0 read */
+    for (int i = 1; i < n_warm; i++) {
+        int kv = order[i], j = i - 1;
+        while (j >= 0 && order[j] > kv) { order[j + 1] = order[j]; j--; }
+        order[j + 1] = kv;
+    }
+    double t0 = ik_now_s();
+    ik_prewarm_ctx_t pctx = { ec, order, n_warm, 0 };
+    atomic_init(&pctx.next, 0);
+    if (pool && pool->nt > 1) ik_pool_run(pool, ik_prewarm_worker, &pctx);
+    else ik_prewarm_worker(0, 1, &pctx);
+
+    ec->clock++;
+    for (int s = 0; s < n_warm; s++) {
+        int key = order[s];
+        ec->slot_key[s] = key;
+        ec->slot_lru[s] = ec->clock;
+        ec->key_to_slot[key] = s;
+        ec->key_freq[key] = 2u;
+    }
+    double dt = ik_now_s() - t0;
+    fprintf(stderr, "[IK-HOT] Pre-warmed %d/%d slots (%.0f MiB) in %.2fs (%.0f MB/s)\n",
+            n_warm, ec->n_slots, (double)n_warm * IK_EXP_STRIDE / (1024.0 * 1024.0),
+            dt, ((double)n_warm * IK_EXP_STRIDE) / (dt * 1e6 + 1e-9));
+    free(order); free(counts);
+    return n_warm;
+}
+
 static void ik_model_free(ik_model_t *m) {
     if (!m) return;
 #ifdef IK_HAS_NPU
     ik_npu_shutdown(&m->npu);
 #endif
+    ik_iopool_destroy(&m->iopool);
     ik_pool_destroy(&m->pool);
+    free(m->moe_ws);
     for (int i = 0; i < IK_VISITS; i++) {
         free(m->vst[i].k_buf);
         free(m->vst[i].v_buf);
     }
     if (m->ec.fd_direct >= 0) close(m->ec.fd_direct);
     if (m->ec.fd_normal >= 0) close(m->ec.fd_normal);
-    free(m->ec.pool_mem);
+    free(m->ec.arena);
+    free(m->ec.slot_ptrs);
     free(m->ec.slot_key);
     free(m->ec.slot_lru);
     free(m->ec.key_to_slot);
     free(m->ec.key_freq);
-    for (int i = 0; i < IK_TOP_K; i++) free(m->ec.miss_bufs[i]);
+    free(m->ec.key_hits);
     if (m->fd_embed >= 0) close(m->fd_embed);
     if (m->dense.base && m->dense.file_size > 0) munmap(m->dense.base, m->dense.file_size);
     if (m->dense.fd >= 0) close(m->dense.fd);
@@ -1867,7 +2945,11 @@ int main(int argc, char **argv) {
     const char *dir = "./packed-zerocool";
     const char *prompt = "The capital of France is";
     const char *skel_dir = "/data/local/tmp/v15";
-    int n_gen = 24, nthreads = 8, cache_mb = 2048, max_seq = 4096, use_npu = 0, chat = 0, selftest_npu = 0;
+#ifdef __ANDROID__
+    int n_gen = 24, nthreads = 6, cache_mb = 2048, max_seq = 4096, use_npu = 0, chat = 0, selftest_npu = 0, spec_k = 2, spin_lim = 120000;
+#else
+    int n_gen = 24, nthreads = 8, cache_mb = 2048, max_seq = 4096, use_npu = 0, chat = 0, selftest_npu = 0, spec_k = 2, spin_lim = 120000;
+#endif
     int32_t raw_ids[256]; int n_raw = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -1877,6 +2959,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) nthreads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--cache-mb") == 0 && i + 1 < argc) cache_mb = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--spec") == 0 && i + 1 < argc) spec_k = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--spin") == 0 && i + 1 < argc) spin_lim = atoi(argv[++i]);
         else if (strcmp(argv[i], "--skel-dir") == 0 && i + 1 < argc) skel_dir = argv[++i];
         else if (strcmp(argv[i], "--npu") == 0) use_npu = 1;
         else if (strcmp(argv[i], "--chat") == 0) chat = 1;
@@ -1901,8 +2985,10 @@ int main(int argc, char **argv) {
     double t0 = ik_now_s();
     ik_model_t m;
     if (ik_model_load(&m, dir, nthreads, cache_mb, max_seq, use_npu, skel_dir) != 0) return 1;
-    fprintf(stderr, "Loaded Zero-Cool-Mini (Inkling2Loop) in %.2fs (threads=%d, cache=%dMB, npu=%d)\n",
-            ik_now_s() - t0, nthreads, cache_mb,
+    m.spec_k = spec_k;
+    if (spin_lim > 0) m.pool.spin_lim = (uint32_t)spin_lim;
+    fprintf(stderr, "Loaded Zero-Cool-Mini (Inkling2Loop) in %.2fs (threads=%d, cache=%dMB, spec=%d, npu=%d)\n",
+            ik_now_s() - t0, nthreads, cache_mb, m.spec_k,
 #ifdef IK_HAS_NPU
             m.npu.enabled
 #else
@@ -1966,8 +3052,9 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "\n");
 
-    m.t_dense_s = m.t_attn_s = m.t_moe_io_s = m.t_moe_comp_s = m.t_lm_s = 0.0;
+    m.t_dense_s = m.t_attn_s = m.t_loop_s = m.t_spec_wait_s = m.t_moe_io_s = m.t_moe_comp_s = m.t_lm_s = 0.0;
     m.ec.hits = m.ec.misses = 0;
+    m.ec.spec_launched = m.ec.spec_hits = m.ec.spec_slices_ready = 0;
     double td0 = ik_now_s();
     int32_t gen_ids[512];
     int gcnt = 0;
@@ -1992,22 +3079,24 @@ int main(int argc, char **argv) {
     fprintf(stderr, "=== STATS (%d decode tokens) ===\n", dec_steps);
     fprintf(stderr, "  Decode speed : %.2f tok/s (%.0f ms/tok)\n",
             dec_steps / (td_dt + 1e-9), (td_dt * 1000.0) / dec_steps);
-    fprintf(stderr, "  Breakdown/tok: dense=%.1fms attn=%.1fms moe_io=%.1fms moe_comp=%.1fms lm_head=%.1fms\n",
+    fprintf(stderr, "  Breakdown/tok: dense=%.1fms attn=%.1fms loop=%.1fms spec_w=%.1fms moe_ovl=%.1fms moe_hit=%.1fms lm_head=%.1fms\n",
             m.t_dense_s * 1000.0 / dec_steps, m.t_attn_s * 1000.0 / dec_steps,
+            m.t_loop_s * 1000.0 / dec_steps, m.t_spec_wait_s * 1000.0 / dec_steps,
             m.t_moe_io_s * 1000.0 / dec_steps, m.t_moe_comp_s * 1000.0 / dec_steps,
             m.t_lm_s * 1000.0 / dec_steps);
-    fprintf(stderr, "  Expert cache : %llu hits / %llu misses (%.1f%% hit rate)\n",
+    fprintf(stderr, "  Expert cache : %llu hits / %llu misses (%.1f%% hit rate) | spec: %llu/%llu hits (%.1f%% prec, %.1f%% miss recall, avg %.2f/3 slices pre-landed)\n",
             (unsigned long long)m.ec.hits, (unsigned long long)m.ec.misses,
-            (m.ec.hits + m.ec.misses) ? (100.0 * m.ec.hits / (m.ec.hits + m.ec.misses)) : 0.0);
+            (m.ec.hits + m.ec.misses) ? (100.0 * m.ec.hits / (m.ec.hits + m.ec.misses)) : 0.0,
+            (unsigned long long)m.ec.spec_hits, (unsigned long long)m.ec.spec_launched,
+            m.ec.spec_launched ? (100.0 * m.ec.spec_hits / m.ec.spec_launched) : 0.0,
+            m.ec.misses ? (100.0 * m.ec.spec_hits / m.ec.misses) : 0.0,
+            m.ec.spec_hits ? ((double)m.ec.spec_slices_ready / (double)m.ec.spec_hits) : 0.0);
     fprintf(stderr, "  Gen IDs      : [");
     for (int i = 0; i < gcnt; i++) fprintf(stderr, "%s%d", i ? "," : "", gen_ids[i]);
     fprintf(stderr, "]\n");
 
     free(logits);
-#ifdef IK_HAS_NPU
-    ik_npu_shutdown(&m.npu);
-#endif
-    ik_pool_destroy(&m.pool);
+    ik_model_free(&m);
     return 0;
 }
 #endif /* !IK_EMBEDDED */

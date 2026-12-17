@@ -658,11 +658,37 @@ static int srv_ensure_loaded_locked(void) {
     g_srv.loading = 1;
     if (srv_is_inkling2_dir(g_srv.dir)) {
         int ik_cache = g_srv.cache_mb > 0 ? g_srv.cache_mb : 2048;
-        if (g_srv.standalone_npu && ik_cache > 1800) ik_cache = 1800;
+        if (g_srv.standalone_npu) {
+            long avail = get_mem_avail_mb();
+            if (avail > 0) {
+                /* Reserve ~1.6 GB (0.9 GB NPU+KV + safe MagicOS iAwareR headroom; 12 GB phone gets ~2.8-3.2 GB cache) */
+                long dyn = avail - 1600;
+                if (dyn < 1800) dyn = 1800;
+                if (dyn > 3200) dyn = 3200;
+                ik_cache = (int)dyn;
+            } else if (ik_cache > 2048) {
+                ik_cache = 2048;
+            }
+        }
         int ik_max_seq = (g_srv.max_seq >= 2048 && g_srv.max_seq <= 16384) ? g_srv.max_seq : 4096;
+        int ik_threads = g_srv.nthreads;
+#ifdef __ANDROID__
+        /* Leave 2 Oryon cores uncontended for 4-thread O_DIRECT ik_iopool + FastRPC DSP -> 6.7 tok/s! */
+        if (g_srv.use_npu && ik_threads > 6) ik_threads = 6;
+#endif
         pthread_mutex_unlock(&g_srv.mu);
-        int rc = ik_model_load(&g_srv.ik_model, g_srv.dir, g_srv.nthreads,
-                               ik_cache, ik_max_seq, g_srv.use_npu, NULL);
+#ifdef Q4_HAS_HEXAGON_NPU
+        const char *ik_skel = g_npu_skel_dir;
+#else
+        const char *ik_skel = NULL;
+#endif
+        int rc = ik_model_load(&g_srv.ik_model, g_srv.dir, ik_threads,
+                               ik_cache, ik_max_seq, g_srv.use_npu, ik_skel);
+        if (rc == 0 && (g_ec_prewarm || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u) {
+            char hpath[512];
+            snprintf(hpath, sizeof(hpath), "%s/hot_%08x.bin", g_srv.state_dir, g_srv.model_fp);
+            ik_ec_prewarm_path(&g_srv.ik_model.ec, &g_srv.ik_model.pool, hpath, 75);
+        }
         pthread_mutex_lock(&g_srv.mu);
         g_srv.loading = 0;
         if (rc != 0) {
@@ -673,8 +699,9 @@ static int srv_ensure_loaded_locked(void) {
         if (!g_srv.logits) g_srv.logits = (float *)malloc((size_t)IK_VOCAB * sizeof(float));
         g_srv.loaded = 1;
         g_srv.last_active_s = now_s();
-        HEXA_LOG("[HEXA-SRV] Zero-Cool-Mini (Inkling2Loop) ready: slots=%d max_seq=%d MemAvail=%ld MB",
-                 g_srv.ik_model.ec.n_slots, g_srv.ik_model.max_seq, get_mem_avail_mb());
+        ik_pool_set_active(&g_srv.ik_model.pool, 0);
+        HEXA_LOG("[HEXA-SRV] Zero-Cool-Mini (Inkling2Loop) ready: cache=%dMB slots=%d max_seq=%d MemAvail=%ld MB",
+                 ik_cache, g_srv.ik_model.ec.n_slots, g_srv.ik_model.max_seq, get_mem_avail_mb());
         return 0;
     }
     g_srv.is_inkling2 = 0;
@@ -738,6 +765,11 @@ static int srv_ensure_loaded_locked(void) {
 static void srv_unload_locked(void) {
     if (!g_srv.loaded) return;
     if (g_srv.is_inkling2) {
+        if ((g_ec_save_hot || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u) {
+            char hpath[512];
+            snprintf(hpath, sizeof(hpath), "%s/hot_%08x.bin", g_srv.state_dir, g_srv.model_fp);
+            ik_ec_save_hot_path(&g_srv.ik_model.ec, hpath, 512);
+        }
         ik_model_free(&g_srv.ik_model);
         g_srv.is_inkling2 = 0;
     } else {
@@ -1478,6 +1510,7 @@ static void srv_handle_chat_sse_inkling2(int cfd, const char *body, char *msg, c
     send_all(cfd, pev, strlen(pev));
 
     int aborted = 0;
+    ik_pool_set_active(&m->pool, 1);
     for (int i = 0; i < n_ids; i++) {
         if (atomic_load(&g_srv.abort_gen)) { aborted = 1; break; }
         ik_forward_token(m, ids[i], (i == n_ids - 1) ? g_srv.logits : NULL);
@@ -1535,6 +1568,13 @@ static void srv_handle_chat_sse_inkling2(int cfd, const char *body, char *msg, c
         if (m->pos + 1 < m->max_seq && !atomic_load(&g_srv.abort_gen)) {
             ik_forward_token(m, IK_TOK_END_MSG, NULL);
         }
+    }
+    ik_pool_set_active(&m->pool, 0);
+    if ((g_ec_save_hot || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u &&
+        m->ec.hits + m->ec.misses >= 4096) {
+        char hpath[512];
+        snprintf(hpath, sizeof(hpath), "%s/hot_%08x.bin", g_srv.state_dir, g_srv.model_fp);
+        ik_ec_save_hot_path(&m->ec, hpath, 4096);
     }
 
     double dt = now_s() - td0;
@@ -2745,8 +2785,13 @@ static void *client_thread(void *arg) {
         int t2_slots = (!is_ik && loaded) ? (g_srv.model.experts.n_slots - g_srv.model.experts.n_tier1) : 0;
         if (t2_slots < 0) t2_slots = 0;
         int kvswap_pages = (!is_ik && loaded) ? g_srv.model.state.kvswap_n_evicted : 0;
-        double spec_hit_rate = (!is_ik && loaded && g_srv.model.spec_launched > 0)
-            ? (100.0 * (double)g_srv.model.spec_hits / (double)g_srv.model.spec_launched) : 0.0;
+        double spec_hit_rate = 0.0;
+        if (loaded) {
+            if (g_srv.is_inkling2 && g_srv.ik_model.ec.spec_launched > 0)
+                spec_hit_rate = 100.0 * (double)g_srv.ik_model.ec.spec_hits / (double)g_srv.ik_model.ec.spec_launched;
+            else if (!g_srv.is_inkling2 && g_srv.model.spec_launched > 0)
+                spec_hit_rate = 100.0 * (double)g_srv.model.spec_hits / (double)g_srv.model.spec_launched;
+        }
         char adp_str[48] = "";
 #ifdef Q4_HAS_HEXAGON_NPU
         if (loaded && !g_srv.is_inkling2) {
