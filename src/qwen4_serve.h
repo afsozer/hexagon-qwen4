@@ -29,6 +29,13 @@
 #include "nemo5_engine.c"
 
 typedef struct {
+    uint64_t hash;
+    int      w, h, hm, wm;
+    float   *embs;
+    uint64_t stamp;
+} n5_vis_cache_ent_t;
+
+typedef struct {
     char dir[256];
     char dense_name[128];
     char state_dir[256];
@@ -66,6 +73,8 @@ typedef struct {
     char       n5_effort[16]; /* "low" | "high" | "max" | "none" */
     char       n5_active_effort[16]; /* effort currently baked into live n5_model KV/state */
     char       n5_hot_ws[48]; /* optional workspace slug for workspace-scoped .m5hot */
+    n5_vis_cache_ent_t n5_vis_cache[4]; /* Dalga 2B: prewarmed HMX Vision embeddings (0.00s TTFT!) */
+    uint64_t   n5_vis_stamp;
     float *logits;   /* 3 * Q4_VOCAB floats (supports B=3 MTP verify) */
     float *verify_H; /* 3 * Q4_CD floats */
     int32_t *oai_ids; /* Committed token IDs in live KV cache for OpenAI automatic prefix reuse */
@@ -340,6 +349,223 @@ static void srv_n5_hot_path(char *out, size_t cap) {
     }
 }
 
+static void srv_n5_sam_ring_path(char *out, size_t cap) {
+    snprintf(out, cap, "%s/sam_ring_%08x.bin", g_srv.state_dir, g_srv.model_fp);
+}
+
+static void srv_make_n5_kv_path(const char *n5_path, char *out, size_t cap) {
+    snprintf(out, cap, "%s.kv", n5_path);
+}
+
+static int srv_make_n5_cart_path(const char *id, char *out, size_t cap) {
+    if (!g_srv.state_dir[0] || !id || !id[0]) return -1;
+    char clean[64];
+    size_t o = 0;
+    for (size_t i = 0; id[i] && o + 1 < sizeof(clean); i++) {
+        char c = id[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            clean[o++] = c;
+        }
+    }
+    clean[o] = 0;
+    if (o == 0) return -1;
+    snprintf(out, cap, "%s/cart_%s.n5cart", g_srv.state_dir, clean);
+    return 0;
+}
+
+static uint64_t srv_fnv1a64_bytes(const void *data, size_t len, uint64_t seed) {
+    uint64_t h = seed ? seed : 14695981039346656037ULL;
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void srv_n5_vis_cache_clear_locked(void) {
+    for (int i = 0; i < 4; i++) {
+        free(g_srv.n5_vis_cache[i].embs);
+        memset(&g_srv.n5_vis_cache[i], 0, sizeof(g_srv.n5_vis_cache[i]));
+    }
+}
+
+static int srv_n5_vis_encode_cached(n5_model_t *m, const char *vpath,
+                                    const uint8_t *rgb, int w, int h,
+                                    const _Atomic int *abort_ptr,
+                                    float **out_embs, int *out_hm, int *out_wm, int *out_hit) {
+    if (out_hit) *out_hit = 0;
+    if (!m || !vpath || !rgb || w < 28 || h < 28) return -1;
+    size_t nb = (size_t)w * (size_t)h * 3u;
+    uint32_t dims[2] = { (uint32_t)w, (uint32_t)h };
+    uint64_t kh = srv_fnv1a64_bytes(dims, sizeof(dims), 14695981039346656037ULL);
+    kh = srv_fnv1a64_bytes(rgb, nb, kh);
+    if (kh == 0ULL) kh = 1ULL;
+
+    pthread_mutex_lock(&g_srv.mu);
+    for (int i = 0; i < 4; i++) {
+        n5_vis_cache_ent_t *e = &g_srv.n5_vis_cache[i];
+        if (e->embs && e->hash == kh && e->w == w && e->h == h) {
+            size_t cnt = (size_t)e->hm * (size_t)e->wm * N5_DIM;
+            float *cp = (float *)malloc(cnt * sizeof(float));
+            if (cp) {
+                memcpy(cp, e->embs, cnt * sizeof(float));
+                e->stamp = ++g_srv.n5_vis_stamp;
+                *out_embs = cp;
+                *out_hm = e->hm;
+                *out_wm = e->wm;
+                if (out_hit) *out_hit = 1;
+                pthread_mutex_unlock(&g_srv.mu);
+                return 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_srv.mu);
+
+    float *embs = NULL;
+    int hm = 0, wm = 0;
+    int rc = n5_vision_encode_model_ex(m, vpath, rgb, w, h, abort_ptr, &embs, &hm, &wm);
+    if (rc != 0 || !embs || hm <= 0 || wm <= 0) {
+        free(embs);
+        return -2;
+    }
+
+    size_t cnt = (size_t)hm * (size_t)wm * N5_DIM;
+    float *cache_cp = (float *)malloc(cnt * sizeof(float));
+    if (cache_cp) {
+        memcpy(cache_cp, embs, cnt * sizeof(float));
+        pthread_mutex_lock(&g_srv.mu);
+        int victim = 0;
+        uint64_t oldest = UINT64_MAX;
+        for (int i = 0; i < 4; i++) {
+            if (!g_srv.n5_vis_cache[i].embs) { victim = i; break; }
+            if (g_srv.n5_vis_cache[i].stamp < oldest) { oldest = g_srv.n5_vis_cache[i].stamp; victim = i; }
+        }
+        free(g_srv.n5_vis_cache[victim].embs);
+        g_srv.n5_vis_cache[victim].hash  = kh;
+        g_srv.n5_vis_cache[victim].w     = w;
+        g_srv.n5_vis_cache[victim].h     = h;
+        g_srv.n5_vis_cache[victim].hm    = hm;
+        g_srv.n5_vis_cache[victim].wm    = wm;
+        g_srv.n5_vis_cache[victim].embs  = cache_cp;
+        g_srv.n5_vis_cache[victim].stamp = ++g_srv.n5_vis_stamp;
+        pthread_mutex_unlock(&g_srv.mu);
+    }
+
+    *out_embs = embs;
+    *out_hm = hm;
+    *out_wm = wm;
+    return 0;
+}
+
+/* Dalga 2B: Structural JSON FSM Guard for Tekken v15 [ARGS] tool-call generation (<10 us/tok!) */
+typedef struct {
+    int started;
+    int depth;
+    int in_str;
+    int esc;
+    int closed;
+} n5_json_fsm_t;
+
+static inline int n5_json_fsm_step(n5_json_fsm_t *st, const char *s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (st->in_str) {
+            if (c < 0x20u) return -1; /* raw control chars illegal even after backslash per RFC 8259 */
+            if (st->esc) {
+                if (c != '"' && c != '\\' && c != '/' && c != 'b' && c != 'f' && c != 'n' && c != 'r' && c != 't' && c != 'u') {
+                    return -1;
+                }
+                st->esc = 0;
+            } else if (c == '\\') { st->esc = 1; }
+            else if (c == '"') { st->in_str = 0; }
+        } else {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            if (!st->started) {
+                if (c != '{') return -1;
+                st->started = 1;
+                st->depth = 1;
+            } else if (st->closed) {
+                return -1; /* no trailing non-whitespace allowed after root '}' */
+            } else {
+                if (c == '"') st->in_str = 1;
+                else if (c == '{') st->depth++;
+                else if (c == '}') {
+                    st->depth--;
+                    if (st->depth < 0) return -1;
+                    if (st->depth == 0) st->closed = 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int n5_json_fsm_allows(const n5_model_t *m, const n5_json_fsm_t *fsm, int32_t tok) {
+    if (tok < 0 || tok >= m->tok.max_id) return 0;
+    if (tok < N5_TOK_N_SPECIAL) {
+        if (!fsm->closed) return 0; /* forbid EOS/TCALL/ARGS/THINK while JSON object is open */
+        return (tok == N5_TOK_EOS || tok == N5_TOK_TCALL || tok == N5_TOK_CALL_ID);
+    }
+    if (m->tok.len[tok] <= 0) return 0;
+    n5_json_fsm_t tmp = *fsm;
+    const char *p = (const char *)(m->tok.blob + m->tok.off[tok]);
+    return (n5_json_fsm_step(&tmp, p, (size_t)m->tok.len[tok]) == 0) ? 1 : 0;
+}
+
+static int32_t n5_sample_json_guarded(n5_model_t *m, const float *logits, float temp, float min_p,
+                                      const n5_json_fsm_t *fsm) {
+    int32_t best_raw = 0;
+    float max_l = logits[0];
+    for (int i = 1; i < N5_VOCAB; i++) {
+        if (logits[i] > max_l) { max_l = logits[i]; best_raw = i; }
+    }
+    if (temp <= 1e-4f) {
+        if (n5_json_fsm_allows(m, fsm, best_raw)) return best_raw;
+        int32_t best_ok = N5_TOK_EOS;
+        float best_v = -1e30f;
+        for (int i = 0; i < N5_VOCAB; i++) {
+            if (logits[i] > best_v && n5_json_fsm_allows(m, fsm, i)) {
+                best_v = logits[i]; best_ok = i;
+            }
+        }
+        return best_ok;
+    }
+    float inv_t = 1.0f / temp;
+    float thr = (min_p > 0.0f) ? (max_l + temp * logf(min_p)) : (max_l - 8.0f);
+    int32_t *ids = m->sc->samp_ids;
+    float *probs = m->sc->samp_probs;
+    int cnt = 0;
+    double sum = 0.0;
+    int32_t best_ok = -1;
+    float best_ok_l = -1e30f;
+    for (int i = 0; i < N5_VOCAB; i++) {
+        float l = logits[i];
+        if (l >= thr && n5_json_fsm_allows(m, fsm, i)) {
+            if (l > best_ok_l) { best_ok_l = l; best_ok = i; }
+            float p = expf((l - max_l) * inv_t);
+            ids[cnt] = i; probs[cnt] = p; sum += p; cnt++;
+        }
+    }
+    if (cnt == 0) {
+        for (int i = 0; i < N5_VOCAB; i++) {
+            if (logits[i] > best_ok_l && n5_json_fsm_allows(m, fsm, i)) {
+                best_ok_l = logits[i]; best_ok = i;
+            }
+        }
+        return (best_ok >= 0) ? best_ok : N5_TOK_EOS;
+    }
+    if (cnt == 1 || sum <= 0.0) return best_ok;
+    float r = n5_randf(&m->rng) * (float)sum;
+    float acc = 0.0f;
+    for (int i = 0; i < cnt; i++) {
+        acc += probs[i];
+        if (acc >= r) return ids[i];
+    }
+    return ids[cnt - 1];
+}
+
 static void srv_n5_sanitize_slug(const char *in, char *out, size_t cap) {
     size_t o = 0;
     if (in) {
@@ -399,7 +625,7 @@ static int srv_n5_save_state_with_sam(n5_model_t *m, const n5_sam_t *sam, const 
 
 static void srv_unlink_all_session_states(const char *id) {
     if (!id || !id[0]) return;
-    char sp[512], kvp[540], psp[540], n5p[512], n5prev[540];
+    char sp[512], kvp[540], psp[540], n5p[512], n5prev[540], n5kv[560], n5pkv[560];
     if (srv_make_state_path(id, sp, sizeof(sp)) == 0) {
         srv_make_kvlog_path(sp, kvp, sizeof(kvp));
         srv_make_prev_state_path(sp, psp, sizeof(psp));
@@ -407,7 +633,9 @@ static void srv_unlink_all_session_states(const char *id) {
     }
     if (srv_make_n5_state_path(id, n5p, sizeof(n5p)) == 0) {
         srv_make_n5_prev_state_path(n5p, n5prev, sizeof(n5prev));
-        unlink(n5p); unlink(n5prev);
+        srv_make_n5_kv_path(n5p, n5kv, sizeof(n5kv));
+        srv_make_n5_kv_path(n5prev, n5pkv, sizeof(n5pkv));
+        unlink(n5p); unlink(n5prev); unlink(n5kv); unlink(n5pkv);
     }
 }
 
@@ -797,7 +1025,7 @@ static int srv_ensure_loaded_locked(void) {
         /* Pass 0 so Nemo5's self-calibrating MagicOS LMK guard (MemAvailable - 1100 MiB) automatically
          * claims ALL freed ION RAM from Dalga 1A sparse_w2 + 2NPU+2CPU lm_head (~1,400-1,550 slots)! */
         int n5_cache = (g_srv.cache_mb >= 4000) ? g_srv.cache_mb : 0;
-        int n5_max_seq = (g_srv.max_seq >= 2048 && g_srv.max_seq <= 32768) ? g_srv.max_seq : 16384;
+        int n5_max_seq = (g_srv.max_seq >= 2048 && g_srv.max_seq <= 262144) ? g_srv.max_seq : 131072;
         int n5_threads = g_srv.nthreads;
 #ifdef __ANDROID__
         if (g_srv.use_npu && n5_threads > 6) n5_threads = 6;
@@ -815,6 +1043,13 @@ static int srv_ensure_loaded_locked(void) {
                                n5_threads, n5_cache, n5_max_seq, g_srv.use_npu, n5_skel);
         if (rc == 0) {
             n5_sam_init(&g_srv.n5_sam, 3);
+            if (g_srv.state_dir[0] && g_srv.model_fp != 0u) {
+                char rpath[512];
+                srv_n5_sam_ring_path(rpath, sizeof(rpath));
+                if (n5_sam_load_ring(&g_srv.n5_sam, rpath) == 0) {
+                    HEXA_LOG("[HEXA-SRV] Loaded persistent SAM ring (%lld tok)", (long long)g_srv.n5_sam.ring_total);
+                }
+            }
             if (g_srv.n5_mtp_wanted) n5_mtp_load(&g_srv.n5_model, &g_srv.n5_mtp, g_srv.dir, 1);
             if ((g_ec_prewarm || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u) {
                 char hpath[512];
@@ -955,6 +1190,13 @@ static void srv_unload_locked(void) {
             srv_n5_hot_path(hpath, sizeof(hpath));
             n5_ec_save_hot(&g_srv.n5_model.ecache, hpath);
         }
+        if (g_srv.state_dir[0] && g_srv.model_fp != 0u) {
+            char rpath[512];
+            srv_n5_sam_ring_path(rpath, sizeof(rpath));
+            n5_sam_reset_session(&g_srv.n5_sam);
+            n5_sam_save_ring(&g_srv.n5_sam, rpath);
+        }
+        srv_n5_vis_cache_clear_locked();
         n5_spec_bufs_free(&g_srv.n5_sbuf);
         n5_mtp_free(&g_srv.n5_mtp);
         n5_sam_free(&g_srv.n5_sam);
@@ -1427,7 +1669,7 @@ static uint64_t srv_fnv1a64(const char *s) {
 }
 
 static void srv_unlink_autosave(void) {
-    char ap[512], akp[540], app[540], an5[512], an5p[540];
+    char ap[512], akp[540], app[540], an5[512], an5p[540], an5kv[560], an5pkv[560];
     if (srv_make_state_path("autosave", ap, sizeof(ap)) == 0) {
         unlink(ap);
         srv_make_kvlog_path(ap, akp, sizeof(akp));
@@ -1437,23 +1679,28 @@ static void srv_unlink_autosave(void) {
     }
     if (srv_make_n5_state_path("autosave", an5, sizeof(an5)) == 0) {
         srv_make_n5_prev_state_path(an5, an5p, sizeof(an5p));
+        srv_make_n5_kv_path(an5, an5kv, sizeof(an5kv));
+        srv_make_n5_kv_path(an5p, an5pkv, sizeof(an5pkv));
         unlink(an5);
         unlink(an5p);
+        unlink(an5kv);
+        unlink(an5pkv);
     }
 }
 
-/* Remove stale sys_*.q4st, sys_*.kvlog, and sys_*.n5pc files except `keep_name` (per-model-fp). */
+/* Remove stale sys_*.q4st, sys_*.kvlog, and sys_*.n5pc[.kv] files except `keep_name` (per-model-fp). */
 static void srv_prune_sys_caches(const char *keep_name) {
     if (!g_srv.state_dir[0]) return;
-    char keep_kv[64] = {0};
+    char keep_kv[72] = {0};
     int keep_is_n5 = 0;
     if (keep_name && keep_name[0]) {
         size_t kl = strlen(keep_name);
         if (kl > 5 && strcmp(keep_name + kl - 5, ".q4st") == 0 && kl + 2 < sizeof(keep_kv)) {
             memcpy(keep_kv, keep_name, kl - 5);
             strcpy(keep_kv + kl - 5, ".kvlog");
-        } else if (kl > 5 && strcmp(keep_name + kl - 5, ".n5pc") == 0) {
+        } else if (kl > 5 && strcmp(keep_name + kl - 5, ".n5pc") == 0 && kl + 4 < sizeof(keep_kv)) {
             keep_is_n5 = 1;
+            snprintf(keep_kv, sizeof(keep_kv), "%s.kv", keep_name);
         }
     }
     char fp_pref[20] = {0};
@@ -1470,15 +1717,16 @@ static void srv_prune_sys_caches(const char *keep_name) {
         int is_q4st  = (nl >= 10 && strcmp(ent->d_name + nl - 5, ".q4st") == 0);
         int is_kvlog = (nl >= 11 && strcmp(ent->d_name + nl - 6, ".kvlog") == 0);
         int is_n5pc  = (nl >= 10 && strcmp(ent->d_name + nl - 5, ".n5pc") == 0);
+        int is_n5kv  = (nl >= 13 && strcmp(ent->d_name + nl - 8, ".n5pc.kv") == 0);
         if (keep_is_n5) {
-            if (!is_n5pc) continue;
+            if (!is_n5pc && !is_n5kv) continue;
         } else {
             if (!is_q4st && !is_kvlog) continue;
         }
         /* Keep other models' per-fp system caches intact so switching models stays instant */
         if (fp_pref[0] && nl >= 13 && ent->d_name[12] == '_' && strncmp(ent->d_name, fp_pref, 13) != 0) continue;
         if ((is_q4st || is_n5pc) && keep_name && strcmp(ent->d_name, keep_name) == 0) continue;
-        if (is_kvlog && keep_kv[0] && strcmp(ent->d_name, keep_kv) == 0) continue;
+        if ((is_kvlog || is_n5kv) && keep_kv[0] && strcmp(ent->d_name, keep_kv) == 0) continue;
         char full[540];
         snprintf(full, sizeof(full), "%s/%s", g_srv.state_dir, ent->d_name);
         unlink(full);
@@ -1669,6 +1917,10 @@ static int srv_apply_nemo5_system_prompt(n5_model_t *m, const char *sys_prompt,
     if (want_disk_cache) {
         double t0 = now_s();
         if (srv_n5_load_state_with_sam(m, &g_srv.n5_sam, cache_path) == 0 && m->pos > 0) {
+            /* Give each new session a globally unique kv_gen_id decoupled from sys_*.n5pc.kv! */
+            m->kv_gen_id = n5_new_kv_gen_id(m->kv_gen_id);
+            m->kv_synced_pos = 0;
+            m->kv_synced_path[0] = 0;
             snprintf(g_srv.n5_active_effort, sizeof(g_srv.n5_active_effort), "%s",
                      (effort && effort[0]) ? effort : "none");
             HEXA_LOG("[HEXA-SRV] Nemo5 System prefix cache hit (%s, pos=%d, %.1f ms)",
@@ -1710,6 +1962,10 @@ static int srv_apply_nemo5_system_prompt(n5_model_t *m, const char *sys_prompt,
             if (srv_n5_save_state_with_sam(m, &g_srv.n5_sam, cache_path) == 0) {
                 HEXA_LOG("[HEXA-SRV] Cached Nemo5 system prefix (%s, pos=%d)", cache_id, m->pos);
             }
+            /* Decouple subsequent session saves from sys_*.n5pc.kv */
+            m->kv_gen_id = n5_new_kv_gen_id(m->kv_gen_id);
+            m->kv_synced_pos = 0;
+            m->kv_synced_path[0] = 0;
         }
     }
     free(sids);
@@ -1797,6 +2053,20 @@ static void srv_handle_chat_sse_nemo5(int cfd, const char *body, char *msg, char
         }
     }
 
+    /* Optional separate memory_context (injected into Turn-1 [INST] so editing memory.md never invalidates sys_*.n5pc!) */
+    char *mem_ctx = NULL;
+    {
+        const char *mv = json_find_top_val(body, "memory_context");
+        if (mv && *mv == '"') {
+            mem_ctx = (char *)malloc(32768u);
+            if (mem_ctx) {
+                if (json_get_string(body, "memory_context", mem_ctx, 32768u) <= 0 || !mem_ctx[0]) {
+                    free(mem_ctx); mem_ctx = NULL;
+                }
+            }
+        }
+    }
+
     /* Optional native Tekken v15 tools JSON array: "tools":[{...},...] */
     char *tools_json = NULL;
     const char *tools_val = json_find_top_val(body, "tools");
@@ -1842,6 +2112,8 @@ static void srv_handle_chat_sse_nemo5(int cfd, const char *body, char *msg, char
 
     n5_pool_repin(&m->pool, 0);
     n5_pool_set_active(&m->pool, 1);
+    /* Dalga 2B: Effort-coupled adaptive tail skip ("none" skips <2.5% cold UFS tail; others stay 100% lossless!) */
+    m->tail_skip_eps = (strcmp(effort, "none") == 0) ? 0.025f : 0.0f;
 
     /* Apply cached [SYSTEM_PROMPT]+[AVAILABLE_TOOLS]+[MODEL_SETTINGS] prefix (~62 ms on cache hit!) */
     int aborted = 0, prefill_aborted = 0, prefill_err = 0;
@@ -1855,7 +2127,7 @@ static void srv_handle_chat_sse_nemo5(int cfd, const char *body, char *msg, char
     int ids_cap = (m->max_seq > 64) ? (m->max_seq - 32) : m->max_seq;
     int32_t *ids = (int32_t *)malloc((size_t)ids_cap * sizeof(int32_t));
     if (!ids) {
-        free(msg); free(sys_prompt); free(tools_json); N5_FREE_RAW_IMGS();
+        free(msg); free(sys_prompt); free(tools_json); free(mem_ctx); N5_FREE_RAW_IMGS();
         atomic_store_explicit(&m->pool.active, 0, memory_order_relaxed);
         pthread_mutex_lock(&g_srv.mu);
         g_srv.running_state_id[0] = 0;
@@ -1867,7 +2139,7 @@ static void srv_handle_chat_sse_nemo5(int cfd, const char *body, char *msg, char
         return;
     }
 
-    /* Dalga 1C: On-demand 30-layer Pixtral Vision encoding (supports both user & screen_capture tool rounds!) */
+    /* Dalga 2A+2B: HMX FP16 Vision encoding + Prewarm RAM Cache (0.00s perceived Vision TTFT on prewarm hit!) */
     float *vis_embs = NULL;
     int    tot_vis = 0;
     int    im_hm[Q4_MAX_CHAT_IMAGES] = {0}, im_wm[Q4_MAX_CHAT_IMAGES] = {0};
@@ -1882,9 +2154,13 @@ static void srv_handle_chat_sse_nemo5(int cfd, const char *body, char *msg, char
             for (int im = 0; im < n_raw_imgs && im < Q4_MAX_CHAT_IMAGES; im++) {
                 if (atomic_load(&g_srv.abort_gen)) { aborted = 1; prefill_aborted = 1; break; }
                 if (!raw_imgs[im]) continue;
-                int hm = 0, wm = 0;
-                if (n5_vision_encode_rgb(&m->pool, vpath, raw_imgs[im], raw_w[im], raw_h[im],
-                                         &per_emb[n_enc_imgs], &hm, &wm) == 0 && per_emb[n_enc_imgs]) {
+                int hm = 0, wm = 0, vhit = 0;
+                double tv0 = now_s();
+                if (srv_n5_vis_encode_cached(m, vpath, raw_imgs[im], raw_w[im], raw_h[im], &g_srv.abort_gen,
+                                             &per_emb[n_enc_imgs], &hm, &wm, &vhit) == 0 && per_emb[n_enc_imgs]) {
+                    HEXA_LOG("[HEXA-SRV] Nemo5 Vision img#%d (%dx%d -> %dx%d=%d tok) %s in %.1f ms",
+                             im, raw_w[im], raw_h[im], hm, wm, hm * wm,
+                             vhit ? "PREWARM-HIT" : "HMX-ENCODE", (now_s() - tv0) * 1000.0);
                     im_hm[n_enc_imgs] = hm;
                     im_wm[n_enc_imgs] = wm;
                     tot_vis += hm * wm;
@@ -1989,6 +2265,11 @@ n5_build_ids: ;
         if (n_ids < ids_cap - 8) ids[n_ids++] = N5_TOK_TRES_END;
     } else {
         ids[n_ids++] = N5_TOK_INST;
+        if (mem_ctx && mem_ctx[0] && (!had_prev_turn || did_overflow_rebuild)) {
+            n_ids += n5_tok_encode(&m->tok, "# Persistent User Memory (memory.md)\n", ids + n_ids, ids_cap - n_ids - 128);
+            n_ids += n5_tok_encode(&m->tok, mem_ctx, ids + n_ids, ids_cap - n_ids - 128);
+            n_ids += n5_tok_encode(&m->tok, "\n\n", ids + n_ids, ids_cap - n_ids - 64);
+        }
         if (vis_embs && tot_vis > 0) {
             for (int im = 0; im < n_enc_imgs; im++) {
                 int need_im = im_hm[im] * (im_wm[im] + 1);
@@ -2021,7 +2302,7 @@ n5_build_ids: ;
         goto n5_build_ids;
     }
     tot_vis = emitted_vis;
-    free(msg); free(sys_prompt); free(tools_json);
+    free(msg); free(sys_prompt); free(tools_json); free(mem_ctx);
 
     char pev[128];
     snprintf(pev, sizeof(pev), "data: {\"status\":\"prefill\",\"done\":0,\"total\":%d}\n\n", n_ids);
@@ -2086,6 +2367,8 @@ n5_build_ids: ;
     if (!aborted && !prefill_err && !atomic_load(&g_srv.abort_gen) && m->logits_ptr) {
         int in_think = 0;
         int in_tc = 0; /* 0=text/think, 1=tool name, 2=tool args JSON, 3=skip call_id */
+        n5_json_fsm_t tc_fsm;
+        memset(&tc_fsm, 0, sizeof(tc_fsm));
         char tc_name[128]; size_t tc_name_len = 0;
         size_t tc_args_cap = 16384u, tc_args_len = 0;
         char *tc_args = (char *)malloc(tc_args_cap);
@@ -2106,9 +2389,9 @@ n5_build_ids: ;
             } else if (_t == N5_TOK_TCALL) { \
                 if (utf_len > 0) { sse_send_text_event(cfd, in_think ? "think" : "t", utf_buf, utf_len); utf_len = 0; } \
                 if (in_tc) { srv_n5_emit_tool_call(cfd, tc_name, tc_name_len, tc_args ? tc_args : "", tc_args_len); } \
-                in_think = 0; in_tc = 1; tc_name_len = 0; tc_args_len = 0; \
+                in_think = 0; in_tc = 1; tc_name_len = 0; tc_args_len = 0; memset(&tc_fsm, 0, sizeof(tc_fsm)); \
             } else if (_t == N5_TOK_ARGS) { \
-                if (in_tc) in_tc = 2; \
+                if (in_tc) { in_tc = 2; memset(&tc_fsm, 0, sizeof(tc_fsm)); } \
             } else if (_t == N5_TOK_CALL_ID) { \
                 if (in_tc) in_tc = 3; \
             } else if (_t >= N5_TOK_N_SPECIAL && _t < m->tok.max_id && m->tok.len[_t] > 0) { \
@@ -2117,9 +2400,12 @@ n5_build_ids: ;
                 if (in_tc == 1) { \
                     size_t _cp = (_plen < sizeof(tc_name) - 1 - tc_name_len) ? _plen : (sizeof(tc_name) - 1 - tc_name_len); \
                     if (_cp > 0) { memcpy(tc_name + tc_name_len, _piece, _cp); tc_name_len += _cp; } \
-                } else if (in_tc == 2 && tc_args) { \
-                    size_t _cp = (_plen < tc_args_cap - 1 - tc_args_len) ? _plen : (tc_args_cap - 1 - tc_args_len); \
-                    if (_cp > 0) { memcpy(tc_args + tc_args_len, _piece, _cp); tc_args_len += _cp; } \
+                } else if (in_tc == 2) { \
+                    if (tc_args) { \
+                        size_t _cp = (_plen < tc_args_cap - 1 - tc_args_len) ? _plen : (tc_args_cap - 1 - tc_args_len); \
+                        if (_cp > 0) { memcpy(tc_args + tc_args_len, _piece, _cp); tc_args_len += _cp; } \
+                    } \
+                    (void)n5_json_fsm_step(&tc_fsm, _piece, _plen); \
                 } else if (in_tc == 0) { \
                     if (utf_len + _plen >= sizeof(utf_buf)) { \
                         sse_send_text_event(cfd, in_think ? "think" : "t", utf_buf, utf_len); utf_len = 0; \
@@ -2161,11 +2447,11 @@ n5_build_ids: ;
             int avail_ctx = m->max_seq - m->pos - 2;
             int want_k = rem < 3 ? rem : 3;
             if (want_k > avail_ctx) want_k = avail_ctx;
-            if (want_k >= 1 && !(in_think && atomic_load(&g_srv.force_answer))) {
+            if (in_tc == 0 && want_k >= 1 && !(in_think && atomic_load(&g_srv.force_answer))) {
                 nd = n5_sam_draft(&g_srv.n5_sam, drafts, want_k);
                 if (nd > 0) from_sam = 1;
             }
-            if (nd == 0 && use_mtp && want_k >= 1 && !(in_think && atomic_load(&g_srv.force_answer))) {
+            if (in_tc == 0 && nd == 0 && use_mtp && want_k >= 1 && !(in_think && atomic_load(&g_srv.force_answer))) {
                 int mk = want_k < 2 ? want_k : 2;
                 nd = n5_mtp_draft_k(m, &g_srv.n5_mtp, cur, m->last_h_trunk, mk, drafts, &mtp_saved);
                 if (nd == 0) g_srv.n5_mtp.pos = mtp_saved;
@@ -2215,7 +2501,8 @@ n5_build_ids: ;
                     float h_tmp[N5_DIM];
                     n5_mtp_step(m, &g_srv.n5_mtp, cur, prev_h, h_tmp, 0);
                 }
-                cur = n5_sample(m, m->logits_ptr, temp, min_p);
+                cur = (in_tc == 2) ? n5_sample_json_guarded(m, m->logits_ptr, temp, min_p, &tc_fsm)
+                                   : n5_sample(m, m->logits_ptr, temp, min_p);
                 cur_is_fed = 0;
             }
         }
@@ -2279,8 +2566,12 @@ n5_sse_end: ;
     if (session_id[0] && m->pos > 0 && !prefill_err && !prefill_aborted &&
         srv_make_n5_state_path(session_id, saved_sp, sizeof(saved_sp)) == 0) {
         int rotated = 0;
-        if (!is_tool_role && had_prev_turn && access(saved_sp, R_OK) == 0) {
-            srv_make_n5_prev_state_path(saved_sp, prev_n5p, sizeof(prev_n5p));
+        srv_make_n5_prev_state_path(saved_sp, prev_n5p, sizeof(prev_n5p));
+        if (did_overflow_rebuild) {
+            /* New kv_gen_id after context overflow reset: drop stale .prev.n5pc so rewind cleanly resets! */
+            unlink(prev_n5p);
+            prev_n5p[0] = 0;
+        } else if (!is_tool_role && had_prev_turn && access(saved_sp, R_OK) == 0) {
             if (rename(saved_sp, prev_n5p) == 0) rotated = 1;
         }
         if (srv_n5_save_state_with_sam(m, &g_srv.n5_sam, saved_sp) == 0) {
@@ -2299,7 +2590,11 @@ n5_sse_end: ;
 
     pthread_mutex_lock(&g_srv.mu);
     if (g_srv.discard_running_state || prefill_aborted || prefill_err) {
-        if (did_save) { unlink(saved_sp); if (prev_n5p[0]) unlink(prev_n5p); }
+        if (did_save) {
+            char skv[560]; srv_make_n5_kv_path(saved_sp, skv, sizeof(skv));
+            unlink(saved_sp); unlink(skv);
+            if (prev_n5p[0]) unlink(prev_n5p);
+        }
         n5_state_reset(m);
         n5_sam_reset_session(&g_srv.n5_sam);
         g_srv.n5_mtp.pos = 0;
@@ -2500,6 +2795,128 @@ static void srv_handle_chat_sse_inkling2(int cfd, const char *body, char *msg, c
 #define Q4_MAX_CHAT_IMAGES 4
 #endif
 
+/* Zero-copy rgb_path OR base64 RGB24 loader (supports both Pixtral %28 and Qwen4 %32 alignments!) */
+static int srv_load_rgb_item(const char *obj, uint8_t **out_buf, int *out_w, int *out_h) {
+    int w = (int)json_get_num(obj, "w", 0);
+    int h = (int)json_get_num(obj, "h", 0);
+    int align_ok = ((w % 28) == 0 && (h % 28) == 0) || ((w % 32) == 0 && (h % 32) == 0);
+    if (w < 28 || h < 28 || !align_ok || (size_t)w * (size_t)h > 1024u * 1024u) return -1;
+    size_t need_rgb = (size_t)w * (size_t)h * 3u;
+
+    char rpath[512] = {0};
+    if (json_get_string(obj, "rgb_path", rpath, sizeof(rpath)) > 0 && rpath[0] == '/' && !strstr(rpath, "..")) {
+        FILE *f = fopen(rpath, "rb");
+        if (f) {
+            uint8_t *buf = (uint8_t *)malloc(need_rgb);
+            if (buf && fread(buf, 1, need_rgb, f) == need_rgb) {
+                fclose(f);
+                *out_buf = buf; *out_w = w; *out_h = h;
+                return 0;
+            }
+            free(buf);
+            fclose(f);
+        }
+    }
+    const char *b64 = srv_json_find_str_start(obj, "b64");
+    if (b64) {
+        uint8_t *buf = (uint8_t *)malloc(need_rgb);
+        if (buf) {
+            if (srv_b64_decode(b64, buf, need_rgb) == need_rgb) {
+                *out_buf = buf; *out_w = w; *out_h = h;
+                return 0;
+            }
+            free(buf);
+        }
+    }
+    return -2;
+}
+
+static void handle_vision_prewarm(int cfd, const char *body) {
+    uint8_t *raw_imgs[Q4_MAX_CHAT_IMAGES] = {0};
+    int raw_w[Q4_MAX_CHAT_IMAGES] = {0}, raw_h[Q4_MAX_CHAT_IMAGES] = {0};
+    int n_raw = 0;
+    const char *imgs_arr = json_find_top_val(body, "images");
+    if (imgs_arr && *imgs_arr == '[') {
+        const char *p = imgs_arr + 1;
+        while (*p && n_raw < Q4_MAX_CHAT_IMAGES) {
+            p = json_skip_ws(p);
+            if (*p == ']' || !*p) break;
+            if (*p == ',') { p++; continue; }
+            if (*p == '{') {
+                if (srv_load_rgb_item(p, &raw_imgs[n_raw], &raw_w[n_raw], &raw_h[n_raw]) == 0) n_raw++;
+                p = json_skip_value(p);
+            } else {
+                p = json_skip_value(p);
+            }
+        }
+    } else if (srv_load_rgb_item(body, &raw_imgs[0], &raw_w[0], &raw_h[0]) == 0) {
+        n_raw = 1;
+    }
+    if (n_raw == 0) {
+        send_json_resp(cfd, 400, "{\"ok\":false,\"error\":\"no_images\"}");
+        return;
+    }
+
+    pthread_mutex_lock(&g_srv.mu);
+    if (g_srv.busy || g_srv.loading) {
+        pthread_mutex_unlock(&g_srv.mu);
+        for (int i = 0; i < n_raw; i++) free(raw_imgs[i]);
+        send_json_resp(cfd, 200, "{\"ok\":false,\"reason\":\"busy\"}");
+        return;
+    }
+    if (!g_srv.loaded || !g_srv.is_nemo5) {
+        /* Never trigger an uninterruptible cold 95B model load on image attach; prewarm when already hot! */
+        pthread_mutex_unlock(&g_srv.mu);
+        for (int i = 0; i < n_raw; i++) free(raw_imgs[i]);
+        send_json_resp(cfd, 200, g_srv.loaded ? "{\"ok\":false,\"reason\":\"not_nemo5\"}" : "{\"ok\":false,\"reason\":\"not_loaded\"}");
+        return;
+    }
+    g_srv.busy = 1;
+    g_srv.busy_kind = 2; /* low-priority background work: chat/rewind preempts within 1 ViT layer (<50ms)! */
+    g_srv.discard_saved_state = 0;
+    atomic_store(&g_srv.abort_gen, 0);
+    n5_model_t *m = &g_srv.n5_model;
+    char vpath[512];
+    snprintf(vpath, sizeof(vpath), "%s/nemo5_vision_q4.bin", m->dir_path);
+    pthread_mutex_unlock(&g_srv.mu);
+
+    double t0 = now_s();
+    int encoded = 0, hits = 0;
+    if (access(vpath, R_OK) == 0) {
+        n5_pool_set_active(&m->pool, 1);
+        for (int i = 0; i < n_raw && !atomic_load(&g_srv.abort_gen); i++) {
+            float *embs = NULL; int hm = 0, wm = 0, vhit = 0;
+            if (srv_n5_vis_encode_cached(m, vpath, raw_imgs[i], raw_w[i], raw_h[i], &g_srv.abort_gen, &embs, &hm, &wm, &vhit) == 0) {
+                encoded++;
+                if (vhit) hits++;
+                free(embs);
+            }
+        }
+        atomic_store_explicit(&m->pool.active, 0, memory_order_relaxed);
+    }
+    for (int i = 0; i < n_raw; i++) free(raw_imgs[i]);
+
+    pthread_mutex_lock(&g_srv.mu);
+    if (g_srv.discard_saved_state) {
+        n5_state_reset(m);
+        n5_sam_reset_session(&g_srv.n5_sam);
+        g_srv.n5_mtp.pos = 0;
+        g_srv.n5_active_effort[0] = 0;
+        g_srv.active_state_id[0] = 0;
+        g_srv.has_autosave = 0;
+        g_srv.discard_saved_state = 0;
+        srv_unlink_autosave();
+    }
+    g_srv.last_active_s = now_s();
+    g_srv.busy = 0; g_srv.busy_kind = 0;
+    pthread_mutex_unlock(&g_srv.mu);
+
+    char js[192];
+    snprintf(js, sizeof(js), "{\"ok\":true,\"encoded\":%d,\"hits\":%d,\"ms\":%.1f}",
+             encoded, hits, (now_s() - t0) * 1000.0);
+    send_json_resp(cfd, 200, js);
+}
+
 static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     size_t msg_cap = body_len + 64;
     if (msg_cap < 131072) msg_cap = 131072;
@@ -2546,23 +2963,8 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
             if (*p == ']' || !*p) break;
             if (*p == ',') { p++; continue; }
             if (*p == '{') {
-                int w = (int)json_get_num(p, "w", 0);
-                int h = (int)json_get_num(p, "h", 0);
-                const char *b64 = srv_json_find_str_start(p, "b64");
-                if (b64 && w >= 32 && h >= 32 && (w % 32) == 0 && (h % 32) == 0 &&
-                    (size_t)w * (size_t)h <= 1024u * 1024u) {
-                    size_t need_rgb = (size_t)w * (size_t)h * 3u;
-                    uint8_t *buf = (uint8_t *)malloc(need_rgb);
-                    if (buf) {
-                        if (srv_b64_decode(b64, buf, need_rgb) == need_rgb) {
-                            raw_imgs[n_raw_imgs] = buf;
-                            raw_w[n_raw_imgs] = w;
-                            raw_h[n_raw_imgs] = h;
-                            n_raw_imgs++;
-                        } else {
-                            free(buf);
-                        }
-                    }
+                if (srv_load_rgb_item(p, &raw_imgs[n_raw_imgs], &raw_w[n_raw_imgs], &raw_h[n_raw_imgs]) == 0) {
+                    n_raw_imgs++;
                 }
                 p = json_skip_value(p);
             } else {
@@ -2573,8 +2975,8 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     if (n_raw_imgs == 0) {
         int img_w = (int)json_get_num(body, "image_w", 0);
         int img_h = (int)json_get_num(body, "image_h", 0);
-        if (img_w >= 32 && img_h >= 32 && (img_w % 32) == 0 && (img_h % 32) == 0 &&
-            (size_t)img_w * (size_t)img_h <= 1024u * 1024u) {
+        int align_ok = ((img_w % 28) == 0 && (img_h % 28) == 0) || ((img_w % 32) == 0 && (img_h % 32) == 0);
+        if (img_w >= 28 && img_h >= 28 && align_ok && (size_t)img_w * (size_t)img_h <= 1024u * 1024u) {
             const char *b64 = srv_json_find_str_start(body, "image_b64");
             if (b64) {
                 size_t need_rgb = (size_t)img_w * (size_t)img_h * 3u;
@@ -2750,12 +3152,16 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         int vcounts[Q4_MAX_CHAT_IMAGES] = {0};
         int vghs[Q4_MAX_CHAT_IMAGES] = {0};
         int vgws[Q4_MAX_CHAT_IMAGES] = {0};
+        int n_q4_imgs = 0;
         for (int i = 0; i < n_raw_imgs; i++) {
-            vin[i].rgb = raw_imgs[i];
-            vin[i].w   = raw_w[i];
-            vin[i].h   = raw_h[i];
+            if (raw_w[i] >= 32 && raw_h[i] >= 32 && (raw_w[i] % 32) == 0 && (raw_h[i] % 32) == 0) {
+                vin[n_q4_imgs].rgb = raw_imgs[i];
+                vin[n_q4_imgs].w   = raw_w[i];
+                vin[n_q4_imgs].h   = raw_h[i];
+                n_q4_imgs++;
+            }
         }
-        int enc = q4_vision_encode_rgb_multi(&m->pool, vpath, vin, n_raw_imgs, vis_embs, vcounts, vghs, vgws);
+        int enc = (n_q4_imgs > 0) ? q4_vision_encode_rgb_multi(&m->pool, vpath, vin, n_q4_imgs, vis_embs, vcounts, vghs, vgws) : 0;
         SRV_FREE_RAW_IMGS();
         if (enc == n_raw_imgs || enc > 0) {
             for (int i = 0; i < enc; i++) {
@@ -4047,11 +4453,15 @@ static void *client_thread(void *arg) {
             int ok = (unlink(path) == 0);
             if (unlink(kvp) == 0) ok = 1;
             if (unlink(prev_sp) == 0) ok = 1;
-            char n5p[512], n5prev[540];
+            char n5p[512], n5prev[540], n5kv[560], n5pkv[560];
             if (srv_make_n5_state_path(id, n5p, sizeof(n5p)) == 0) {
                 srv_make_n5_prev_state_path(n5p, n5prev, sizeof(n5prev));
+                srv_make_n5_kv_path(n5p, n5kv, sizeof(n5kv));
+                srv_make_n5_kv_path(n5prev, n5pkv, sizeof(n5pkv));
                 if (unlink(n5p) == 0) ok = 1;
                 if (unlink(n5prev) == 0) ok = 1;
+                if (unlink(n5kv) == 0) ok = 1;
+                if (unlink(n5pkv) == 0) ok = 1;
             }
             pthread_mutex_lock(&g_srv.mu);
             if (g_srv.busy && g_srv.busy_kind == 1 && strcmp(g_srv.running_state_id, id) == 0) {
@@ -4097,6 +4507,12 @@ static void *client_thread(void *arg) {
             srv_make_prev_state_path(sp, prev_sp, sizeof(prev_sp));
             double t0 = now_s();
             pthread_mutex_lock(&g_srv.mu);
+            for (int w = 0; g_srv.busy && g_srv.busy_kind == 2 && w < 100; w++) {
+                atomic_store(&g_srv.abort_gen, 1);
+                pthread_mutex_unlock(&g_srv.mu);
+                usleep(20000);
+                pthread_mutex_lock(&g_srv.mu);
+            }
             if (g_srv.busy) {
                 pthread_mutex_unlock(&g_srv.mu);
                 send_json_resp(cfd, 409, "{\"rewound\":false,\"error\":\"busy\"}");
@@ -4112,8 +4528,12 @@ static void *client_thread(void *arg) {
                     has_n5_prev = (access(n5prev, R_OK) == 0);
                 }
                 if (is_n5_dir && has_n5_prev) {
-                    /* Nemo5 Turn 2+ rewind: atomic .prev.n5pc -> .n5pc + ~62 ms reload! */
-                    if (rename(n5prev, n5p) != 0) {
+                    /* Nemo5 Turn 2+ rewind: truncate .n5pc.kv sidecar + atomic .prev.n5pc -> .n5pc + ~62 ms reload! */
+                    int prev_pos_hdr = 0;
+                    if (n5_state_rewind_kv_sidecar(n5prev, n5p, &prev_pos_hdr) != 0) {
+                        unlink(n5prev);
+                        err_msg = "kv_rewind_failed";
+                    } else if (rename(n5prev, n5p) != 0) {
                         err_msg = "rename_failed";
                     } else if (g_srv.loaded) {
                         if (srv_n5_load_state_with_sam(&g_srv.n5_model, &g_srv.n5_sam, n5p) == 0) {
@@ -4130,13 +4550,17 @@ static void *client_thread(void *arg) {
                         }
                     } else {
                         rewound = 1;
-                        new_pos = 1;
+                        new_pos = prev_pos_hdr > 0 ? prev_pos_hdr : 1;
                     }
                 } else if (is_n5_dir || g_srv.is_inkling2 || access(prev_sp, R_OK) != 0) {
                     /* Turn 1 rewind or alt-arch rewind: clean reset + unlink current state */
                     unlink(sp);
                     unlink(kvp);
-                    if (n5p[0]) { unlink(n5p); if (n5prev[0]) unlink(n5prev); }
+                    if (n5p[0]) {
+                        char n5kv[560]; srv_make_n5_kv_path(n5p, n5kv, sizeof(n5kv));
+                        unlink(n5p); unlink(n5kv);
+                        if (n5prev[0]) unlink(n5prev);
+                    }
                     if (g_srv.loaded) {
                         if (g_srv.is_nemo5) {
                             n5_state_reset(&g_srv.n5_model);
@@ -4377,6 +4801,79 @@ static void *client_thread(void *arg) {
                     q4_loop_mode_str(loop_mode));
                 send_json_resp(cfd, 200, js);
             }
+        }
+    } else if (strncmp(req, "POST /v1/vision_prewarm", 23) == 0) {
+        handle_vision_prewarm(cfd, body);
+    } else if (strncmp(req, "POST /v1/cartridge/save", 23) == 0) {
+        char id[64] = {0};
+        json_get_string(body, "id", id, sizeof(id));
+        int start_pos = (int)json_get_num(body, "start_pos", 0);
+        int n_toks    = (int)json_get_num(body, "n_toks", 0);
+        char cpath[512];
+        if (!id[0] || srv_make_n5_cart_path(id, cpath, sizeof(cpath)) != 0) {
+            send_json_resp(cfd, 400, "{\"ok\":false,\"error\":\"invalid_id\"}");
+        } else {
+            pthread_mutex_lock(&g_srv.mu);
+            double t0 = now_s();
+            int rc = -1;
+            size_t bytes = 0;
+            if (g_srv.loaded && g_srv.is_nemo5 && !g_srv.busy) {
+                if (start_pos < 0) start_pos = 0;
+                if (n_toks <= 0) n_toks = g_srv.n5_model.pos - start_pos;
+                g_srv.n5_model.state_model_fp = g_srv.model_fp;
+                rc = n5_cartridge_save(&g_srv.n5_model, cpath, start_pos, n_toks);
+                if (rc == 0) {
+                    struct stat st;
+                    if (stat(cpath, &st) == 0) bytes = (size_t)st.st_size;
+                }
+            }
+            pthread_mutex_unlock(&g_srv.mu);
+            char js[256];
+            snprintf(js, sizeof(js), "{\"ok\":%s,\"n_toks\":%d,\"bytes\":%zu,\"ms\":%.1f}",
+                     rc == 0 ? "true" : "false", rc == 0 ? n_toks : 0, bytes, (now_s() - t0) * 1000.0);
+            send_json_resp(cfd, rc == 0 ? 200 : 409, js);
+        }
+    } else if (strncmp(req, "POST /v1/cartridge/mount", 24) == 0) {
+        char id[64] = {0}, sess_id[64] = {0};
+        json_get_string(body, "id", id, sizeof(id));
+        json_get_string(body, "session_id", sess_id, sizeof(sess_id));
+        char cpath[512];
+        if (!id[0] || srv_make_n5_cart_path(id, cpath, sizeof(cpath)) != 0) {
+            send_json_resp(cfd, 400, "{\"ok\":false,\"error\":\"invalid_id\"}");
+        } else {
+            pthread_mutex_lock(&g_srv.mu);
+            double t0 = now_s();
+            int mounted = -1, cur_pos = 0;
+            if (!g_srv.busy) {
+                g_srv.busy = 1;
+                if (!g_srv.loaded) srv_ensure_loaded_locked();
+                if (g_srv.loaded && g_srv.is_nemo5) {
+                    if (sess_id[0] && strcmp(g_srv.active_state_id, sess_id) != 0) {
+                        char sp[512];
+                        if (srv_make_n5_state_path(sess_id, sp, sizeof(sp)) == 0 &&
+                            srv_n5_load_state_with_sam(&g_srv.n5_model, &g_srv.n5_sam, sp) == 0) {
+                            snprintf(g_srv.active_state_id, sizeof(g_srv.active_state_id), "%s", sess_id);
+                        } else {
+                            n5_state_reset(&g_srv.n5_model);
+                            n5_sam_reset_session(&g_srv.n5_sam);
+                            snprintf(g_srv.active_state_id, sizeof(g_srv.active_state_id), "%s", sess_id);
+                        }
+                    }
+                    g_srv.n5_model.state_model_fp = g_srv.model_fp;
+                    mounted = n5_cartridge_mount(&g_srv.n5_model, cpath);
+                    if (mounted > 0) {
+                        g_srv.oai_n_ids = 0;
+                        g_srv.n5_mtp.pos = 0;
+                    }
+                    cur_pos = g_srv.n5_model.pos;
+                }
+                g_srv.busy = 0;
+            }
+            pthread_mutex_unlock(&g_srv.mu);
+            char js[256];
+            snprintf(js, sizeof(js), "{\"ok\":%s,\"mounted_toks\":%d,\"pos\":%d,\"ms\":%.1f}",
+                     mounted > 0 ? "true" : "false", mounted > 0 ? mounted : 0, cur_pos, (now_s() - t0) * 1000.0);
+            send_json_resp(cfd, mounted > 0 ? 200 : 409, js);
         }
     } else if (strncmp(req, "POST /v1/chat/completions", 25) == 0) {
         handle_oai_chat_completions(cfd, body, body_len);

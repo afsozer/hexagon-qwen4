@@ -389,20 +389,12 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
         }
     }
 
-    /* Reset live Nemo5 state (OpenAI endpoint is stateless per request; caches static prefix via sys_*.n5pc!) */
-    n5_state_reset(m);
-    n5_sam_reset_session(&g_srv.n5_sam);
-    g_srv.n5_mtp.pos = 0;
-    g_srv.n5_active_effort[0] = 0;
-    g_srv.oai_n_ids = 0;
+    /* Keep g_srv.mu unlocked during tokenization & prefix matching (g_srv.busy == 1 grants exclusive engine access!) */
     pthread_mutex_unlock(&g_srv.mu);
 
     n5_pool_repin(&m->pool, 0);
     n5_pool_set_active(&m->pool, 1);
-
-    if (sys_text || tools_json) {
-        srv_apply_nemo5_system_prompt(m, sys_text ? sys_text : "", tools_json, effort);
-    }
+    m->tail_skip_eps = (strcmp(effort, "none") == 0) ? 0.025f : 0.0f;
 
     int ids_cap = (m->max_seq > 64) ? (m->max_seq - 64) : m->max_seq;
     int32_t *ids = (int32_t *)malloc((size_t)ids_cap * sizeof(int32_t));
@@ -416,20 +408,19 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
         return;
     }
 
+    /* 1. Build complete Tekken v15 token sequence from pos=0 to enable exact RAM + disk KV prefix reuse! */
     int n_ids = 0;
-    if (m->pos == 0) {
-        ids[n_ids++] = N5_TOK_BOS;
-        if (sys_text && sys_text[0]) {
-            ids[n_ids++] = N5_TOK_SYS;
-            n_ids += n5_tok_encode(&m->tok, sys_text, ids + n_ids, ids_cap - n_ids - 512);
-            ids[n_ids++] = N5_TOK_SYS_END;
-        }
-        if (tools_json) {
-            n_ids += n5_tok_append_available_tools(&m->tok, tools_json, ids + n_ids, ids_cap - n_ids - 256);
-        }
-        n_ids += n5_tok_append_model_settings(&m->tok, effort, ids + n_ids, ids_cap - n_ids - 128);
+    ids[n_ids++] = N5_TOK_BOS;
+    if (sys_text && sys_text[0]) {
+        ids[n_ids++] = N5_TOK_SYS;
+        n_ids += n5_tok_encode(&m->tok, sys_text, ids + n_ids, ids_cap - n_ids - 512);
+        ids[n_ids++] = N5_TOK_SYS_END;
     }
-    free(tools_json);
+    if (tools_json) {
+        n_ids += n5_tok_append_available_tools(&m->tok, tools_json, ids + n_ids, ids_cap - n_ids - 256);
+    }
+    n_ids += n5_tok_append_model_settings(&m->tok, effort, ids + n_ids, ids_cap - n_ids - 128);
+    int sys_end_n = n_ids;
 
     /* Encode user/assistant/tool messages in exact Tekken v15 format */
     {
@@ -455,6 +446,7 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
                         n_ids += n5_tok_append_tool_result(&m->tok, csb.buf ? csb.buf : "", ids + n_ids, ids_cap - n_ids - 32);
                     } else {
                         const char *rcv = json_find_top_val(p, "reasoning_content");
+                        int emitted_think_hist = 0;
                         if (rcv && *json_skip_ws(rcv) == '"') {
                             oai_sb_t rcsb; oai_sb_init(&rcsb, 128);
                             oai_json_decode_str(json_skip_ws(rcv), &rcsb);
@@ -462,8 +454,14 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
                                 ids[n_ids++] = N5_TOK_THINK;
                                 n_ids += n5_tok_encode(&m->tok, rcsb.buf, ids + n_ids, ids_cap - n_ids - 32);
                                 ids[n_ids++] = N5_TOK_THINK_END;
+                                emitted_think_hist = 1;
                             }
                             oai_sb_free(&rcsb);
+                        }
+                        if (!emitted_think_hist && strcmp(effort, "none") == 0 && n_ids + 2 < ids_cap - 48) {
+                            /* Match Turn 1's prefilled empty [THINK][/THINK] so Turn 2+ gets 100% RAM prefix hit! */
+                            ids[n_ids++] = N5_TOK_THINK;
+                            ids[n_ids++] = N5_TOK_THINK_END;
                         }
                         if (csb.len > 0) n_ids += n5_tok_encode(&m->tok, csb.buf, ids + n_ids, ids_cap - n_ids - 32);
                         const char *tcv = json_find_top_val(p, "tool_calls");
@@ -512,18 +510,57 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
         ids[n_ids++] = N5_TOK_THINK_END;
     }
 
-    int prompt_tokens = m->pos + n_ids;
-    int prefill_rc = 0;
-    n5_set_sampling_margin(m, temp, 0.005f);
-    for (int i = 0; i < n_ids; i++) n5_sam_feed(&g_srv.n5_sam, ids[i]);
-    if (n_ids >= 4) {
-        prefill_rc = n5_prefill_batch_ex(m, ids, n_ids, 1, &g_srv.abort_gen);
-    } else if (n_ids > 0) {
-        for (int i = 0; i < n_ids; i++) {
-            if (atomic_load(&g_srv.abort_gen)) { prefill_rc = 1; break; }
-            if (n5_forward_token(m, ids[i], i == n_ids - 1) != 0) { prefill_rc = -1; break; }
+    /* 2. Dalga 2B: Multi-turn OpenAI KV Prefix Reuse (0ms live RAM hit -> 62ms sys_*.n5pc disk hit -> fresh prefill!) */
+    int cached_tokens = 0;
+    if (g_srv.oai_ids && g_srv.oai_n_ids > 0 && m->pos == g_srv.oai_n_ids &&
+        g_srv.oai_n_ids < n_ids && n_ids + 64 < m->max_seq &&
+        memcmp(ids, g_srv.oai_ids, (size_t)g_srv.oai_n_ids * sizeof(int32_t)) == 0) {
+        cached_tokens = g_srv.oai_n_ids;
+    } else {
+        n5_state_reset(m);
+        n5_sam_reset_session(&g_srv.n5_sam);
+        g_srv.n5_mtp.pos = 0;
+        g_srv.n5_active_effort[0] = 0;
+        g_srv.oai_n_ids = 0;
+        if ((sys_text && sys_text[0]) || tools_json) {
+            srv_apply_nemo5_system_prompt(m, sys_text ? sys_text : "", tools_json, effort);
+            if (m->pos == sys_end_n && sys_end_n < n_ids) cached_tokens = sys_end_n;
+            else if (m->pos > 0) { n5_state_reset(m); n5_sam_reset_session(&g_srv.n5_sam); }
         }
     }
+    free(tools_json);
+
+    int prefill_n = n_ids - cached_tokens;
+    const int32_t *prefill_ids = ids + cached_tokens;
+    int prompt_tokens = n_ids;
+    int prefill_rc = 0;
+    double tpf0 = now_s();
+    n5_set_sampling_margin(m, temp, 0.005f);
+    for (int i = 0; i < prefill_n; i++) n5_sam_feed(&g_srv.n5_sam, prefill_ids[i]);
+    if (prefill_n >= 4) {
+        prefill_rc = n5_prefill_batch_ex(m, prefill_ids, prefill_n, 1, &g_srv.abort_gen);
+    } else if (prefill_n > 0) {
+        for (int i = 0; i < prefill_n; i++) {
+            if (atomic_load(&g_srv.abort_gen)) { prefill_rc = 1; break; }
+            if (n5_forward_token(m, prefill_ids[i], i == prefill_n - 1) != 0) { prefill_rc = -1; break; }
+        }
+    }
+    if (prefill_rc == 0 && m->pos == n_ids) {
+        if (n_ids + 256 > g_srv.oai_cap) {
+            int ncap = (g_srv.oai_cap > 0) ? g_srv.oai_cap * 2 : 4096;
+            while (ncap < n_ids + 512) ncap *= 2;
+            int32_t *ni = (int32_t *)realloc(g_srv.oai_ids, (size_t)ncap * sizeof(int32_t));
+            if (ni) { g_srv.oai_ids = ni; g_srv.oai_cap = ncap; }
+        }
+        if (g_srv.oai_ids && g_srv.oai_cap >= n_ids) {
+            memcpy(g_srv.oai_ids, ids, (size_t)n_ids * sizeof(int32_t));
+            g_srv.oai_n_ids = n_ids;
+        }
+    } else {
+        g_srv.oai_n_ids = 0;
+    }
+    HEXA_LOG("[OPENAI-N5] /v1/chat/completions prompt=%d cached=%d prefill=%d (%.1f ms) effort=%s stream=%d tools=%d",
+             n_ids, cached_tokens, prefill_n, (now_s() - tpf0) * 1000.0, effort, stream, has_tools);
     free(ids);
 
     long created = (long)time(NULL);
@@ -550,6 +587,8 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
     int n_tcs = 0;
 
     int in_think = 0, in_tc = 0;
+    n5_json_fsm_t tc_fsm;
+    memset(&tc_fsm, 0, sizeof(tc_fsm));
     char tc_name[128]; size_t tc_name_len = 0;
     size_t tc_args_cap = 16384u, tc_args_len = 0;
     char *tc_args = (char *)malloc(tc_args_cap);
@@ -559,6 +598,15 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
     double td0 = now_s();
     float min_p = 0.005f;
     int trunc_budget = (m->exp_fmt == N5_EXP_FMT_Q233_5L) ? 160 : 110;
+
+    #define N5_OAI_RECORD_COMMITTED(T_) do { \
+        if (g_srv.oai_n_ids >= g_srv.oai_cap) { \
+            int _nc = (g_srv.oai_cap > 0) ? (g_srv.oai_cap * 2) : 4096; \
+            int32_t *_ni = (int32_t *)realloc(g_srv.oai_ids, (size_t)_nc * sizeof(int32_t)); \
+            if (_ni) { g_srv.oai_ids = _ni; g_srv.oai_cap = _nc; } \
+        } \
+        if (g_srv.oai_ids && g_srv.oai_n_ids < g_srv.oai_cap) g_srv.oai_ids[g_srv.oai_n_ids++] = (T_); \
+    } while (0)
 
     #define N5_OAI_FLUSH_TC() do { \
         if (in_tc && tc_name_len > 0 && n_tcs < OAI_MAX_TOOL_CALLS) { \
@@ -611,9 +659,9 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
                 utf_len = 0; \
             } \
             if (in_tc) { N5_OAI_FLUSH_TC(); } \
-            in_think = 0; in_tc = 1; tc_name_len = 0; tc_args_len = 0; \
+            in_think = 0; in_tc = 1; tc_name_len = 0; tc_args_len = 0; memset(&tc_fsm, 0, sizeof(tc_fsm)); \
         } else if (_t == N5_TOK_ARGS) { \
-            if (in_tc) in_tc = 2; \
+            if (in_tc) { in_tc = 2; memset(&tc_fsm, 0, sizeof(tc_fsm)); } \
         } else if (_t == N5_TOK_CALL_ID) { \
             if (in_tc) in_tc = 3; \
         } else if (_t >= N5_TOK_N_SPECIAL && _t < m->tok.max_id && m->tok.len[_t] > 0) { \
@@ -622,9 +670,12 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
             if (in_tc == 1) { \
                 size_t _cp = (_plen < sizeof(tc_name) - 1 - tc_name_len) ? _plen : (sizeof(tc_name) - 1 - tc_name_len); \
                 if (_cp > 0) { memcpy(tc_name + tc_name_len, _piece, _cp); tc_name_len += _cp; } \
-            } else if (in_tc == 2 && tc_args) { \
-                size_t _cp = (_plen < tc_args_cap - 1 - tc_args_len) ? _plen : (tc_args_cap - 1 - tc_args_len); \
-                if (_cp > 0) { memcpy(tc_args + tc_args_len, _piece, _cp); tc_args_len += _cp; } \
+            } else if (in_tc == 2) { \
+                if (tc_args) { \
+                    size_t _cp = (_plen < tc_args_cap - 1 - tc_args_len) ? _plen : (tc_args_cap - 1 - tc_args_len); \
+                    if (_cp > 0) { memcpy(tc_args + tc_args_len, _piece, _cp); tc_args_len += _cp; } \
+                } \
+                (void)n5_json_fsm_step(&tc_fsm, _piece, _plen); \
             } else if (in_tc == 0) { \
                 if (utf_len + _plen >= sizeof(utf_buf)) { \
                     if (stream) oai_sse_send_text(cfd, cmpl_id, created, model_out, in_think ? "reasoning_content" : "content", utf_buf, utf_len); \
@@ -647,10 +698,12 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
 
     if (prefill_rc == 0 && !atomic_load(&g_srv.abort_gen) && m->logits_ptr) {
         int32_t cur = n5_sample(m, m->logits_ptr, temp, min_p);
+        int cur_is_fed = 0;
         while (generated < max_tokens && cur != N5_TOK_EOS) {
             N5_OAI_CONSUME(cur);
             n5_sam_feed(&g_srv.n5_sam, cur);
             generated++;
+            cur_is_fed = 0;
             if (generated >= max_tokens || atomic_load(&g_srv.abort_gen) || m->pos + 2 >= m->max_seq) break;
 
             int32_t drafts[3];
@@ -658,30 +711,50 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
             int avail_ctx = m->max_seq - m->pos - 1;
             int want_k = rem < 3 ? rem : 3;
             if (want_k > avail_ctx) want_k = avail_ctx;
-            int nd = (want_k >= 1) ? n5_sam_draft(&g_srv.n5_sam, drafts, want_k) : 0;
+            int nd = (in_tc == 0 && want_k >= 1) ? n5_sam_draft(&g_srv.n5_sam, drafts, want_k) : 0;
             if (nd > 0 && m->pos + 1 + nd <= m->max_seq) {
                 int n_acc = 0; int32_t bonus = N5_TOK_EOS;
                 float next_h[N5_DIM];
                 if (n5_verify_batch(m, &g_srv.n5_sbuf, cur, drafts, nd, temp, min_p, trunc_budget,
-                                    &n_acc, &bonus, next_h) != 0) break;
+                                    &n_acc, &bonus, next_h) != 0) { cur_is_fed = 1; break; }
+                cur_is_fed = 1;
+                N5_OAI_RECORD_COMMITTED(cur);
+                for (int k = 0; k < n_acc; k++) N5_OAI_RECORD_COMMITTED(drafts[k]);
                 memcpy(m->last_h_trunk, next_h, sizeof(next_h));
                 g_srv.n5_sam.rounds++; g_srv.n5_sam.drafts += (uint64_t)nd; g_srv.n5_sam.accepted += (uint64_t)n_acc;
                 if (n_acc == 0) { g_srv.n5_sam.streak = 0; g_srv.n5_sam.cooldown = 4; } else g_srv.n5_sam.streak++;
                 for (int k = 0; k < n_acc && generated < max_tokens; k++) {
-                    if (drafts[k] == N5_TOK_EOS) { hit_eos = 1; goto n5_oai_end; }
+                    if (drafts[k] == N5_TOK_EOS) { hit_eos = 1; cur = N5_TOK_EOS; cur_is_fed = 1; goto n5_oai_end; }
                     N5_OAI_CONSUME(drafts[k]);
                     n5_sam_feed(&g_srv.n5_sam, drafts[k]);
                     generated++;
                 }
                 cur = bonus;
+                cur_is_fed = (generated >= max_tokens && cur != N5_TOK_EOS) ? 1 : 0;
             } else {
-                if (n5_forward_token(m, cur, 1) != 0 || !m->logits_ptr) break;
-                cur = n5_sample(m, m->logits_ptr, temp, min_p);
+                if (n5_forward_token(m, cur, 1) != 0 || !m->logits_ptr) { cur_is_fed = 1; break; }
+                cur_is_fed = 1;
+                N5_OAI_RECORD_COMMITTED(cur);
+                cur = (in_tc == 2) ? n5_sample_json_guarded(m, m->logits_ptr, temp, min_p, &tc_fsm)
+                                   : n5_sample(m, m->logits_ptr, temp, min_p);
+                cur_is_fed = 0;
             }
         }
-        if (cur == N5_TOK_EOS) hit_eos = 1;
+        if (cur == N5_TOK_EOS) {
+            hit_eos = 1;
+            if (!cur_is_fed && m->pos + 1 < m->max_seq) {
+                if (n5_forward_token(m, N5_TOK_EOS, 0) == 0) {
+                    N5_OAI_RECORD_COMMITTED(N5_TOK_EOS);
+                    n5_sam_feed(&g_srv.n5_sam, N5_TOK_EOS);
+                }
+            }
+        } else if (!cur_is_fed && generated > 0 && cur >= 0 && m->pos + 1 < m->max_seq) {
+            if (n5_forward_token(m, cur, 0) == 0) N5_OAI_RECORD_COMMITTED(cur);
+        }
     }
 n5_oai_end: ;
+    if (m->pos != g_srv.oai_n_ids) g_srv.oai_n_ids = 0;
+    #undef N5_OAI_RECORD_COMMITTED
     if (utf_len > 0) {
         if (stream) oai_sse_send_text(cfd, cmpl_id, created, model_out, in_think ? "reasoning_content" : "content", utf_buf, utf_len);
         else oai_sb_append(in_think ? &think_sb : &content_sb, (const char *)utf_buf, utf_len);

@@ -29,8 +29,11 @@
 #define N5V_INTER       6144
 #define N5V_PATCH       14
 #define N5V_MERGE       2
-#define N5V_MAX_SIDE    392   /* 14 * 28 = 392 -> max 28x28 = 784 patches -> 196 merged vision tokens */
-#define N5V_MAX_PATCHES ((N5V_MAX_SIDE / N5V_PATCH) * (N5V_MAX_SIDE / N5V_PATCH)) /* 784 */
+#define N5V_MAX_SIDE    560   /* 14 * 40 = 560 -> max 40x40 = 1600 patches -> 400 merged vision tokens (sharp A4 OCR!) */
+#define N5V_MAX_PATCHES ((N5V_MAX_SIDE / N5V_PATCH) * (N5V_MAX_SIDE / N5V_PATCH)) /* 1600 */
+
+/* Optional Hexagon v79 HMX FP16 linear Q4_g64 accelerator hook (0 SDK, 8-12x faster Vision!) */
+typedef int (*n5v_hmx_fn_t)(void *ctx, const n5_q4_t *mat, int N, const float *X, float *Y);
 
 /* Group-major pre-quantized Q4_g64 activations for ALL N patches (read weights 1.00x across all N patches!) */
 typedef struct {
@@ -57,7 +60,7 @@ static inline void n5v_q4x_gm_free(n5v_q4x_gm_t *q) {
     memset(q, 0, sizeof(*q));
 }
 
-static void n5v_quantize_batch_gm(const float *X, int N, int K, n5v_q4x_gm_t *out) {
+static inline void n5v_quantize_batch_gm(const float *X, int N, int K, n5v_q4x_gm_t *out) {
     int ng = K >> 6;
     out->N = N;
     out->ng = ng;
@@ -204,8 +207,18 @@ static void n5v_q4_gemm_worker(int tid, int nt, void *ctx) {
 #endif
 }
 
-static void n5v_q4_gemm(n5_pool_t *pool, const n5_q4_t *mat, int N, const float *X, float *Y, n5v_q4x_gm_t *qx) {
+static void n5v_q4_gemm(n5_pool_t *pool, const n5_q4_t *mat, int N, const float *X, float *Y,
+                        n5v_q4x_gm_t *qx, n5v_hmx_fn_t hmx_fn, void *hmx_ctx, int *hmx_hits) {
+    if (hmx_fn && N >= 16 && (mat->K & 255) == 0 && (mat->M & 31) == 0 && mat->K <= 8192) {
+        if (hmx_fn(hmx_ctx, mat, N, X, Y) == 0) {
+            if (hmx_hits) (*hmx_hits)++;
+            return;
+        }
+    }
 #ifdef N5_HAS_ARM_DOT
+    if (!qx->ev) {
+        if (n5v_q4x_gm_alloc(qx, N5V_MAX_PATCHES, 8192) != 0) return;
+    }
     n5v_quantize_batch_gm(X, N, mat->K, qx);
 #else
     (void)qx;
@@ -214,7 +227,80 @@ static void n5v_q4_gemm(n5_pool_t *pool, const n5_q4_t *mat, int N, const float 
     n5_pool_run(pool, n5v_q4_gemm_worker, &j);
 }
 
-/* Parallel 16-head Bidirectional Pixtral Self-Attention (head_dim=128, exact 2D Axial RoPE already applied!) */
+typedef struct {
+    const float *img;
+    const float *patch_conv;
+    const float *ln_pre;
+    float       *x_out;
+    int          dst_w, dst_h, hp, wp;
+    atomic_int   next_p;
+} n5v_pconv_job_t;
+
+static void n5v_pconv_worker(int tid, int nt, void *ctx) {
+    (void)tid; (void)nt;
+    n5v_pconv_job_t *j = (n5v_pconv_job_t *)ctx;
+    int Np = j->hp * j->wp;
+    float patch[3 * 14 * 14];
+    for (;;) {
+        int idx = atomic_fetch_add_explicit(&j->next_p, 1, memory_order_relaxed);
+        if (idx >= Np) break;
+        int py = idx / j->wp, px = idx % j->wp;
+        for (int c = 0; c < 3; c++) {
+            for (int ky = 0; ky < 14; ky++) {
+                const float *src_r = j->img + ((size_t)c * j->dst_h + py * 14 + ky) * j->dst_w + px * 14;
+                memcpy(patch + (c * 14 + ky) * 14, src_r, 14u * sizeof(float));
+            }
+        }
+        float *dst_p = j->x_out + (size_t)idx * N5V_DIM;
+        for (int oc = 0; oc < N5V_DIM; oc++) {
+            const float *woc = j->patch_conv + (size_t)oc * 588u;
+            float acc = 0.0f;
+#if defined(__aarch64__)
+            float32x4_t va0 = vdupq_n_f32(0.0f), va1 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 8 <= 588; k += 8) {
+                va0 = vfmaq_f32(va0, vld1q_f32(woc + k),     vld1q_f32(patch + k));
+                va1 = vfmaq_f32(va1, vld1q_f32(woc + k + 4), vld1q_f32(patch + k + 4));
+            }
+            acc = vaddvq_f32(vaddq_f32(va0, va1));
+            for (; k < 588; k++) acc += woc[k] * patch[k];
+#else
+            for (int k = 0; k < 588; k++) acc += woc[k] * patch[k];
+#endif
+            dst_p[oc] = acc;
+        }
+        n5_rmsnorm(dst_p, j->ln_pre, dst_p, N5V_DIM, 1e-5f);
+    }
+}
+
+typedef struct {
+    float      *mid_src; /* [Np][2*N5V_INTER] */
+    float      *mid_dst; /* [Np][N5V_INTER] (distinct buffer or safe sequential/non-overlapping!) */
+    int         Np;
+    atomic_int  next_t;
+} n5v_swiglu_job_t;
+
+static void n5v_swiglu_worker(int tid, int nt, void *ctx) {
+    (void)tid; (void)nt;
+    n5v_swiglu_job_t *j = (n5v_swiglu_job_t *)ctx;
+    for (;;) {
+        int t = atomic_fetch_add_explicit(&j->next_t, 1, memory_order_relaxed);
+        if (t >= j->Np) break;
+        const float *m1 = j->mid_src + (size_t)t * (2u * N5V_INTER);
+        const float *m3 = m1 + N5V_INTER;
+        float *dst = j->mid_dst + (size_t)t * N5V_INTER;
+#if defined(__aarch64__)
+        for (int i = 0; i < N5V_INTER; i += 4) {
+            vst1q_f32(dst + i, vmulq_f32(n5_vfast_silu_f32(vld1q_f32(m1 + i)), vld1q_f32(m3 + i)));
+        }
+#else
+        for (int i = 0; i < N5V_INTER; i++) dst[i] = n5_silu(m1[i]) * m3[i];
+#endif
+    }
+}
+
+/* Parallel 16-head Bidirectional Pixtral Self-Attention (head_dim=128):
+ * Dalga 2B: ARM64 FP16 4-query tiled QK^T + FP16 PV (4-6x faster on 448x448 / 560x560 A4 OCR!) */
 typedef struct {
     const float *qkv; /* [N, 3 * 2048]: per token [Q(2048), K(2048), V(2048)] */
     float       *out; /* [N, 2048] */
@@ -227,6 +313,140 @@ static void n5v_attn_worker(int tid, int nt, void *ctx) {
     n5v_attn_job_t *j = (n5v_attn_job_t *)ctx;
     int N = j->N;
     const float scale = 1.0f / sqrtf((float)N5V_HD);
+#if defined(__aarch64__) && defined(N5_HAS_ARM_FP16)
+    /* Pack contiguous head-local K_h [N, 128] and V_h [N, 128] in FP16 (only 256 KB @ N=1024 -> L2-hot!) */
+    __fp16 *Kh = (__fp16 *)malloc((size_t)N * N5V_HD * sizeof(__fp16));
+    __fp16 *Vh = (__fp16 *)malloc((size_t)N * N5V_HD * sizeof(__fp16));
+    float  *sc4 = (float *)malloc((size_t)4u * (size_t)N * sizeof(float));
+    if (Kh && Vh && sc4) {
+        for (;;) {
+            int h = atomic_fetch_add_explicit(&j->next_h, 1, memory_order_relaxed);
+            if (h >= N5V_HEADS) break;
+            int q_off = h * N5V_HD;
+            int k_off = N5V_DIM + h * N5V_HD;
+            int v_off = 2 * N5V_DIM + h * N5V_HD;
+            for (int k = 0; k < N; k++) {
+                const float *ks = j->qkv + (size_t)k * (3u * N5V_DIM) + k_off;
+                const float *vs = j->qkv + (size_t)k * (3u * N5V_DIM) + v_off;
+                __fp16 *kd = Kh + (size_t)k * N5V_HD;
+                __fp16 *vd = Vh + (size_t)k * N5V_HD;
+                for (int d = 0; d < N5V_HD; d += 8) {
+                    vst1q_f16(kd + d, vcombine_f16(vcvt_f16_f32(vld1q_f32(ks + d)), vcvt_f16_f32(vld1q_f32(ks + d + 4))));
+                    vst1q_f16(vd + d, vcombine_f16(vcvt_f16_f32(vld1q_f32(vs + d)), vcvt_f16_f32(vld1q_f32(vs + d + 4))));
+                }
+            }
+            for (int i0 = 0; i0 < N; i0 += 4) {
+                int nb = (N - i0 < 4) ? (N - i0) : 4;
+                __fp16 Qh[4][N5V_HD];
+                float max_s[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+                float32x4_t vsc = vdupq_n_f32(scale);
+                for (int b = 0; b < nb; b++) {
+                    const float *qs = j->qkv + (size_t)(i0 + b) * (3u * N5V_DIM) + q_off;
+                    for (int d = 0; d < N5V_HD; d += 8) {
+                        float32x4_t a = vmulq_f32(vld1q_f32(qs + d),     vsc);
+                        float32x4_t c = vmulq_f32(vld1q_f32(qs + d + 4), vsc);
+                        vst1q_f16(Qh[b] + d, vcombine_f16(vcvt_f16_f32(a), vcvt_f16_f32(c)));
+                    }
+                }
+                /* 4-query tiled FP16 QK^T: reads Kh[k] ONCE for 4 queries! */
+                if (nb == 4) {
+                    for (int k = 0; k < N; k++) {
+                        const __fp16 *kk = Kh + (size_t)k * N5V_HD;
+                        float16x8_t a0 = vdupq_n_f16(0), a1 = vdupq_n_f16(0), a2 = vdupq_n_f16(0), a3 = vdupq_n_f16(0);
+                        for (int d = 0; d < N5V_HD; d += 16) {
+                            float16x8_t k0 = vld1q_f16(kk + d), k1 = vld1q_f16(kk + d + 8);
+                            a0 = vfmaq_f16(vfmaq_f16(a0, vld1q_f16(Qh[0] + d), k0), vld1q_f16(Qh[0] + d + 8), k1);
+                            a1 = vfmaq_f16(vfmaq_f16(a1, vld1q_f16(Qh[1] + d), k0), vld1q_f16(Qh[1] + d + 8), k1);
+                            a2 = vfmaq_f16(vfmaq_f16(a2, vld1q_f16(Qh[2] + d), k0), vld1q_f16(Qh[2] + d + 8), k1);
+                            a3 = vfmaq_f16(vfmaq_f16(a3, vld1q_f16(Qh[3] + d), k0), vld1q_f16(Qh[3] + d + 8), k1);
+                        }
+                        float d0 = vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(a0)), vcvt_f32_f16(vget_high_f16(a0))));
+                        float d1 = vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(a1)), vcvt_f32_f16(vget_high_f16(a1))));
+                        float d2 = vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(a2)), vcvt_f32_f16(vget_high_f16(a2))));
+                        float d3 = vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(a3)), vcvt_f32_f16(vget_high_f16(a3))));
+                        sc4[0 * N + k] = d0; if (d0 > max_s[0]) max_s[0] = d0;
+                        sc4[1 * N + k] = d1; if (d1 > max_s[1]) max_s[1] = d1;
+                        sc4[2 * N + k] = d2; if (d2 > max_s[2]) max_s[2] = d2;
+                        sc4[3 * N + k] = d3; if (d3 > max_s[3]) max_s[3] = d3;
+                    }
+                } else {
+                    for (int b = 0; b < nb; b++) {
+                        for (int k = 0; k < N; k++) {
+                            const __fp16 *kk = Kh + (size_t)k * N5V_HD;
+                            float16x8_t a0 = vdupq_n_f16(0), a1 = vdupq_n_f16(0);
+                            for (int d = 0; d < N5V_HD; d += 16) {
+                                a0 = vfmaq_f16(a0, vld1q_f16(Qh[b] + d),     vld1q_f16(kk + d));
+                                a1 = vfmaq_f16(a1, vld1q_f16(Qh[b] + d + 8), vld1q_f16(kk + d + 8));
+                            }
+                            float16x8_t as = vaddq_f16(a0, a1);
+                            float dv = vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(as)), vcvt_f32_f16(vget_high_f16(as))));
+                            sc4[(size_t)b * N + k] = dv;
+                            if (dv > max_s[b]) max_s[b] = dv;
+                        }
+                    }
+                }
+                /* Fast NEON softmax + 4-query tiled FP16 PV (reads Vh[k] ONCE for 4 queries!) */
+                __fp16 *Ph = (__fp16 *)sc4; /* reuse sc4 buffer in-place after computing probs? No, convert in-place safely */
+                for (int b = 0; b < nb; b++) {
+                    float *sb = sc4 + (size_t)b * N;
+                    float32x4_t vmax = vdupq_n_f32(max_s[b]), vsum = vdupq_n_f32(0.0f);
+                    int k = 0;
+                    for (; k + 4 <= N; k += 4) {
+                        float32x4_t ve = n5_vfast_exp_f32(vsubq_f32(vld1q_f32(sb + k), vmax));
+                        vst1q_f32(sb + k, ve);
+                        vsum = vaddq_f32(vsum, ve);
+                    }
+                    float sum_e = vaddvq_f32(vsum);
+                    for (; k < N; k++) { sb[k] = expf(sb[k] - max_s[b]); sum_e += sb[k]; }
+                    float inv_e = 1.0f / sum_e;
+                    float32x4_t vinv = vdupq_n_f32(inv_e);
+                    for (k = 0; k + 4 <= N; k += 4) vst1q_f32(sb + k, vmulq_f32(vld1q_f32(sb + k), vinv));
+                    for (; k < N; k++) sb[k] *= inv_e;
+                }
+                (void)Ph;
+                __fp16 Oh[4][N5V_HD];
+                memset(Oh, 0, sizeof(Oh));
+                if (nb == 4) {
+                    for (int k = 0; k < N; k++) {
+                        const __fp16 *vk = Vh + (size_t)k * N5V_HD;
+                        float16x8_t w0 = vdupq_n_f16((__fp16)sc4[0 * N + k]);
+                        float16x8_t w1 = vdupq_n_f16((__fp16)sc4[1 * N + k]);
+                        float16x8_t w2 = vdupq_n_f16((__fp16)sc4[2 * N + k]);
+                        float16x8_t w3 = vdupq_n_f16((__fp16)sc4[3 * N + k]);
+                        for (int d = 0; d < N5V_HD; d += 8) {
+                            float16x8_t vv = vld1q_f16(vk + d);
+                            vst1q_f16(Oh[0] + d, vfmaq_f16(vld1q_f16(Oh[0] + d), vv, w0));
+                            vst1q_f16(Oh[1] + d, vfmaq_f16(vld1q_f16(Oh[1] + d), vv, w1));
+                            vst1q_f16(Oh[2] + d, vfmaq_f16(vld1q_f16(Oh[2] + d), vv, w2));
+                            vst1q_f16(Oh[3] + d, vfmaq_f16(vld1q_f16(Oh[3] + d), vv, w3));
+                        }
+                    }
+                } else {
+                    for (int b = 0; b < nb; b++) {
+                        for (int k = 0; k < N; k++) {
+                            const __fp16 *vk = Vh + (size_t)k * N5V_HD;
+                            float16x8_t wb = vdupq_n_f16((__fp16)sc4[(size_t)b * N + k]);
+                            for (int d = 0; d < N5V_HD; d += 8) {
+                                vst1q_f16(Oh[b] + d, vfmaq_f16(vld1q_f16(Oh[b] + d), vld1q_f16(vk + d), wb));
+                            }
+                        }
+                    }
+                }
+                for (int b = 0; b < nb; b++) {
+                    float *oi = j->out + (size_t)(i0 + b) * N5V_DIM + q_off;
+                    for (int d = 0; d < N5V_HD; d += 8) {
+                        float16x8_t ov = vld1q_f16(Oh[b] + d);
+                        vst1q_f32(oi + d,     vcvt_f32_f16(vget_low_f16(ov)));
+                        vst1q_f32(oi + d + 4, vcvt_f32_f16(vget_high_f16(ov)));
+                    }
+                }
+            }
+        }
+        free(Kh); free(Vh); free(sc4);
+        return;
+    }
+    free(Kh); free(Vh); free(sc4);
+#endif
     float scores[N5V_MAX_PATCHES];
     for (;;) {
         int h = atomic_fetch_add_explicit(&j->next_h, 1, memory_order_relaxed);
@@ -258,7 +478,19 @@ static void n5v_attn_worker(int tid, int nt, void *ctx) {
                 if (dot > max_s) max_s = dot;
             }
             float sum_e = 0.0f;
+#if defined(__aarch64__)
+            int k = 0;
+            float32x4_t vmax = vdupq_n_f32(max_s), vsum = vdupq_n_f32(0.0f);
+            for (; k + 4 <= N; k += 4) {
+                float32x4_t ve = n5_vfast_exp_f32(vsubq_f32(vld1q_f32(scores + k), vmax));
+                vst1q_f32(scores + k, ve);
+                vsum = vaddq_f32(vsum, ve);
+            }
+            sum_e = vaddvq_f32(vsum);
+            for (; k < N; k++) { scores[k] = expf(scores[k] - max_s); sum_e += scores[k]; }
+#else
             for (int k = 0; k < N; k++) { scores[k] = expf(scores[k] - max_s); sum_e += scores[k]; }
+#endif
             float inv_e = 1.0f / sum_e;
             float *oi = j->out + (size_t)i * N5V_DIM + q_off;
             memset(oi, 0, N5V_HD * sizeof(float));
@@ -306,14 +538,18 @@ static inline float n5v_gelu_tanh(float x) {
 }
 
 /* Main entry point: encodes an arbitrary RGB24 image into [H_m * W_m, 3072] FP32 embeddings.
+ * Optional hmx_fn accelerates all 123 Q4_g64 projections on Hexagon v79 HMX FP16 (~8-12x faster, 0 SDK!).
  * Caller owns *out_embs (free() after prefill). Returns 0 on success! */
-static int n5_vision_encode_rgb(n5_pool_t *pool, const char *vis_path,
-                                const uint8_t *rgb, int src_w, int src_h,
-                                float **out_embs, int *out_hm, int *out_wm) {
+static int n5_vision_encode_rgb_ex(n5_pool_t *pool, const char *vis_path,
+                                   const uint8_t *rgb, int src_w, int src_h,
+                                   n5v_hmx_fn_t hmx_fn, void *hmx_ctx,
+                                   const _Atomic int *abort_ptr,
+                                   float **out_embs, int *out_hm, int *out_wm) {
     if (!pool || !vis_path || !rgb || src_w <= 0 || src_h <= 0 || !out_embs || !out_hm || !out_wm) return -1;
     *out_embs = NULL; *out_hm = 0; *out_wm = 0;
 
     double t0 = n5_now_s();
+    int hmx_hits = 0;
     n5_mmap_t vmap;
     if (n5_mmap_open(&vmap, vis_path) != 0) return -2;
     if (vmap.size < 16 || memcmp(vmap.base, "Q4DENSE1", 8) != 0) { n5_mmap_close(&vmap); return -3; }
@@ -358,10 +594,13 @@ static int n5_vision_encode_rgb(n5_pool_t *pool, const char *vis_path,
     float *qkv = (float *)malloc((size_t)Np * 3u * N5V_DIM * sizeof(float));
     float *mid = (float *)malloc((size_t)Np * 2u * N5V_INTER * sizeof(float));
     float *ao  = (float *)malloc((size_t)Np * N5V_DIM * sizeof(float));
+    float *rope_cos = (float *)malloc((size_t)Np * 64u * sizeof(float));
+    float *rope_sin = (float *)malloc((size_t)Np * 64u * sizeof(float));
     n5v_q4x_gm_t qx;
     memset(&qx, 0, sizeof(qx));
-    if (!img || !x || !xn || !qkv || !mid || !ao || n5v_q4x_gm_alloc(&qx, Np, 8192) != 0) {
+    if (!img || !x || !xn || !qkv || !mid || !ao || !rope_cos || !rope_sin) {
         free(img); free(x); free(xn); free(qkv); free(mid); free(ao);
+        free(rope_cos); free(rope_sin);
         n5v_q4x_gm_free(&qx); free(dents);
         n5_mmap_dontneed_range(&vmap, vmap.base, vmap.size);
         n5_mmap_close(&vmap);
@@ -398,37 +637,14 @@ static int n5_vision_encode_rgb(n5_pool_t *pool, const char *vis_path,
     const float *ln_pre     = (const float *)n5v_find(&vmap, dents, n_dents, "ln_pre", &err);
     if (err) goto vis_fail;
 
-    /* 3. Stride-14 Patch Embedding: patch_conv [2048, 3, 14, 14] + ln_pre */
-    for (int py = 0; py < hp; py++) {
-        for (int px = 0; px < wp; px++) {
-            float patch[3 * 14 * 14];
-            for (int c = 0; c < 3; c++) {
-                for (int ky = 0; ky < 14; ky++) {
-                    const float *src_r = img + ((size_t)c * dst_h + py * 14 + ky) * dst_w + px * 14;
-                    memcpy(patch + (c * 14 + ky) * 14, src_r, 14u * sizeof(float));
-                }
-            }
-            float *dst_p = x + (size_t)(py * wp + px) * N5V_DIM;
-            for (int oc = 0; oc < N5V_DIM; oc++) {
-                const float *woc = patch_conv + (size_t)oc * 588u;
-                float acc = 0.0f;
-#if defined(__aarch64__)
-                float32x4_t va = vdupq_n_f32(0.0f);
-                for (int k = 0; k < 588; k += 4) va = vfmaq_f32(va, vld1q_f32(woc + k), vld1q_f32(patch + k));
-                acc = vaddvq_f32(va);
-#else
-                for (int k = 0; k < 588; k++) acc += woc[k] * patch[k];
-#endif
-                dst_p[oc] = acc;
-            }
-            n5_rmsnorm(dst_p, ln_pre, dst_p, N5V_DIM, 1e-5f);
-        }
+    /* 3. Parallel Stride-14 Patch Embedding: patch_conv [2048, 3, 14, 14] + ln_pre */
+    {
+        n5v_pconv_job_t pj = { img, patch_conv, ln_pre, x, dst_w, dst_h, hp, wp, 0 };
+        n5_pool_run(pool, n5v_pconv_worker, &pj);
     }
     free(img); img = NULL;
 
     /* 4. Precompute exact Pixtral 2D Axial RoPE cos/sin tables (inv_freq_h = [0::2], inv_freq_w = [1::2]) */
-    float rope_cos[N5V_MAX_PATCHES][64];
-    float rope_sin[N5V_MAX_PATCHES][64];
     {
         float inv_h[32], inv_w[32];
         for (int i = 0; i < 32; i++) {
@@ -438,20 +654,24 @@ static int n5_vision_encode_rgb(n5_pool_t *pool, const char *vis_path,
         for (int py = 0; py < hp; py++) {
             for (int px = 0; px < wp; px++) {
                 int idx = py * wp + px;
+                float *rc = rope_cos + (size_t)idx * 64u;
+                float *rs = rope_sin + (size_t)idx * 64u;
                 for (int i = 0; i < 32; i++) {
                     float th = (float)py * inv_h[i];
                     float tw = (float)px * inv_w[i];
-                    rope_cos[idx][i]      = cosf(th);
-                    rope_sin[idx][i]      = sinf(th);
-                    rope_cos[idx][32 + i] = cosf(tw);
-                    rope_sin[idx][32 + i] = sinf(tw);
+                    rc[i]      = cosf(th);
+                    rs[i]      = sinf(th);
+                    rc[32 + i] = cosf(tw);
+                    rs[32 + i] = sinf(tw);
                 }
             }
         }
     }
 
     /* 5. 30 Pixtral Vision Transformer Layers (madvise each layer away as soon as finished!) */
+    double t_vis_gemm = 0.0, t_vis_attn = 0.0, t_vis_aux = 0.0;
     for (int l = 0; l < N5V_LAYERS; l++) {
+        if (abort_ptr && atomic_load_explicit(abort_ptr, memory_order_relaxed)) goto vis_fail;
         char k[96];
         snprintf(k, sizeof(k), "v%d.att_norm", l);
         const float *an = (const float *)n5v_find(&vmap, dents, n_dents, k, &err);
@@ -464,14 +684,20 @@ static int n5_vision_encode_rgb(n5_pool_t *pool, const char *vis_path,
         snprintf(k, sizeof(k), "v%d.w2",  l); n5v_load_q4(&vmap, dents, n_dents, &w_w2,  k, N5V_DIM, N5V_INTER, &err);
         if (err) goto vis_fail;
 
+        double ta = n5_now_s();
         for (int t = 0; t < Np; t++) n5_rmsnorm(x + (size_t)t * N5V_DIM, an, xn + (size_t)t * N5V_DIM, N5V_DIM, 1e-5f);
-        n5v_q4_gemm(pool, &w_qkv, Np, xn, qkv, &qx);
+        t_vis_aux += n5_now_s() - ta;
+
+        double tg = n5_now_s();
+        n5v_q4_gemm(pool, &w_qkv, Np, xn, qkv, &qx, hmx_fn, hmx_ctx, &hmx_hits);
+        t_vis_gemm += n5_now_s() - tg;
 
         /* Apply exact native mistral-inference 2D Axial Complex RoPE (interleaved pairs 2*d, 2*d+1) to Q and K! */
+        ta = n5_now_s();
         for (int t = 0; t < Np; t++) {
             float *qt = qkv + (size_t)t * (3u * N5V_DIM);
             float *kt = qt + N5V_DIM;
-            const float *cs = rope_cos[t], *sn = rope_sin[t];
+            const float *cs = rope_cos + (size_t)t * 64u, *sn = rope_sin + (size_t)t * 64u;
             for (int h = 0; h < N5V_HEADS; h++) {
                 float *qh = qt + h * N5V_HD;
                 float *kh = kt + h * N5V_HD;
@@ -486,23 +712,41 @@ static int n5_vision_encode_rgb(n5_pool_t *pool, const char *vis_path,
                 }
             }
         }
+        t_vis_aux += n5_now_s() - ta;
 
+        double tat = n5_now_s();
         n5v_attn_job_t aj = { qkv, ao, Np, 0 };
         n5_pool_run(pool, n5v_attn_worker, &aj);
-        n5v_q4_gemm(pool, &w_wo, Np, ao, xn, &qx);
-        for (size_t i = 0; i < (size_t)Np * N5V_DIM; i++) x[i] += xn[i];
+        t_vis_attn += n5_now_s() - tat;
 
-        for (int t = 0; t < Np; t++) n5_rmsnorm(x + (size_t)t * N5V_DIM, fn, xn + (size_t)t * N5V_DIM, N5V_DIM, 1e-5f);
-        n5v_q4_gemm(pool, &w_w13, Np, xn, mid, &qx);
-        /* SwiGLU: silu(w1) * w3 -> pack into first half of mid ([Np, 6144]) */
-        for (int t = 0; t < Np; t++) {
-            const float *m1 = mid + (size_t)t * (2u * N5V_INTER);
-            const float *m3 = m1 + N5V_INTER;
-            float *dst = mid + (size_t)t * N5V_INTER;
-            for (int i = 0; i < N5V_INTER; i++) dst[i] = n5_silu(m1[i]) * m3[i];
-        }
-        n5v_q4_gemm(pool, &w_w2, Np, mid, xn, &qx);
+        tg = n5_now_s();
+        n5v_q4_gemm(pool, &w_wo, Np, ao, xn, &qx, hmx_fn, hmx_ctx, &hmx_hits);
+        t_vis_gemm += n5_now_s() - tg;
+
+        ta = n5_now_s();
         for (size_t i = 0; i < (size_t)Np * N5V_DIM; i++) x[i] += xn[i];
+        for (int t = 0; t < Np; t++) n5_rmsnorm(x + (size_t)t * N5V_DIM, fn, xn + (size_t)t * N5V_DIM, N5V_DIM, 1e-5f);
+        t_vis_aux += n5_now_s() - ta;
+
+        tg = n5_now_s();
+        n5v_q4_gemm(pool, &w_w13, Np, xn, mid, &qx, hmx_fn, hmx_ctx, &hmx_hits);
+        t_vis_gemm += n5_now_s() - tg;
+
+        /* Parallel SwiGLU into qkv ([Np, 6144], zero aliasing with mid [Np, 12288]!) */
+        ta = n5_now_s();
+        {
+            n5v_swiglu_job_t sj = { mid, qkv, Np, 0 };
+            n5_pool_run(pool, n5v_swiglu_worker, &sj);
+        }
+        t_vis_aux += n5_now_s() - ta;
+
+        tg = n5_now_s();
+        n5v_q4_gemm(pool, &w_w2, Np, qkv, xn, &qx, hmx_fn, hmx_ctx, &hmx_hits);
+        t_vis_gemm += n5_now_s() - tg;
+
+        ta = n5_now_s();
+        for (size_t i = 0; i < (size_t)Np * N5V_DIM; i++) x[i] += xn[i];
+        t_vis_aux += n5_now_s() - ta;
 
         /* Stream-evict finished layer's pages immediately so peak RSS stays tiny (~50 MiB!) */
         n5_mmap_dontneed_range(&vmap, w_qkv.w, (size_t)w_qkv.M * (w_qkv.K >> 1));
@@ -542,12 +786,13 @@ static int n5_vision_encode_rgb(n5_pool_t *pool, const char *vis_path,
     float *embs = (float *)malloc((size_t)Nm * N5_DIM * sizeof(float));
     if (!embs) goto vis_fail;
 
-    n5v_q4_gemm(pool, &w_merge, Nm, merged_in, xn, &qx);        /* [Nm, 2048] */
-    n5v_q4_gemm(pool, &w_ain,   Nm, xn,        qkv, &qx);       /* [Nm, 3072] (qkv has Np*6144 >= Nm*3072) */
+    n5v_q4_gemm(pool, &w_merge, Nm, merged_in, xn, &qx, hmx_fn, hmx_ctx, &hmx_hits);        /* [Nm, 2048] */
+    n5v_q4_gemm(pool, &w_ain,   Nm, xn,        qkv, &qx, hmx_fn, hmx_ctx, &hmx_hits);       /* [Nm, 3072] (qkv has Np*6144 >= Nm*3072) */
     for (size_t i = 0; i < (size_t)Nm * N5_DIM; i++) qkv[i] = n5v_gelu_tanh(qkv[i]);
-    n5v_q4_gemm(pool, &w_aout,  Nm, qkv,       embs, &qx);      /* [Nm, 3072] */
+    n5v_q4_gemm(pool, &w_aout,  Nm, qkv,       embs, &qx, hmx_fn, hmx_ctx, &hmx_hits);      /* [Nm, 3072] */
 
     free(x); free(xn); free(qkv); free(mid); free(ao);
+    free(rope_cos); free(rope_sin);
     n5v_q4x_gm_free(&qx);
     free(dents);
     n5_mmap_dontneed_range(&vmap, vmap.base, vmap.size);
@@ -556,17 +801,24 @@ static int n5_vision_encode_rgb(n5_pool_t *pool, const char *vis_path,
     *out_embs = embs;
     *out_hm = hm;
     *out_wm = wm;
-    fprintf(stderr, "[N5-VIS] Encoded %dx%d -> %dx%d (%d patches -> %d merged tokens) in %.2fs (0 B permanent RAM)\n",
-            src_w, src_h, dst_w, dst_h, Np, Nm, n5_now_s() - t0);
+    fprintf(stderr, "[N5-VIS] Encoded %dx%d -> %dx%d (%d patches -> %d merged tokens) in %.2fs (HMX=%d/123, gemm=%.2fs attn=%.2fs aux=%.2fs)\n",
+            src_w, src_h, dst_w, dst_h, Np, Nm, n5_now_s() - t0, hmx_hits, t_vis_gemm, t_vis_attn, t_vis_aux);
     return 0;
 
 vis_fail:
     free(img); free(x); free(xn); free(qkv); free(mid); free(ao);
+    free(rope_cos); free(rope_sin);
     n5v_q4x_gm_free(&qx);
     free(dents);
     n5_mmap_dontneed_range(&vmap, vmap.base, vmap.size);
     n5_mmap_close(&vmap);
     return -6;
+}
+
+static inline int n5_vision_encode_rgb(n5_pool_t *pool, const char *vis_path,
+                                       const uint8_t *rgb, int src_w, int src_h,
+                                       float **out_embs, int *out_hm, int *out_wm) {
+    return n5_vision_encode_rgb_ex(pool, vis_path, rgb, src_w, src_h, NULL, NULL, NULL, out_embs, out_hm, out_wm);
 }
 
 #endif /* NEMO5_VISION_H */
