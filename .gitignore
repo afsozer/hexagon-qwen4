@@ -5,6 +5,9 @@ packed-*/
 *.safetensors
 *.q4st
 *.kvlog
+*.n5pc
+*.m5hot
+parity_dump/
 .hexa_kvswap_*
 
 # Build artifacts & compiled binaries

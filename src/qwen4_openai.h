@@ -348,10 +348,14 @@ static void oai_record_prefix_id(int32_t tok_id, int pos_after) {
 }
 
 static void handle_oai_models(int cfd) {
-    const char *js =
-        "{\"object\":\"list\",\"data\":["
-        "{\"id\":\"qwen4-35b-a3b\",\"object\":\"model\",\"created\":1740000000,\"owned_by\":\"hexagon-qwen4\"}"
-        "]}";
+    pthread_mutex_lock(&g_srv.mu);
+    const char *mid = (g_srv.is_nemo5 || srv_is_nemo5_dir(g_srv.dir)) ? "mistral-5-nano-95b" :
+                      ((g_srv.is_inkling2 || srv_is_inkling2_dir(g_srv.dir)) ? "zero-cool-inkling2" : "qwen4-35b-a3b");
+    pthread_mutex_unlock(&g_srv.mu);
+    char js[256];
+    snprintf(js, sizeof(js),
+        "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\",\"created\":1740000000,\"owned_by\":\"hexa-v79\"}]}",
+        mid);
     send_json_resp(cfd, 200, js);
 }
 
@@ -452,6 +456,13 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
         send_json_resp(cfd, 429, "{\"error\":{\"message\":\"Server is busy processing another request\",\"type\":\"rate_limit_error\"}}");
         return;
     }
+    if (g_srv.is_nemo5 || g_srv.is_inkling2 ||
+        (!g_srv.loaded && (srv_is_nemo5_dir(g_srv.dir) || srv_is_inkling2_dir(g_srv.dir)))) {
+        pthread_mutex_unlock(&g_srv.mu);
+        oai_sb_free(&sys_sb);
+        send_json_resp(cfd, 501, "{\"error\":{\"message\":\"OpenAI endpoint currently supports Qwen4 models; use /v1/chat for Mistral 5 Nano\",\"type\":\"not_implemented\"}}");
+        return;
+    }
     g_srv.busy = 1;
     g_srv.busy_kind = 1;
     g_srv.running_state_id[0] = 0;
@@ -469,6 +480,14 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
             send_json_resp(cfd, 500, "{\"error\":{\"message\":\"Failed to load model\",\"type\":\"server_error\"}}");
             return;
         }
+    }
+    if (g_srv.is_nemo5 || g_srv.is_inkling2) {
+        g_srv.busy = 0;
+        g_srv.busy_kind = 0;
+        pthread_mutex_unlock(&g_srv.mu);
+        oai_sb_free(&sys_sb);
+        send_json_resp(cfd, 501, "{\"error\":{\"message\":\"OpenAI endpoint currently supports Qwen4 models; use /v1/chat for Mistral 5 Nano\",\"type\":\"not_implemented\"}}");
+        return;
     }
     q4_model_t *m = &g_srv.model;
     m->lm_topk_hint = Q4_LM_TOPK;
