@@ -16,6 +16,8 @@
 #define N5Q_RS_BYTES    (4096u * 2u)   /*   8,192 B */
 #define N5Q_SLICE_BYTES (N5Q_Q_BYTES + N5Q_S4_BYTES + N5Q_RS_BYTES) /* 991,232 B */
 #define N5Q_EXP_STRIDE  (2u * N5Q_SLICE_BYTES)                       /* 1,982,464 B (mult of 128!) */
+/* Safety invariant: 128B HVX load at ws4 + 4095*16 + 8 reads into following 8,192B w_rs, never past slice end */
+_Static_assert(N5Q_Q_BYTES + 4095u * 16u + 8u + 128u <= N5Q_SLICE_BYTES, "ws4 128B HVX tail load exceeds slice");
 #define N5Q_MAX_B       16u
 
 typedef struct {

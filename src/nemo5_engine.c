@@ -458,7 +458,7 @@ static void *n5_pool_worker(void *v)
 #endif
             }
 #if defined(__linux__)
-            uint32_t slim = atomic_load_explicit(&p->active, memory_order_relaxed) ? 1500000u : 4000u;
+            uint32_t slim = atomic_load_explicit(&p->active, memory_order_relaxed) ? 3000u : 500u;
             if (++spins < slim) {
                 n5_cpu_relax();
             } else {
@@ -851,7 +851,7 @@ static int n5_npu_dq_read_fast(n5_npu_t *n, q4_npu_resp_t *resp) {
     struct q4_dq_buffer rxb[4];
     memset(resp, 0, sizeof(*resp));
     if (n->dq_read_nb) {
-        for (int spin = 0; spin < 2500000; spin++) {
+        for (int spin = 0; spin < 1000; spin++) {
             int rc = n->dq_read_nb(n->dq, &rf, 4, &nb, rxb, sizeof(*resp), &ml, (uint8_t *)resp);
             if (rc == 0) return 0;
             n5_cpu_relax();
@@ -1526,6 +1526,93 @@ static void n5_ecache_maybe_admit_swap(n5_ecache_t *ec, int gexp, uint8_t **src_
     }
 }
 
+/* Dynamically shrink Tier-2 Host-RAM expert slots under Android onTrimMemory / /v1/trim pressure.
+ * Caller MUST guarantee exclusive engine access (!busy). Tier-1 ION slots [0..n_t1-1] are untouched. */
+static int n5_ecache_shrink_t2_raw(n5_ecache_t *ec, int drop_slots) {
+    if (!ec || drop_slots <= 0) return 0;
+    int min_slots = (ec->n_t1 >= 16) ? ec->n_t1 : 16;
+    if (ec->n_slots <= min_slots) return 0;
+    int freed = 0;
+
+    /* 1. Release already-empty Tier-2 tail slots first (zero eviction cost!) */
+    while (freed < drop_slots && ec->n_slots > min_slots && ec->n_slots > ec->n_t1 + ec->t2_used) {
+        int last = ec->n_slots - 1;
+        if (ec->slot_exp[last] >= 0) break;
+        n5_aligned_free(ec->slot_ptrs[last]);
+        ec->slot_ptrs[last] = NULL;
+        ec->slot_exp[last]  = -1;
+        ec->last_use[last]  = 0;
+        ec->pinned[last]    = 0;
+        ec->n_slots--;
+        freed++;
+    }
+
+    /* 2. Evict coldest unpinned Tier-2 slots (lowest freq, oldest LRU) and compact dense tail */
+    while (freed < drop_slots && ec->n_slots > min_slots) {
+        int best = -1;
+        int best_freq = 1000000;
+        uint32_t best_lru = 0xFFFFFFFFu;
+        for (int s = ec->n_t1; s < ec->n_slots; s++) {
+            if (ec->pinned[s]) continue;
+            int e = ec->slot_exp[s];
+            int f = (e >= 0) ? (int)ec->freq[e] : -1;
+            uint32_t lu = ec->last_use[s];
+            if (best < 0 || f < best_freq || (f == best_freq && lu < best_lru)) {
+                best = s; best_freq = f; best_lru = lu;
+            }
+        }
+        if (best < 0) break;
+        int ev_exp = ec->slot_exp[best];
+        if (ev_exp >= 0 && ev_exp < N5_TOTAL_EXPERTS) ec->exp_to_slot[ev_exp] = -1;
+        n5_aligned_free(ec->slot_ptrs[best]);
+
+        int last = ec->n_slots - 1;
+        if (best != last) {
+            ec->slot_ptrs[best] = ec->slot_ptrs[last];
+            ec->slot_exp[best]  = ec->slot_exp[last];
+            ec->last_use[best]  = ec->last_use[last];
+            ec->pinned[best]    = ec->pinned[last];
+            int mv_exp = ec->slot_exp[best];
+            if (mv_exp >= 0 && mv_exp < N5_TOTAL_EXPERTS) ec->exp_to_slot[mv_exp] = (int16_t)best;
+        }
+        ec->slot_ptrs[last] = NULL;
+        ec->slot_exp[last]  = -1;
+        ec->last_use[last]  = 0;
+        ec->pinned[last]    = 0;
+        ec->n_slots--;
+        freed++;
+    }
+
+    /* 3. Keep occupied Tier-2 slots packed into [n_t1 .. n_t1 + t2_used - 1] */
+    int w = ec->n_t1;
+    for (int s = ec->n_t1; s < ec->n_slots; s++) {
+        if (ec->slot_exp[s] >= 0) {
+            if (s != w) {
+                uint8_t *tmp_p = ec->slot_ptrs[w];
+                ec->slot_ptrs[w] = ec->slot_ptrs[s];
+                ec->slot_ptrs[s] = tmp_p;
+                ec->slot_exp[w]  = ec->slot_exp[s];
+                ec->last_use[w]  = ec->last_use[s];
+                ec->pinned[w]    = ec->pinned[s];
+                ec->slot_exp[s]  = -1;
+                ec->last_use[s]  = 0;
+                ec->pinned[s]    = 0;
+                if (ec->slot_exp[w] >= 0 && ec->slot_exp[w] < N5_TOTAL_EXPERTS)
+                    ec->exp_to_slot[ec->slot_exp[w]] = (int16_t)w;
+            }
+            w++;
+        }
+    }
+    ec->t2_used = w - ec->n_t1;
+    ec->used_slots = ec->t1_used + ec->t2_used;
+    if (freed > 0) {
+        fprintf(stderr, "[N5-TRIM] Shrunk Tier-2 cache by %d slots (%.1f MiB freed; T1=%d, T2=%d)\n",
+                freed, (freed * (double)ec->exp_stride) / (1024.0 * 1024.0),
+                ec->n_t1, ec->n_slots - ec->n_t1);
+    }
+    return freed;
+}
+
 static int n5_ec_save_hot(const n5_ecache_t *ec, const char *path) {
     int32_t ids[N5_MAX_CACHE_SLOTS];
     int cnt = 0;
@@ -2021,6 +2108,11 @@ typedef struct {
     float     *parity_streams;
 } n5_model_t;
 
+static int n5_ecache_shrink_t2(n5_model_t *m, int drop_slots) {
+    if (!m) return 0;
+    return n5_ecache_shrink_t2_raw(&m->ecache, drop_slots);
+}
+
 /* ---------------- Helper Dispatch Wrappers ---------------- */
 static void n5_q4_gemv_range(n5_model_t *m, const n5_q4_t *mat, const float *x, float *y, int row0, int row1) {
     const n5_q4x_t *qx = NULL;
@@ -2210,11 +2302,16 @@ static void n5_compute_lm_head_cs(n5_model_t *m, const float *x, float margin, f
     cs->rows_eval      += eval_rows;
 }
 
+/* Explicit force_all hook (e.g. JSON-guarded tool-arg sampling) so forbidden hot tokens never prune valid tail! */
+static void n5_compute_lm_head_cs_ex(n5_model_t *m, const float *x, float *logits, int force_all) {
+    n5_compute_lm_head_cs(m, x, force_all ? 1e30f : m->cs_margin, logits);
+}
+
 /* Balanced Parallel NPU (2 or 3 shards) || CPU (2 or 1 shards) OR Cauchy-Schwarz lm_head! */
 static void n5_compute_lm_head_b1(n5_model_t *m, const float *x) {
     double tl0 = n5_now_s();
     if (m->lm_cs.loaded) {
-        n5_compute_lm_head_cs(m, x, m->cs_margin, m->logits);
+        n5_compute_lm_head_cs_ex(m, x, m->logits, 0);
         m->logits_ptr = m->logits;
         m->t_lm_head += n5_now_s() - tl0;
         return;
@@ -3189,53 +3286,86 @@ static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_overrid
         fprintf(stderr, "[N5-SPW2] Column-Sparse Q4_g64 W2 active (28x shared + 4x dense FFN, ~88%% zero skip!)\n");
     }
 
-    /* Dalga 2B: Quantize all 28 MoE router gates to Q4_g64 for 100% lossless speculative lookahead
-     * (22 MiB vs 84 MiB BF16 = 4x less lookahead BW!), while keeping exact BF16 for real routing! */
+    /* Build 28 MoE router gates in ONE pass:
+     *   - gate_q8 (Q8_g64, 43.3 MiB, 4-row vdotq / I8MM) for real routing (-44 MB/tok vs 84 MiB BF16!)
+     *   - gate_q4 (Q4_g64, 23.6 MiB) for speculative lookahead
+     *   - MADV_DONTNEED the 84 MiB BF16 b->gate.w pages BEFORE reading MemAvailable (+40.7 MiB net RAM!) */
     {
         double tq0 = n5_now_s();
-        int q_ok = 0;
+        int q4_ok = 0, q8_ok = 0;
         const int M = N5_N_EXPERTS, K = N5_DIM, ng = K >> 6;
         for (int bi2 = 0; bi2 < N5_N_BLOCKS; bi2++) {
             n5_block_t *blk = &m->blocks[bi2];
             if (blk->fkind != 'E' || !blk->gate.w) continue;
+            int8_t   *q8w = (int8_t   *)malloc((size_t)M * (size_t)K);
+            uint16_t *q8s = (uint16_t *)malloc((size_t)M * (size_t)ng * 2u);
+            if (!q8w || !q8s) { free(q8w); free(q8s); q8w = NULL; q8s = NULL; }
             uint8_t  *q4w = (uint8_t  *)malloc((size_t)M * (size_t)(K >> 1));
             uint16_t *q4s = (uint16_t *)malloc((size_t)M * (size_t)ng * 2u);
             uint16_t *q4b = (uint16_t *)malloc((size_t)M * (size_t)ng * 2u);
-            if (!q4w || !q4s || !q4b) { free(q4w); free(q4s); free(q4b); break; }
+            if (!q4w || !q4s || !q4b) { free(q4w); free(q4s); free(q4b); q4w = NULL; q4s = NULL; q4b = NULL; }
+            if (!q8w && !q4w) break;
             for (int r = 0; r < M; r++) {
                 const uint16_t *br = blk->gate.w + (size_t)r * (size_t)K;
-                uint8_t  *w4r = q4w + (size_t)r * (size_t)(K >> 1);
-                uint16_t *s4r = q4s + (size_t)r * (size_t)ng;
-                uint16_t *b4r = q4b + (size_t)r * (size_t)ng;
+                int8_t   *w8r = q8w ? (q8w + (size_t)r * (size_t)K) : NULL;
+                uint16_t *s8r = q8s ? (q8s + (size_t)r * (size_t)ng) : NULL;
+                uint8_t  *w4r = q4w ? (q4w + (size_t)r * (size_t)(K >> 1)) : NULL;
+                uint16_t *s4r = q4s ? (q4s + (size_t)r * (size_t)ng) : NULL;
+                uint16_t *b4r = q4b ? (q4b + (size_t)r * (size_t)ng) : NULL;
                 for (int g = 0; g < ng; g++) {
-                    float vf[64], mn = 1e30f, mx = -1e30f;
+                    float vf[64], mn = 1e30f, mx = -1e30f, amax = 0.0f;
                     const uint16_t *bg = br + g * 64;
                     for (int k = 0; k < 64; k++) {
                         float v = n5_bf16_to_f32(bg[k]);
                         vf[k] = v;
                         if (v < mn) mn = v;
                         if (v > mx) mx = v;
+                        float av = fabsf(v);
+                        if (av > amax) amax = av;
                     }
-                    float sc4 = (mx - mn) / 15.0f;
-                    float inv4 = sc4 > 1e-12f ? (1.0f / sc4) : 0.0f;
-                    s4r[g] = n5_f32_to_bf16(sc4);
-                    b4r[g] = n5_f32_to_bf16(mn);
-                    uint8_t *w4g = w4r + g * 32;
-                    for (int k = 0; k < 32; k++) {
-                        int q0 = (int)((vf[2 * k]     - mn) * inv4 + 0.5f);
-                        int q1 = (int)((vf[2 * k + 1] - mn) * inv4 + 0.5f);
-                        if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
-                        if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
-                        w4g[k] = (uint8_t)(q0 | (q1 << 4));
+                    if (w8r) {
+                        float sc8 = amax / 127.0f;
+                        uint16_t sc8_bf = n5_f32_to_bf16(sc8);
+                        float sc8_q = n5_bf16_to_f32(sc8_bf);
+                        float inv8 = (sc8_q > 1e-12f) ? (1.0f / sc8_q) : 0.0f;
+                        s8r[g] = sc8_bf;
+                        int8_t *w8g = w8r + g * 64;
+                        for (int k = 0; k < 64; k++) {
+                            float qv = vf[k] * inv8;
+                            int iv = (int)(qv >= 0.0f ? (qv + 0.5f) : (qv - 0.5f));
+                            if (iv > 127) iv = 127; else if (iv < -127) iv = -127;
+                            w8g[k] = (int8_t)iv;
+                        }
+                    }
+                    if (w4r) {
+                        float sc4 = (mx - mn) / 15.0f;
+                        float inv4 = sc4 > 1e-12f ? (1.0f / sc4) : 0.0f;
+                        s4r[g] = n5_f32_to_bf16(sc4);
+                        b4r[g] = n5_f32_to_bf16(mn);
+                        uint8_t *w4g = w4r + g * 32;
+                        for (int k = 0; k < 32; k++) {
+                            int q0 = (int)((vf[2 * k]     - mn) * inv4 + 0.5f);
+                            int q1 = (int)((vf[2 * k + 1] - mn) * inv4 + 0.5f);
+                            if (q0 < 0) q0 = 0; else if (q0 > 15) q0 = 15;
+                            if (q1 < 0) q1 = 0; else if (q1 > 15) q1 = 15;
+                            w4g[k] = (uint8_t)(q0 | (q1 << 4));
+                        }
                     }
                 }
             }
-            blk->gate_q4 = (n5_q4_t){ (const uint32_t *)q4w, q4s, q4b, M, K, 0u };
-            q_ok++;
+            if (q8w) {
+                blk->gate_q8 = (n5_q8_t){ q8w, q8s, M, K };
+                n5_mmap_dontneed_range(&m->dense_map, blk->gate.w, (size_t)M * (size_t)K * 2u);
+                q8_ok++;
+            }
+            if (q4w) {
+                blk->gate_q4 = (n5_q4_t){ (const uint32_t *)q4w, q4s, q4b, M, K, 0u };
+                q4_ok++;
+            }
         }
-        if (q_ok == N5_N_MOE) {
-            fprintf(stderr, "[N5-GATE] Built 28 Q4_g64 lookahead gates in %.0f ms (22 MiB, -62 MB/tok, 100%% lossless!)\n",
-                    (n5_now_s() - tq0) * 1e3);
+        if (q8_ok == N5_N_MOE || q4_ok == N5_N_MOE) {
+            fprintf(stderr, "[N5-GATE] Built %d Q8_g64 real + %d Q4_g64 lookahead gates in %.0f ms (BF16 gate evicted!)\n",
+                    q8_ok, q4_ok, (n5_now_s() - tq0) * 1e3);
         }
     }
 
@@ -3262,11 +3392,11 @@ static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_overrid
         if (!m->la_ptrs[i]) goto fail;
     }
 
-    /* Self-calibrating MagicOS LMK safety guard on Linux/Android */
+    /* Self-calibrating MagicOS LMK safety guard on Linux/Android (+48 MiB reserved for lazy n5_spec_bufs) */
     int avail_mb = n5_mem_available_mb();
     int eff_cache_mb = cache_mb;
     if (avail_mb > 0) {
-        int safe_max = avail_mb - 1100;
+        int safe_max = avail_mb - (1100 + 48);
         if (safe_max < 512) safe_max = 512;
         if (eff_cache_mb <= 0 || eff_cache_mb > safe_max) {
             fprintf(stderr, "[N5] MemAvailable=%d MiB -> elastic expert cache capped to %d MiB (asked %d)\n",
@@ -3635,13 +3765,22 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
         }
         m->t_gdp_dsa += n5_now_s() - tg_aux;
 
-        /* 4. Dynamic dq_read_nb overlap: run RAM-hit experts behind BOTH gdp_qkvg & dsa_qkv until NPU completes! */
+        /* 4. Dynamic dq_read_nb overlap: run Tier-2 RAM hits behind BOTH gdp_qkvg & dsa_qkv until NPU completes!
+         * Preserve Tier-1 ION hits for Hexagon v79 Dual-Chip Q4_OP_N5_Q233_EXPERT when available. */
+        int npu_q233_avail = 0;
+#ifdef N5_HAS_NPU
+        if (b->fkind == 'E') {
+            npu_q233_avail = (m->npu.enabled && !m->no_npu_moe && m->exp_fmt == N5_EXP_FMT_Q233_5L &&
+                              m->ecache.n_t1 > 0 && !b->sh_w2.tile32_va) ? 1 : 0;
+        }
+#endif
         int npu_qkv_done = 0;
         (void)npu_qkv_done;
 #ifdef N5_HAS_NPU
         if (npu_qkv_async && b->fkind == 'E' && n_hits > 0) {
             int M_q = (b->mkind == 'M') ? N5_GDP_QKVG_DIM : N5_DSA_QKV_DIM;
-            while (hit_done < n_hits) {
+            int qkv_lim = npu_q233_avail ? n_t2_hits : n_hits;
+            while (hit_done < qkv_lim) {
                 int pstat = n5_npu_tile32_poll(&m->npu, M_q, Q4_NPU_IO_Y_OFF, sc->qkvg);
                 if (pstat > 0) { npu_qkv_done = 1; break; }
                 if (pstat < 0) { npu_qkv_async = 0; break; }
@@ -3703,12 +3842,7 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
         }
 #endif
         if (npu_wo_async && b->fkind == 'E' && hit_done < n_hits) {
-            int wo_lim = n_hits;
-#ifdef N5_HAS_NPU
-            if (m->npu.enabled && !m->no_npu_moe && m->exp_fmt == N5_EXP_FMT_Q233_5L && m->ecache.n_t1 > 0 && !b->sh_w2.tile32_va) {
-                wo_lim = n_t2_hits;
-            }
-#endif
+            int wo_lim = npu_q233_avail ? n_t2_hits : n_hits;
             if (hit_done < wo_lim) {
                 double tc0 = n5_now_s();
                 int rem_h = wo_lim - hit_done;
@@ -3817,11 +3951,6 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
             n5_wide_read_norm(streams, b->ffn_r, b->ffn_norm, sc->x_ffn);
 
             /* Fire sh_w1 async on NPU while Oryon runs remaining Tier-2 hits (preserve Tier-1 ION for Dual-Chip!) */
-            int npu_q233_avail = 0;
-#ifdef N5_HAS_NPU
-            npu_q233_avail = (m->npu.enabled && !m->no_npu_moe && m->exp_fmt == N5_EXP_FMT_Q233_5L &&
-                              m->ecache.n_t1 > 0 && !b->sh_w2.tile32_va) ? 1 : 0;
-#endif
             int sh1_async = 0;
             (void)sh1_async;
 #ifdef N5_HAS_NPU
@@ -4252,7 +4381,8 @@ static int n5_prefill_layer_outer_vis(n5_model_t *m, const int32_t *toks, int n_
                         for (int i = 0; i < N5_N_STREAMS * N5_DIM; i++) bs[i] = n5_bf16_to_f32(ls[i]);
                         n5_wide_read_norm((const float (*)[N5_DIM])bs, b->sc_r, b->sc_norm, B_xsc + (size_t)t * N5_DIM);
                     }
-                    n5_bf16_gemm(m, &b->gate, B, B_xsc, B_gate, B_bf16);
+                    if (!m->parity_streams && b->gate_q8.w) n5_q8_gemm(m, &b->gate_q8, B, B_xsc, B_gate, B_q8q, B_q8s);
+                    else n5_bf16_gemm(m, &b->gate, B, B_xsc, B_gate, B_bf16);
                     for (int t = 0; t < B; t++) {
                         const float *gl = B_gate + (size_t)t * N5_N_EXPERTS;
                         float scores[N5_N_EXPERTS], keys[N5_N_EXPERTS];
@@ -4821,8 +4951,9 @@ static int n5_prefill_batch_vis(n5_model_t *m, const int32_t *toks, int n_toks,
                     n5_wide_read_norm((const float (*)[N5_DIM])(B_streams + (size_t)t * N5_N_STREAMS * N5_DIM),
                                       b->sc_r, b->sc_norm, B_xsc + (size_t)t * N5_DIM);
                 }
-                /* Single batched BF16 GEMM for all B router gates! */
-                n5_bf16_gemm(m, &b->gate, B, B_xsc, B_gate, B_bf16);
+                /* Single batched Q8 (I8MM, BF16 evicted!) or BF16 GEMM for all B router gates! */
+                if (!m->parity_streams && b->gate_q8.w) n5_q8_gemm(m, &b->gate_q8, B, B_xsc, B_gate, B_q8q, B_q8s);
+                else n5_bf16_gemm(m, &b->gate, B, B_xsc, B_gate, B_bf16);
                 for (int t = 0; t < B; t++) {
                     const float *gl = B_gate + (size_t)t * N5_N_EXPERTS;
                     float scores[N5_N_EXPERTS], keys[N5_N_EXPERTS];
@@ -5785,8 +5916,124 @@ static int n5_run_self_test(void) {
         free(q8w); free(q8s); free(X8); free(Xq8); free(Xs8); free(Y8);
     }
 
+    /* Test 10: gate_q8 BF16->Q8_g64 quantization & Top-10 routing parity + n5_ecache_shrink_t2 invariants */
+    int ok10 = 1;
+    {
+        const int M10 = N5_N_EXPERTS, K10 = 256, ng10 = K10 >> 6;
+        uint16_t *g_bf = (uint16_t *)malloc((size_t)M10 * K10 * 2u);
+        int8_t   *g_q8 = (int8_t   *)malloc((size_t)M10 * K10);
+        uint16_t *g_s8 = (uint16_t *)malloc((size_t)M10 * ng10 * 2u);
+        float     gx[256], y_bf[N5_N_EXPERTS], y_q8[N5_N_EXPERTS];
+        int8_t    gxq[256]; float gxs[4];
+        uint32_t rs10 = 24681357u;
+        for (int i = 0; i < M10 * K10; i++) {
+            rs10 = rs10 * 1664525u + 1013904223u;
+            float v = (((float)(rs10 & 1023u) / 512.0f) - 1.0f) * 0.25f;
+            g_bf[i] = n5_f32_to_bf16(v);
+        }
+        for (int k = 0; k < K10; k++) {
+            rs10 = rs10 * 1664525u + 1013904223u;
+            gx[k] = (((float)(rs10 & 1023u) / 512.0f) - 1.0f) * 1.2f;
+        }
+        for (int r = 0; r < M10; r++) {
+            for (int g = 0; g < ng10; g++) {
+                float vf[64], amax = 0.0f;
+                for (int k = 0; k < 64; k++) {
+                    vf[k] = n5_bf16_to_f32(g_bf[(size_t)r * K10 + g * 64 + k]);
+                    float av = fabsf(vf[k]); if (av > amax) amax = av;
+                }
+                uint16_t sc_bf = n5_f32_to_bf16(amax / 127.0f);
+                float sc_q = n5_bf16_to_f32(sc_bf);
+                float inv = (sc_q > 1e-12f) ? (1.0f / sc_q) : 0.0f;
+                g_s8[(size_t)r * ng10 + g] = sc_bf;
+                for (int k = 0; k < 64; k++) {
+                    float qv = vf[k] * inv;
+                    int iv = (int)(qv >= 0.0f ? (qv + 0.5f) : (qv - 0.5f));
+                    if (iv > 127) iv = 127; else if (iv < -127) iv = -127;
+                    g_q8[(size_t)r * K10 + g * 64 + k] = (int8_t)iv;
+                }
+            }
+        }
+        for (int r = 0; r < M10; r++) {
+            float s = 0.0f;
+            for (int k = 0; k < K10; k++) s += n5_bf16_to_f32(g_bf[(size_t)r * K10 + k]) * gx[k];
+            y_bf[r] = s;
+        }
+        n5_quantize_x_g64(gx, K10, gxq, gxs);
+        n5_q8_t gm8 = { g_q8, g_s8, M10, K10 };
+        n5_q8_job_t gj8 = { &gm8, gx, gxq, gxs, y_q8, 1, 0 };
+        n5_pool_run(&pool, n5_q8_gemv_worker, &gj8);
+        float max_ge = 0.0f;
+        for (int r = 0; r < M10; r++) {
+            float e = fabsf(y_q8[r] - y_bf[r]); if (e > max_ge) max_ge = e;
+        }
+        int top_bf[N5_TOP_K], top_q8[N5_TOP_K];
+        uint8_t u1[N5_N_EXPERTS] = {0}, u2[N5_N_EXPERTS] = {0};
+        for (int k = 0; k < N5_TOP_K; k++) {
+            int b1 = 0, b2 = 0; float v1 = -1e30f, v2 = -1e30f;
+            for (int r = 0; r < M10; r++) {
+                if (!u1[r] && y_bf[r] > v1) { v1 = y_bf[r]; b1 = r; }
+                if (!u2[r] && y_q8[r] > v2) { v2 = y_q8[r]; b2 = r; }
+            }
+            u1[b1] = 1; top_bf[k] = b1; u2[b2] = 1; top_q8[k] = b2;
+        }
+        int top_match = 0;
+        for (int i = 0; i < N5_TOP_K; i++) for (int j = 0; j < N5_TOP_K; j++) if (top_bf[i] == top_q8[j]) top_match++;
+        free(g_bf); free(g_q8); free(g_s8);
+
+        /* Verify n5_ecache_shrink_t2 compaction, pin preservation, and reverse-lookup invariants */
+        n5_model_t *dm = (n5_model_t *)calloc(1, sizeof(n5_model_t));
+        int sh_ok = 0;
+        if (dm) {
+            n5_ecache_t *ec = &dm->ecache;
+            ec->exp_stride = 4096u;
+            ec->n_slots = 32;
+            ec->n_t1 = 8;
+            for (int i = 0; i < N5_TOTAL_EXPERTS; i++) ec->exp_to_slot[i] = -1;
+            for (int i = 0; i < 32; i++) ec->slot_exp[i] = -1;
+            uint8_t dummy_t1[8][16];
+            for (int i = 0; i < 8; i++) {
+                ec->slot_ptrs[i] = dummy_t1[i];
+                ec->slot_exp[i] = i; ec->exp_to_slot[i] = (int16_t)i;
+                ec->freq[i] = 20; ec->last_use[i] = (uint32_t)(100 + i);
+            }
+            ec->t1_used = 8;
+            for (int i = 8; i < 32; i++) ec->slot_ptrs[i] = (uint8_t *)n5_aligned_alloc(4096, 4096);
+            for (int i = 8; i < 28; i++) {
+                int ge = 100 + i;
+                ec->slot_exp[i] = ge; ec->exp_to_slot[ge] = (int16_t)i;
+                ec->freq[ge] = (uint8_t)(1 + ((i - 8) % 10));
+                ec->last_use[i] = (uint32_t)(200 + i);
+            }
+            ec->t2_used = 20; ec->used_slots = 28;
+            ec->pinned[10] = 1; /* cold freq=3 slot pinned -> must survive shrink! */
+            int pinned_exp = ec->slot_exp[10];
+            int f1 = n5_ecache_shrink_t2(dm, 10); /* drops 4 empty + 6 coldest unpinned */
+            int inv_ok = (f1 == 10 && ec->n_slots == 22 && ec->n_t1 == 8 && ec->t2_used == 14 && ec->used_slots == 22);
+            if (ec->exp_to_slot[pinned_exp] < 8 || ec->exp_to_slot[pinned_exp] >= ec->n_slots) inv_ok = 0;
+            for (int s = 0; s < ec->n_slots && inv_ok; s++) {
+                if (!ec->slot_ptrs[s]) inv_ok = 0;
+                int e = ec->slot_exp[s];
+                if (e >= 0 && ec->exp_to_slot[e] != s) inv_ok = 0;
+            }
+            for (int e = 0; e < N5_TOTAL_EXPERTS && inv_ok; e++) {
+                int s = ec->exp_to_slot[e];
+                if (s >= 0 && (s >= ec->n_slots || ec->slot_exp[s] != e)) inv_ok = 0;
+            }
+            ec->pinned[ec->exp_to_slot[pinned_exp]] = 0;
+            int f2 = n5_ecache_shrink_t2(dm, 100); /* floor = max(n_t1, 16) = 16 -> drops 6 more */
+            if (f2 != 6 || ec->n_slots != 16 || ec->t2_used != 8) inv_ok = 0;
+            n5_ecache_free(ec);
+            free(dm);
+            sh_ok = inv_ok;
+        }
+        ok10 = (max_ge < 0.03f && top_match >= 9 && sh_ok);
+        printf("[SELF-TEST 10] gate_q8 parity (err=%.2e, top10=%d/10) + ecache_shrink_t2 (%s): %s\n",
+               max_ge, top_match, sh_ok ? "OK" : "FAIL", ok10 ? "PASS" : "FAIL");
+    }
+
     n5_pool_destroy(&pool);
-    return (ok4 && ok5 && ok6 && ok7 && ok8 && ok9) ? 0 : 4;
+    return (ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10) ? 0 : 4;
 }
 
 /* Minimal binary P6 PPM image loader for zero-dependency CLI Dalga 1C Pixtral Vision testing */

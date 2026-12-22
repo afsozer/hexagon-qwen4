@@ -582,10 +582,21 @@ static int n5_mtp_step(n5_model_t *m, n5_mtp_t *mtp, int32_t tok_id, const float
 
     if (compute_logits) {
 #ifdef N5_HAS_NPU
-        /* Dalga 2C: In Zero-RAM Shared-Only MTP, run ONLY Shard 0 (65,536 rows = 1 single NPU call ~1.8 ms!) */
-        if (mtp->shared_only && m->npu.enabled && m->lm_head_va[0]) {
-            if (n5_npu_tile32_start(&m->npu, m->lm_head_va[0], 65536, N5_DIM, h_out, Q4_NPU_IO_X_OFF, Q4_NPU_IO_Y_OFF) == 0 &&
-                n5_npu_tile32_finish(&m->npu, 65536, Q4_NPU_IO_Y_OFF, m->logits) == 0) {
+        /* Dalga 2C + CS fix: In Zero-RAM Shared-Only MTP, run single NPU call on Shard 0 (65K) OR CS Hot Head (32K)! */
+        if (mtp->shared_only && m->npu.enabled) {
+            uint32_t fast_va = 0u;
+            int fast_rows = 0;
+            if (m->lm_head_va[0]) {
+                fast_va = m->lm_head_va[0];
+                fast_rows = 65536;
+            } else if (m->lm_cs.loaded && m->lm_cs.hot_npu_va &&
+                       m->lm_cs.n_hot > 0u && m->lm_cs.n_hot <= (uint32_t)N5_VOCAB) {
+                fast_va = m->lm_cs.hot_npu_va;
+                fast_rows = (int)m->lm_cs.n_hot;
+            }
+            if (fast_va &&
+                n5_npu_tile32_start(&m->npu, fast_va, fast_rows, N5_DIM, h_out, Q4_NPU_IO_X_OFF, Q4_NPU_IO_Y_OFF) == 0 &&
+                n5_npu_tile32_finish(&m->npu, fast_rows, Q4_NPU_IO_Y_OFF, m->logits) == 0) {
                 m->logits_ptr = m->logits;
                 mtp->t_draft += n5_now_s() - t0;
                 return 0;
@@ -611,7 +622,12 @@ static int n5_mtp_draft_k(n5_model_t *m, n5_mtp_t *mtp, int32_t seed_tok, const 
     int32_t cur = seed_tok;
     int got = 0;
 #ifdef N5_HAS_NPU
-    int scan_v = (mtp->shared_only && m->npu.enabled && m->lm_head_va[0]) ? 65536 : N5_VOCAB;
+    int scan_v = N5_VOCAB;
+    if (mtp->shared_only && m->npu.enabled) {
+        if (m->lm_head_va[0]) scan_v = 65536;
+        else if (m->lm_cs.loaded && m->lm_cs.hot_npu_va &&
+                 m->lm_cs.n_hot > 0u && m->lm_cs.n_hot <= (uint32_t)N5_VOCAB) scan_v = (int)m->lm_cs.n_hot;
+    }
 #else
     int scan_v = N5_VOCAB;
 #endif

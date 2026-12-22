@@ -73,6 +73,7 @@ typedef struct {
     char       n5_effort[16]; /* "low" | "high" | "max" | "none" */
     char       n5_active_effort[16]; /* effort currently baked into live n5_model KV/state */
     char       n5_hot_ws[48]; /* optional workspace slug for workspace-scoped .m5hot */
+    int        n5_hot_dirty;  /* deferred .m5hot save: flushed on idle (>45s), workspace switch, or unload */
     n5_vis_cache_ent_t n5_vis_cache[4]; /* Dalga 2B: prewarmed HMX Vision embeddings (0.00s TTFT!) */
     uint64_t   n5_vis_stamp;
     float *logits;   /* 3 * Q4_VOCAB floats (supports B=3 MTP verify) */
@@ -1059,6 +1060,8 @@ static int srv_ensure_loaded_locked(void) {
         int rc = n5_model_load(&g_srv.n5_model, g_srv.dir, exp_p[0] ? exp_p : NULL,
                                n5_threads, n5_cache, n5_max_seq, g_srv.use_npu, n5_skel);
         if (rc == 0) {
+            /* Drop CDSP Turbo+ immediately after init so pure UFS->RAM prewarm runs at idle power! */
+            srv_n5_cdsp_power(&g_srv.n5_model, 0);
             n5_sam_init(&g_srv.n5_sam, 3);
             if (g_srv.state_dir[0] && g_srv.model_fp != 0u) {
                 char rpath[512];
@@ -1210,6 +1213,7 @@ static void srv_unload_locked(void) {
             char hpath[512];
             srv_n5_hot_path(hpath, sizeof(hpath));
             n5_ec_save_hot(&g_srv.n5_model.ecache, hpath);
+            g_srv.n5_hot_dirty = 0;
         }
         if (g_srv.state_dir[0] && g_srv.model_fp != 0u) {
             char rpath[512];
@@ -2070,6 +2074,14 @@ static void srv_handle_chat_sse_nemo5(int cfd, const char *body, char *msg, char
     if (json_get_string(body, "workspace", ws_raw, sizeof(ws_raw)) >= 0) {
         srv_n5_sanitize_slug(ws_raw, ws_slug, sizeof(ws_slug));
         if (!req_ephemeral && strcmp(g_srv.n5_hot_ws, ws_slug) != 0) {
+            /* Caller (handle_chat_sse) already holds non-recursive g_srv.mu until line ~2143. */
+            if (g_srv.loaded && g_srv.is_nemo5 && g_srv.n5_hot_dirty &&
+                (g_ec_save_hot || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u) {
+                char old_hpath[512];
+                srv_n5_hot_path(old_hpath, sizeof(old_hpath));
+                n5_ec_save_hot(&g_srv.n5_model.ecache, old_hpath);
+                g_srv.n5_hot_dirty = 0;
+            }
             snprintf(g_srv.n5_hot_ws, sizeof(g_srv.n5_hot_ws), "%s", ws_slug);
         }
     }
@@ -2518,7 +2530,12 @@ n5_build_ids: ;
             } else {
                 float prev_h[N5_DIM];
                 memcpy(prev_h, m->last_h_trunk, sizeof(prev_h));
-                if (n5_forward_token(m, cur, 1) != 0 || !m->logits_ptr) break;
+                /* Protect JSON FSM-constrained tool-call args from Cauchy-Schwarz hot-max pruning! */
+                float saved_cs_margin = m->cs_margin;
+                if (in_tc == 2) m->cs_margin = 1e30f;
+                int fwd_rc = n5_forward_token(m, cur, 1);
+                m->cs_margin = saved_cs_margin;
+                if (fwd_rc != 0 || !m->logits_ptr) break;
                 cur_is_fed = 1;
                 if (use_mtp) {
                     float h_tmp[N5_DIM];
@@ -2574,11 +2591,10 @@ n5_sse_end: ;
     srv_n5_cdsp_power(m, 0);
     atomic_store_explicit(&m->pool.active, 0, memory_order_relaxed);
 
+    int mark_hot_dirty = 0;
     if ((g_ec_save_hot || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u &&
         m->ecache.hits + m->ecache.misses >= 2048) {
-        char hpath[512];
-        srv_n5_hot_path(hpath, sizeof(hpath));
-        n5_ec_save_hot(&m->ecache, hpath);
+        mark_hot_dirty = 1;
     }
 
     double dt = now_s() - td0;
@@ -2629,6 +2645,7 @@ n5_sse_end: ;
     }
     g_srv.running_state_id[0] = 0;
     g_srv.discard_running_state = 0;
+    if (mark_hot_dirty) g_srv.n5_hot_dirty = 1;
     g_srv.last_tok_s = tok_s;
     g_srv.last_active_s = now_s();
     g_srv.busy = 0;
@@ -3849,6 +3866,90 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
 
 /* Stateless 2-5 word session title generator using an isolated ~35 MB temp state:
  * live conversation KV (m->state) and MTP ring-buffer (g_srv.mtp) stay 100% untouched with zero disk I/O! */
+/* 0-ms UTF-8-safe extractive title for Nemo5 (zero CDSP wake, zero cache pollution!) */
+static size_t srv_extractive_title(const char *src, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap < 2) return 0;
+    dst[0] = 0;
+    if (!src || !src[0]) return 0;
+
+    const unsigned char *p = (const unsigned char *)src;
+    /* Find first non-empty line after stripping leading whitespace/markdown/list markers */
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p == 0) return 0;
+        /* Strip UTF-8 BOM if present */
+        if (p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) { p += 3; continue; }
+        /* Strip markdown heading/quote/bullet/quote prefixes */
+        while (*p == '#' || *p == '>' || *p == '*' || *p == '-' || *p == '+' ||
+               *p == '`' || *p == '"' || *p == '\'' || *p == ':' || *p == ' ' || *p == '\t') p++;
+        /* Strip simple numbered list prefix like "1. " or "2) " */
+        if (*p >= '0' && *p <= '9') {
+            const unsigned char *q = p;
+            while (*q >= '0' && *q <= '9') q++;
+            if ((*q == '.' || *q == ')') && (q[1] == ' ' || q[1] == '\t')) {
+                p = q + 2;
+                while (*p == ' ' || *p == '\t') p++;
+            }
+        }
+        if (*p == '\r' || *p == '\n') continue;
+        break;
+    }
+
+    unsigned char buf[256];
+    size_t blen = 0, last_sp = 0;
+    int words = 0, in_word = 0, cps = 0;
+    while (*p && *p != '\r' && *p != '\n' && cps < 48 && blen + 4 < sizeof(buf)) {
+        unsigned char c = *p;
+        if (c == ' ' || c == '\t') {
+            if (in_word) {
+                in_word = 0;
+                if (words >= 6) break;
+                last_sp = blen;
+                buf[blen++] = ' ';
+                cps++;
+            }
+            p++;
+            continue;
+        }
+        if (c == '`' || c == '*' || c == '_') { p++; continue; }
+        if (c < 0x80) {
+            if (!in_word) { in_word = 1; words++; }
+            buf[blen++] = c;
+            p++;
+            cps++;
+        } else {
+            size_t clen = ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : ((c & 0xF8) == 0xF0) ? 4 : 1;
+            int valid = 1;
+            for (size_t k = 1; k < clen; k++) {
+                if ((p[k] & 0xC0) != 0x80) { valid = 0; break; }
+            }
+            if (!valid || blen + clen >= sizeof(buf)) break;
+            if (!in_word) { in_word = 1; words++; }
+            for (size_t k = 0; k < clen; k++) buf[blen++] = p[k];
+            p += clen;
+            cps++;
+        }
+    }
+    /* If stopped mid-word due to codepoint limit, snap back to last word boundary */
+    if (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && last_sp > 0) {
+        blen = last_sp;
+    }
+    blen = utf8_complete_prefix(buf, blen);
+    while (blen > 0) {
+        unsigned char c = buf[blen - 1];
+        if (c == ' ' || c == '\t' || c == '.' || c == ',' || c == ':' || c == ';' ||
+            c == '!' || c == '?' || c == '"' || c == '\'' || c == '-' || c == '*' || c == '`') {
+            blen--;
+        } else {
+            break;
+        }
+    }
+    if (blen >= dst_cap) blen = utf8_complete_prefix(buf, dst_cap - 1);
+    memcpy(dst, buf, blen);
+    dst[blen] = 0;
+    return blen;
+}
+
 static void handle_title_req(int cfd, const char *body) {
     char user_snip[512] = {0};
     char asst_snip[512] = {0};
@@ -3867,6 +3968,19 @@ static void handle_title_req(int cfd, const char *body) {
         send_json_resp(cfd, 200, "{\"ok\":false,\"error\":\"unsupported_for_alt_arch\"}");
         return;
     }
+    if (g_srv.is_nemo5 || srv_is_nemo5_dir(g_srv.dir)) {
+        pthread_mutex_unlock(&g_srv.mu);
+        double t0 = now_s();
+        char title[256] = {0};
+        size_t tlen = srv_extractive_title(user_snip, title, sizeof(title));
+        if (tlen == 0) tlen = srv_extractive_title(asst_snip, title, sizeof(title));
+        char esc[512], resp[640];
+        json_escape_str(title, esc, sizeof(esc));
+        snprintf(resp, sizeof(resp), "{\"ok\":%s,\"title\":\"%s\",\"ms\":%.1f,\"extractive\":true}",
+                 tlen > 0 ? "true" : "false", esc, (now_s() - t0) * 1000.0);
+        send_json_resp(cfd, 200, resp);
+        return;
+    }
     if (g_srv.busy) {
         pthread_mutex_unlock(&g_srv.mu);
         send_json_resp(cfd, 409, "{\"ok\":false,\"busy\":true}");
@@ -3883,127 +3997,6 @@ static void handle_title_req(int cfd, const char *body) {
             send_json_resp(cfd, 500, "{\"ok\":false,\"error\":\"load_failed\"}");
             return;
         }
-    }
-    if (g_srv.is_nemo5) {
-        /* Stateless 2-5 word Nemo5 title using isolated 30.2 MiB temp GDP + empty paged DSA (live session untouched!) */
-        n5_model_t *nm = &g_srv.n5_model;
-        size_t s_cnt = (size_t)N5_N_GDP * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM;
-        size_t c_cnt = (size_t)N5_N_GDP * 3u * N5_GDP_QKV_DIM;
-        float *tmp_S = (float *)calloc(s_cnt, sizeof(float));
-        float *tmp_C = (float *)calloc(c_cnt, sizeof(float));
-        if (!tmp_S || !tmp_C) {
-            free(tmp_S); free(tmp_C);
-            g_srv.busy = 0; g_srv.busy_kind = 0;
-            pthread_mutex_unlock(&g_srv.mu);
-            send_json_resp(cfd, 500, "{\"ok\":false,\"error\":\"oom\"}");
-            return;
-        }
-        float *saved_S = nm->gdp_S;
-        float *saved_C = nm->gdp_conv_state;
-        int    saved_pos = nm->pos;
-        float  saved_h[N5_DIM]; memcpy(saved_h, nm->last_h_trunk, sizeof(saved_h));
-        float *saved_lptr = nm->logits_ptr;
-        n5_dsa_page_t *saved_pages[N5_N_DSA][N5_MAX_KV_PAGES];
-        memcpy(saved_pages, nm->dsa_pages, sizeof(saved_pages));
-        nm->gdp_S = tmp_S;
-        nm->gdp_conv_state = tmp_C;
-        memset(nm->dsa_pages, 0, sizeof(nm->dsa_pages));
-        nm->pos = 0;
-        g_srv.discard_saved_state = 0;
-        pthread_mutex_unlock(&g_srv.mu);
-
-        n5_pool_repin(&nm->pool, 0);
-        n5_pool_set_active(&nm->pool, 1);
-        srv_n5_cdsp_power(nm, 1);
-
-        size_t ulen = strlen(user_snip);
-        if (ulen > 220) ulen = utf8_complete_prefix((const uint8_t *)user_snip, 220);
-        user_snip[ulen] = 0;
-        size_t alen = strlen(asst_snip);
-        if (alen > 220) alen = utf8_complete_prefix((const uint8_t *)asst_snip, 220);
-        asst_snip[alen] = 0;
-        char pu[1024];
-        snprintf(pu, sizeof(pu), "User: %s\nAssistant: %s", user_snip, asst_snip);
-
-        int32_t ids[1024]; int n_ids = 0;
-        ids[n_ids++] = N5_TOK_BOS;
-        ids[n_ids++] = N5_TOK_SYS;
-        n_ids += n5_tok_encode(&nm->tok,
-            "Write a very short 2 to 5 word title in the same language as the conversation. No quotes, markdown, or punctuation. Output only the title.",
-            ids + n_ids, 512);
-        ids[n_ids++] = N5_TOK_SYS_END;
-        ids[n_ids++] = N5_TOK_INST;
-        n_ids += n5_tok_encode(&nm->tok, pu, ids + n_ids, 1024 - n_ids - 12);
-        ids[n_ids++] = N5_TOK_INST_END;
-        ids[n_ids++] = N5_TOK_THINK;
-        ids[n_ids++] = N5_TOK_THINK_END;
-
-        double t0 = now_s();
-        n5_set_sampling_margin(nm, 0.0f, 0.0f);
-        int prc = n5_prefill_batch_ex(nm, ids, n_ids, 1, &g_srv.abort_gen);
-        uint8_t raw[160]; size_t raw_len = 0;
-        if (prc == 0 && !atomic_load(&g_srv.abort_gen) && nm->logits_ptr) {
-            int32_t tok = n5_sample(nm, nm->logits_ptr, 0.0f, 0.0f);
-            for (int step = 0; step < 16 && !atomic_load(&g_srv.abort_gen); step++) {
-                if (tok == N5_TOK_EOS) break;
-                if (tok >= N5_TOK_N_SPECIAL && tok < nm->tok.max_id && nm->tok.len[tok] > 0) {
-                    const uint8_t *bs = nm->tok.blob + nm->tok.off[tok];
-                    uint16_t blen = nm->tok.len[tok];
-                    int hit_nl = 0;
-                    for (uint16_t i = 0; i < blen; i++) {
-                        if (bs[i] == '\n' || bs[i] == '\r') { if (raw_len > 0) { hit_nl = 1; break; } else continue; }
-                        if (raw_len + 1 < sizeof(raw)) raw[raw_len++] = bs[i];
-                    }
-                    if (hit_nl) break;
-                }
-                if (step + 1 >= 16) break;
-                if (n5_forward_token(nm, tok, 1) != 0 || !nm->logits_ptr) break;
-                tok = n5_sample(nm, nm->logits_ptr, 0.0f, 0.0f);
-            }
-        }
-        srv_n5_cdsp_power(nm, 0);
-        atomic_store_explicit(&nm->pool.active, 0, memory_order_relaxed);
-        raw_len = utf8_complete_prefix(raw, raw_len);
-        raw[raw_len] = 0;
-        char *s = (char *)raw;
-        while (*s == ' ' || *s == '\t' || *s == '"' || *s == '\'' || *s == '*' || *s == '#' || *s == '-' || *s == ':') s++;
-        size_t slen = strlen(s);
-        while (slen > 0) {
-            char c = s[slen - 1];
-            if (c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '*' || c == '.' || c == ':' || c == '!' || c == ',') s[--slen] = 0;
-            else break;
-        }
-
-        n5_dsa_free_pages(nm);
-        free(tmp_S); free(tmp_C);
-
-        pthread_mutex_lock(&g_srv.mu);
-        nm->gdp_S = saved_S;
-        nm->gdp_conv_state = saved_C;
-        memcpy(nm->dsa_pages, saved_pages, sizeof(saved_pages));
-        nm->pos = saved_pos;
-        memcpy(nm->last_h_trunk, saved_h, sizeof(saved_h));
-        nm->logits_ptr = saved_lptr;
-        if (g_srv.discard_saved_state) {
-            n5_state_reset(nm);
-            n5_sam_reset_session(&g_srv.n5_sam);
-            g_srv.n5_mtp.pos = 0;
-            g_srv.n5_active_effort[0] = 0;
-            g_srv.active_state_id[0] = 0;
-            g_srv.has_autosave = 0;
-            g_srv.discard_saved_state = 0;
-            srv_unlink_autosave();
-        }
-        g_srv.last_active_s = now_s();
-        g_srv.busy = 0; g_srv.busy_kind = 0;
-        pthread_mutex_unlock(&g_srv.mu);
-
-        char esc[384], resp[512];
-        json_escape_str(s, esc, sizeof(esc));
-        snprintf(resp, sizeof(resp), "{\"ok\":%s,\"title\":\"%s\",\"ms\":%.1f}",
-                 slen > 0 ? "true" : "false", esc, (now_s() - t0) * 1000.0);
-        send_json_resp(cfd, 200, resp);
-        return;
     }
     q4_model_t *m = &g_srv.model;
     m->lm_topk_hint = Q4_LM_TOPK;
@@ -4724,6 +4717,7 @@ static void *client_thread(void *arg) {
         send_json_resp(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/unload", 15) == 0) {
         atomic_store(&g_srv.abort_gen, 1);
+        int was_busy = 0;
         pthread_mutex_lock(&g_srv.mu);
         if (!g_srv.busy) {
             if (g_srv.loaded && g_srv.is_nemo5 && g_srv.n5_model.pos > 0) {
@@ -4740,10 +4734,46 @@ static void *client_thread(void *arg) {
                 }
             }
             srv_unload_locked();
+        } else {
+            was_busy = 1;
         }
         pthread_mutex_unlock(&g_srv.mu);
-        char js[128];
-        snprintf(js, sizeof(js), "{\"unloaded\":true,\"mem_avail_mb\":%ld}", get_mem_avail_mb());
+        char js[160];
+        if (was_busy) {
+            snprintf(js, sizeof(js), "{\"unloaded\":false,\"busy\":true,\"mem_avail_mb\":%ld}", get_mem_avail_mb());
+            send_json_resp(cfd, 409, js);
+        } else {
+            snprintf(js, sizeof(js), "{\"unloaded\":true,\"mem_avail_mb\":%ld}", get_mem_avail_mb());
+            send_json_resp(cfd, 200, js);
+        }
+    } else if (strncmp(req, "POST /v1/trim", 13) == 0 && (req[13] == ' ' || req[13] == '\r' || req[13] == '\n')) {
+        int drop = (int)json_get_num(body, "drop_slots", 0);
+        int freed = 0, rem_t2 = 0, was_busy = 0;
+        pthread_mutex_lock(&g_srv.mu);
+        if (g_srv.busy) {
+            was_busy = 1;
+            if (g_srv.loaded && g_srv.is_nemo5) {
+                rem_t2 = g_srv.n5_model.ecache.n_slots - g_srv.n5_model.ecache.n_t1;
+                if (rem_t2 < 0) rem_t2 = 0;
+            }
+        } else if (g_srv.loaded && g_srv.is_nemo5) {
+            int cur_t2 = g_srv.n5_model.ecache.n_slots - g_srv.n5_model.ecache.n_t1;
+            if (cur_t2 < 0) cur_t2 = 0;
+            if (drop <= 0) drop = cur_t2 / 2;
+            if (drop > cur_t2) drop = cur_t2;
+            if (drop > 0) freed = n5_ecache_shrink_t2(&g_srv.n5_model, drop);
+            rem_t2 = g_srv.n5_model.ecache.n_slots - g_srv.n5_model.ecache.n_t1;
+            if (rem_t2 < 0) rem_t2 = 0;
+        }
+        pthread_mutex_unlock(&g_srv.mu);
+        char js[160];
+        if (was_busy) {
+            snprintf(js, sizeof(js), "{\"trimmed\":0,\"busy\":true,\"t2_slots\":%d,\"mem_avail_mb\":%ld}",
+                     rem_t2, get_mem_avail_mb());
+        } else {
+            snprintf(js, sizeof(js), "{\"trimmed\":%d,\"t2_slots\":%d,\"mem_avail_mb\":%ld}",
+                     freed, rem_t2, get_mem_avail_mb());
+        }
         send_json_resp(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/mode", 13) == 0 && (req[13] == ' ' || req[13] == '\r' || req[13] == '\n')) {
         char mode[32] = {0};
@@ -4945,6 +4975,15 @@ static void *idle_watchdog_thread(void *arg) {
             }
             HEXA_LOG("[HEXA-SRV] 5m idle -> auto-unloading model to free RAM");
             srv_unload_locked();
+        } else if (g_srv.loaded && !g_srv.busy && g_srv.is_nemo5 && g_srv.n5_hot_dirty &&
+                   (now_s() - g_srv.last_active_s) > 45.0) {
+            if ((g_ec_save_hot || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u) {
+                char hpath[512];
+                srv_n5_hot_path(hpath, sizeof(hpath));
+                n5_ec_save_hot(&g_srv.n5_model.ecache, hpath);
+                HEXA_LOG("[HEXA-SRV] Deferred idle flush of Nemo5 hot-expert profile");
+            }
+            g_srv.n5_hot_dirty = 0;
         }
         pthread_mutex_unlock(&g_srv.mu);
     }

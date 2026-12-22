@@ -40,14 +40,12 @@ static inline void my_attr_init(qurt_thread_attr_t *a) {
 typedef struct dspqueue *dspqueue_t;
 typedef void (*dspqueue_cb_t)(dspqueue_t, int, void *);
 
-#ifdef Q4_EXPERIMENTAL_HMX
 #include <HAP_power.h>
 #pragma weak HAP_power_set
+#ifdef Q4_EXPERIMENTAL_HMX
 extern int compute_resource_attr_set_hmx_param(void *, unsigned char) __attribute__((weak));
 extern int compute_resource_hmx_lock(uint32_t) __attribute__((weak));
 extern int compute_resource_hmx_unlock(uint32_t) __attribute__((weak));
-#else
-extern int HAP_power_set(void *ctx, void *req) __attribute__((weak));
 #endif
 extern void *HAP_mmap2(void *addr, size_t len, int prot, int flags, int fd, int32_t off) __attribute__((weak));
 extern int HAP_munmap2(void *addr, size_t len) __attribute__((weak));
@@ -63,6 +61,8 @@ extern unsigned int qurt_thread_get_id(void) __attribute__((weak));
 extern int qurt_thread_get_priority(unsigned int tid) __attribute__((weak));
 extern int qurt_hvx_lock(int mode) __attribute__((weak));
 extern int qurt_hvx_unlock(void) __attribute__((weak));
+extern int qurt_futex_wait(void *lock, int val) __attribute__((weak));
+extern int qurt_futex_wake(void *lock, int n_to_wake) __attribute__((weak));
 extern uint64_t qurt_sysclock_get_hw_ticks(void) __attribute__((weak));
 extern int dspqueue_import(uint64_t id, dspqueue_cb_t pkt_cb, dspqueue_cb_t err_cb, void *ctx, dspqueue_t *q) __attribute__((weak));
 extern int dspqueue_close(dspqueue_t q) __attribute__((weak));
@@ -420,7 +420,10 @@ static uint8_t g_qstack[24576] __attribute__((aligned(64)));
 static uint8_t g_hvx_stacks[N_HVX_THREADS][32768] __attribute__((aligned(64)));
 static unsigned int g_hvx_tids[N_HVX_THREADS];
 static atomic_uint g_job_seq, g_job_pending, g_job_stop, g_q_stop;
+static atomic_int  g_futex_park, g_park_ack;
 static int g_pool_up = 0;
+static int g_pool_parked = 0;
+static int g_q0_hvx_locked = 0;
 
 enum {
     JOB_NONE        = 0,
@@ -469,6 +472,7 @@ enum {
     JOB_Q6_TILE32    = 43,
     JOB_N5_Q233_W1   = 44,
     JOB_N5_Q233_W2   = 45,
+    JOB_PARK         = 46,
 #ifdef Q4_EXPERIMENTAL_HMX
     JOB_HMX_PACK, JOB_HMX_PIPE,
     JOB_HMX_F16_XSCALE, JOB_HMX_F16_PACKX, JOB_HMX_F16_PIPE,
@@ -5434,7 +5438,8 @@ static void run_job_slice(int tid) {
 
 static void hvx_worker_fn(void *arg) {
     int tid = (int)(uintptr_t)arg;
-    if (qurt_hvx_lock) qurt_hvx_lock(2);
+    int hvx_locked = 0;
+    if (qurt_hvx_lock) { qurt_hvx_lock(2); hvx_locked = 1; }
     unsigned int last = 0;
     for (;;) {
         unsigned int s = atomic_load_explicit(&g_job_seq, memory_order_acquire);
@@ -5445,11 +5450,71 @@ static void hvx_worker_fn(void *arg) {
         }
         last = s;
         if (atomic_load_explicit(&g_job_stop, memory_order_acquire)) break;
+        if (__builtin_expect(g_job_type == JOB_PARK, 0)) {
+            if (hvx_locked && qurt_hvx_unlock) { qurt_hvx_unlock(); hvx_locked = 0; }
+            atomic_fetch_sub_explicit(&g_job_pending, 1, memory_order_release);
+            if (qurt_futex_wait) {
+                while (atomic_load_explicit(&g_futex_park, memory_order_acquire) == 1 &&
+                       !atomic_load_explicit(&g_job_stop, memory_order_acquire)) {
+                    qurt_futex_wait((void *)&g_futex_park, 1);
+                }
+            }
+            if (atomic_load_explicit(&g_job_stop, memory_order_acquire)) break;
+            if (!hvx_locked && qurt_hvx_lock) { qurt_hvx_lock(2); hvx_locked = 1; }
+            atomic_fetch_sub_explicit(&g_park_ack, 1, memory_order_release);
+            continue;
+        }
         run_job_slice(tid);
         atomic_fetch_sub_explicit(&g_job_pending, 1, memory_order_release);
     }
-    if (qurt_hvx_unlock) qurt_hvx_unlock();
+    if (hvx_locked && qurt_hvx_unlock) qurt_hvx_unlock();
     if (qurt_thread_exit) qurt_thread_exit(0);
+}
+
+static void hvx_pool_park(void) {
+    if (!g_pool_up || g_pool_parked || !qurt_futex_wait || !qurt_futex_wake) return;
+    atomic_store_explicit(&g_futex_park, 1, memory_order_seq_cst);
+    g_job_type = JOB_PARK;
+    atomic_store_explicit(&g_job_pending, N_HVX_THREADS - 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_job_seq, 1, memory_order_release);
+    while (atomic_load_explicit(&g_job_pending, memory_order_acquire) != 0) {
+        __asm__ volatile("pause(#8)" ::: "memory");
+    }
+    if (g_q0_hvx_locked) {
+        if (qurt_hvx_unlock) qurt_hvx_unlock();
+        g_q0_hvx_locked = 0;
+    }
+    g_pool_parked = 1;
+}
+
+static void hvx_pool_unpark(void) {
+    if (!g_pool_parked) {
+        if (!g_q0_hvx_locked && qurt_hvx_lock) {
+            qurt_hvx_lock(2);
+            g_q0_hvx_locked = 1;
+        }
+        return;
+    }
+    if (!g_pool_up) {
+        g_pool_parked = 0;
+        if (!g_q0_hvx_locked && qurt_hvx_lock) {
+            qurt_hvx_lock(2);
+            g_q0_hvx_locked = 1;
+        }
+        return;
+    }
+    atomic_store_explicit(&g_park_ack, N_HVX_THREADS - 1, memory_order_seq_cst);
+    atomic_store_explicit(&g_futex_park, 0, memory_order_seq_cst);
+    if (qurt_futex_wake) qurt_futex_wake((void *)&g_futex_park, N_HVX_THREADS);
+    if (!g_q0_hvx_locked && qurt_hvx_lock) {
+        qurt_hvx_lock(2);
+        g_q0_hvx_locked = 1;
+    }
+    while (atomic_load_explicit(&g_park_ack, memory_order_acquire) != 0) {
+        if (qurt_futex_wake) qurt_futex_wake((void *)&g_futex_park, N_HVX_THREADS);
+        __asm__ volatile("pause(#16)" ::: "memory");
+    }
+    g_pool_parked = 0;
 }
 
 static void dispatch_hvx(int job_type) {
@@ -5463,10 +5528,25 @@ static void dispatch_hvx(int job_type) {
 }
 
 static void ensure_hvx_pool(int prio) {
-    if (g_pool_up) return;
+    if (g_pool_up) {
+        if (g_pool_parked) {
+            atomic_store_explicit(&g_park_ack, N_HVX_THREADS - 1, memory_order_seq_cst);
+            atomic_store_explicit(&g_futex_park, 0, memory_order_seq_cst);
+            if (qurt_futex_wake) qurt_futex_wake((void *)&g_futex_park, N_HVX_THREADS);
+            while (atomic_load_explicit(&g_park_ack, memory_order_acquire) != 0) {
+                if (qurt_futex_wake) qurt_futex_wake((void *)&g_futex_park, N_HVX_THREADS);
+                __asm__ volatile("pause(#16)" ::: "memory");
+            }
+            g_pool_parked = 0;
+        }
+        return;
+    }
     atomic_init(&g_job_seq, 0);
     atomic_init(&g_job_pending, 0);
     atomic_init(&g_job_stop, 0);
+    atomic_init(&g_futex_park, 0);
+    atomic_init(&g_park_ack, 0);
+    g_pool_parked = 0;
     for (int t = 1; t < N_HVX_THREADS; t++) {
         qurt_thread_attr_t attr; my_attr_init(&attr);
         attr.name[0]='h'; attr.name[1]='v'; attr.name[2]='x'; attr.name[3]=(char)('0'+t); attr.name[4]=0;
@@ -6372,7 +6452,9 @@ static int set_idle_power(void);
 
 static void dsp_queue_loop(void *arg) {
     (void)arg;
-    if (qurt_hvx_lock) qurt_hvx_lock(2);
+    g_q0_hvx_locked = 0;
+    if (qurt_hvx_lock) { qurt_hvx_lock(2); g_q0_hvx_locked = 1; }
+    if (g_pool_parked) hvx_pool_unpark();
     q4_npu_cmd_t cmd;
     struct q4_dq_buffer rx_bufs[32];
     struct q4_dq_buffer tx_bufs[4];
@@ -6396,7 +6478,13 @@ static void dsp_queue_loop(void *arg) {
             rc = dspqueue_read(g_dq, &fl, 32, &nb, rx_bufs, sizeof(cmd), &ml, cmd.raw, Q4_DQ_TIMEOUT_NONE);
             if (rc != 0 || atomic_load_explicit(&g_q_stop, memory_order_acquire)) break;
         }
-        active_spins = 40000;
+        active_spins = g_pool_parked ? 0 : 40000;
+        if (__builtin_expect(g_pool_parked, 0) &&
+            cmd.hdr.op != Q4_OP_PWR_VOTE && cmd.hdr.op != Q4_OP_STOP && cmd.hdr.op != Q4_OP_NOP) {
+            (void)set_turbo_power();
+            hvx_pool_unpark();
+            active_spins = 40000;
+        }
 
         uint64_t t0 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0;
         q4_npu_resp_t resp = { cmd.hdr.seq, 0, 0, 0 };
@@ -7001,7 +7089,17 @@ static void dsp_queue_loop(void *arg) {
             resp.status = -1;
 #endif
         } else if (cmd.hdr.op == Q4_OP_PWR_VOTE) {
-            int prc = (cmd.pwr.mode & 1u) ? set_turbo_power() : set_idle_power();
+            int prc;
+            if (cmd.pwr.mode & 1u) {
+                prc = set_turbo_power();
+                hvx_pool_unpark();
+                active_spins = 40000;
+            } else {
+                g_sh_pre_valid = 0;
+                hvx_pool_park();
+                prc = set_idle_power();
+                active_spins = 0;
+            }
             resp.status   = (prc == 0) ? 0 : prc;
             resp.reserved = cmd.pwr.mode;
         } else if (cmd.hdr.op == Q4_OP_N5_Q233_EXPERT && g_io_base) {
@@ -7064,38 +7162,48 @@ static void dsp_queue_loop(void *arg) {
         }
     }
 
-    if (qurt_hvx_unlock) qurt_hvx_unlock();
+    if (g_q0_hvx_locked && qurt_hvx_unlock) {
+        qurt_hvx_unlock();
+        g_q0_hvx_locked = 0;
+    }
     if (qurt_thread_exit) qurt_thread_exit(0);
 }
 
 /* ---------------- Power Lock (Verified 2.11 GHz + 37.1 GB/s) ---------------- */
 static int set_turbo_power(void) {
     if (!HAP_power_set) return -999;
-    uint8_t req[128] __attribute__((aligned(8)));
 
-    for (int i = 0; i < 128; i++) req[i] = 0;
-    req[0x00] = 0x0c;
-    req[0x08] = 1; req[0x09] = 0;
-    req[0x10] = 1; req[0x14] = 7; req[0x15] = 7; req[0x16] = 7;
-    req[0x24] = 1; req[0x28] = 7; req[0x29] = 7; req[0x2a] = 7;
-    req[0x3c] = 1; req[0x40] = 7; req[0x41] = 7; req[0x42] = 7;
-    req[0x54] = 1; req[0x55] = 1;
-    int rc1 = HAP_power_set(&g_pwr_ctx, (void *)req);
+    HAP_power_request_t dcvs = {0};
+    dcvs.type = HAP_power_set_DCVS_v3;
+    dcvs.dcvs_v3.set_dcvs_enable = TRUE;
+    dcvs.dcvs_v3.dcvs_enable     = FALSE;
+    dcvs.dcvs_v3.set_core_params = TRUE;
+    dcvs.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_TURBO_PLUS;
+    dcvs.dcvs_v3.core_params.min_corner    = HAP_DCVS_VCORNER_TURBO_PLUS;
+    dcvs.dcvs_v3.core_params.max_corner    = HAP_DCVS_VCORNER_TURBO_PLUS;
+    dcvs.dcvs_v3.set_bus_params  = TRUE;
+    dcvs.dcvs_v3.bus_params.target_corner  = HAP_DCVS_VCORNER_TURBO_PLUS;
+    dcvs.dcvs_v3.bus_params.min_corner     = HAP_DCVS_VCORNER_TURBO_PLUS;
+    dcvs.dcvs_v3.bus_params.max_corner     = HAP_DCVS_VCORNER_TURBO_PLUS;
+    dcvs.dcvs_v3.set_sleep_disable = TRUE;
+    dcvs.dcvs_v3.sleep_disable     = HAP_DCVS_LPM_LEVEL1;
+    int rc1 = HAP_power_set(&g_pwr_ctx, &dcvs);
 
-    for (int i = 0; i < 128; i++) req[i] = 0;
-    req[0x00] = 0x01;
-    req[0x08] = 1;
-    *(uint32_t *)(req + 0x0c) = 2000u;
-    *(uint32_t *)(req + 0x10) = 2000u;
-    req[0x14] = 1;
-    *(uint64_t *)(req + 0x18) = 60000000000ULL;
-    *(uint16_t *)(req + 0x20) = 100u;
-    int rc2 = HAP_power_set(&g_pwr_ctx, (void *)req);
+    HAP_power_request_t mb = {0};
+    mb.type = HAP_power_set_mips_bw;
+    mb.mips_bw.set_mips             = TRUE;
+    mb.mips_bw.mipsPerThread        = 2000u;
+    mb.mips_bw.mipsTotal            = 2000u;
+    mb.mips_bw.set_bus_bw           = TRUE;
+    mb.mips_bw.bwBytePerSec         = 60000000000ULL;
+    mb.mips_bw.busbwUsagePercentage = 100u;
+    int rc2 = HAP_power_set(&g_pwr_ctx, &mb);
+
 #ifdef Q4_EXPERIMENTAL_HMX
     if (g_hmx_mode) {
         HAP_power_request_t hp = {0};
         hp.type = HAP_power_set_HMX_v2;
-        hp.hmx_v2.set_clock = 1;
+        hp.hmx_v2.set_clock = TRUE;
         hp.hmx_v2.min_corner = hp.hmx_v2.target_corner = hp.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_TUR;
         hp.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
         (void)HAP_power_set(&g_pwr_ctx, &hp);
@@ -7110,28 +7218,37 @@ static int set_idle_power(void) {
     if (g_hmx_mode) {
         HAP_power_request_t hp = {0};
         hp.type = HAP_power_set_HMX_v2;
-        hp.hmx_v2.set_clock = 1;
+        hp.hmx_v2.set_clock = TRUE;
         hp.hmx_v2.min_corner = hp.hmx_v2.target_corner = hp.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_DISABLE;
         (void)HAP_power_set(&g_pwr_ctx, &hp);
     }
 #endif
-    uint8_t req[128] __attribute__((aligned(8)));
 
-    /* Release MIPS/BW floor first, then re-enable DCVS power-saver and CDSP sleep */
-    for (int i = 0; i < 128; i++) req[i] = 0;
-    req[0x00] = 0x01;
-    req[0x08] = 1;
-    req[0x14] = 1;
-    int rc2 = HAP_power_set(&g_pwr_ctx, (void *)req);
+    /* Release MIPS/BW floor first, then re-enable DCVS power-saver and CDSP APCR/LPM sleep */
+    HAP_power_request_t mb = {0};
+    mb.type = HAP_power_set_mips_bw;
+    mb.mips_bw.set_mips   = TRUE;
+    mb.mips_bw.set_bus_bw = TRUE;
+    int rc2 = HAP_power_set(&g_pwr_ctx, &mb);
 
-    for (int i = 0; i < 128; i++) req[i] = 0;
-    req[0x00] = 0x0c;                                 /* HAP_power_set_DCVS_v3 */
-    req[0x08] = 1; req[0x09] = 1; req[0x0a] = 0x08u;  /* set_dcvs_enable=1, dcvs_enable=1, POWER_SAVER_AGGRESSIVE */
-    req[0x0b] = 1; *(uint32_t *)(req + 0x0c) = 65535u;/* set_latency=1, max latency tolerance (us) */
-    req[0x10] = 1;                                    /* core corner = 0 (HAP_DCVS_EXP_VCORNER_DISABLE) */
-    req[0x24] = 1;                                    /* bus corner = 0 (HAP_DCVS_EXP_VCORNER_DISABLE) */
-    req[0x54] = 1; req[0x55] = 0;                     /* set_sleep_disable=1, sleep_disable=0 (allow sleep!) */
-    int rc1 = HAP_power_set(&g_pwr_ctx, (void *)req);
+    HAP_power_request_t dcvs = {0};
+    dcvs.type = HAP_power_set_DCVS_v3;
+    dcvs.dcvs_v3.set_dcvs_enable = TRUE;
+    dcvs.dcvs_v3.dcvs_enable     = TRUE;
+    dcvs.dcvs_v3.dcvs_option     = HAP_DCVS_V2_POWER_SAVER_AGGRESSIVE_MODE;
+    dcvs.dcvs_v3.set_latency     = TRUE;
+    dcvs.dcvs_v3.latency         = 65535u;
+    dcvs.dcvs_v3.set_core_params = TRUE;
+    dcvs.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_DISABLE;
+    dcvs.dcvs_v3.core_params.min_corner    = HAP_DCVS_VCORNER_DISABLE;
+    dcvs.dcvs_v3.core_params.max_corner    = HAP_DCVS_VCORNER_DISABLE;
+    dcvs.dcvs_v3.set_bus_params  = TRUE;
+    dcvs.dcvs_v3.bus_params.target_corner  = HAP_DCVS_VCORNER_DISABLE;
+    dcvs.dcvs_v3.bus_params.min_corner     = HAP_DCVS_VCORNER_DISABLE;
+    dcvs.dcvs_v3.bus_params.max_corner     = HAP_DCVS_VCORNER_DISABLE;
+    dcvs.dcvs_v3.set_sleep_disable = TRUE;
+    dcvs.dcvs_v3.sleep_disable     = HAP_DCVS_LPM_ENABLE_ALL;
+    int rc1 = HAP_power_set(&g_pwr_ctx, &dcvs);
     return (rc1 == 0) ? rc2 : rc1;
 }
 
@@ -7258,10 +7375,13 @@ static void shutdown_all(void) {
     if (g_dq && dspqueue_close) { dspqueue_close(g_dq); g_dq = 0; }
     if (g_qtid && qurt_thread_join) { int st = 0; qurt_thread_join(g_qtid, &st); g_qtid = 0; }
     if (g_pool_up) {
-        atomic_store_explicit(&g_job_stop, 1, memory_order_release);
-        atomic_fetch_add_explicit(&g_job_seq, 1, memory_order_release);
+        atomic_store_explicit(&g_job_stop, 1, memory_order_seq_cst);
+        atomic_store_explicit(&g_futex_park, 0, memory_order_seq_cst);
+        if (qurt_futex_wake) qurt_futex_wake((void *)&g_futex_park, N_HVX_THREADS);
+        atomic_fetch_add_explicit(&g_job_seq, 1, memory_order_seq_cst);
         for (int t = 1; t < N_HVX_THREADS; t++) { int st = 0; qurt_thread_join(g_hvx_tids[t], &st); }
         g_pool_up = 0;
+        g_pool_parked = 0;
     }
     for (int i = 0; i < g_nmaps; i++) {
         if (g_maps[i] && HAP_munmap2) HAP_munmap2(g_maps[i], g_map_szs[i]);
