@@ -449,16 +449,24 @@ static int run_q4_gdn_step(const q4_cmd_q4_gdn_t *cmd, uint32_t *out_y_bytes,
     const uint32_t B        = cmd->batch;
     const int skip_out      = (cmd->flags & Q4_GDN_F_SKIP_OUT_PROJ) != 0u;
     const int readonly      = (cmd->flags & Q4_GDN_F_READONLY) != 0u;
-    const int exp_rep       = (cmd->flags & Q4_GDN_F_EXPORT_REPLAY) != 0u && (B > 1u);
-    const uint32_t s_out_va = ((cmd->flags & Q4_GDN_F_S_SEPARATE) && cmd->s_out_va)
+    const int multi_branch  = (cmd->flags & Q4_GDN_F_MULTI_BRANCH) != 0u;
+    const int exp_rep       = (!multi_branch && (cmd->flags & Q4_GDN_F_EXPORT_REPLAY) != 0u && (B > 1u));
+    const uint32_t s_out_va = (!multi_branch && (cmd->flags & Q4_GDN_F_S_SEPARATE) && cmd->s_out_va)
                                   ? cmd->s_out_va : cmd->s_in_va;
 
-    if (B < 1u || B > 4u) return 0;
+    if (B < 1u || B > (multi_branch ? 3u : 4u)) return 0;
     if ((cmd->x_off & 127u) != 0u || (cmd->ab_off & 127u) != 0u || (cmd->y_off & 127u) != 0u) return 0;
-    if (!cmd->qkv_va || !cmd->z_va || (!skip_out && !cmd->out_va)) return 0;
-    if (!cmd->s_in_va || !s_out_va || !cmd->conv_s_va || !cmd->const_va) return 0;
-    if ((cmd->s_in_va & 127u) != 0u || (s_out_va & 127u) != 0u ||
-        (cmd->conv_s_va & 127u) != 0u || (cmd->const_va & 127u) != 0u) return 0;
+    if (!cmd->qkv_va || !cmd->z_va || (!skip_out && !cmd->out_va) || !cmd->const_va) return 0;
+    if ((cmd->const_va & 127u) != 0u) return 0;
+    if (multi_branch) {
+        for (uint32_t t = 0u; t < B; t++) {
+            if (!cmd->branch_state_va[t] || (cmd->branch_state_va[t] & 127u) != 0u) return 0;
+        }
+    } else {
+        if (!cmd->s_in_va || !s_out_va || !cmd->conv_s_va) return 0;
+        if ((cmd->s_in_va & 127u) != 0u || (s_out_va & 127u) != 0u ||
+            (cmd->conv_s_va & 127u) != 0u) return 0;
+    }
 
     const uint32_t x_bytes     = B * Q4_GDN_DIM * 4u;
     const uint32_t ab_bytes    = B * Q4_GDN_AB_DIM * 4u;
@@ -542,35 +550,69 @@ static int run_q4_gdn_step(const q4_cmd_q4_gdn_t *cmd, uint32_t *out_y_bytes,
 
     /* Stage 2b: Invalidate stale CDSP L2 lines if host mutated S / conv_state (overlaps la_out DMA!) */
     if (cmd->flags & Q4_GDN_F_INVAL_STATE) {
-        q4_dcache_inval(cmd->s_in_va, Q4_GDN_S_BYTES);
-        q4_dcache_inval(cmd->conv_s_va, Q4_GDN_CONV_BYTES);
+        if (multi_branch) {
+            const uint32_t imask = cmd->active_mask ? cmd->active_mask : ((1u << B) - 1u);
+            for (uint32_t t = 0u; t < B; t++) {
+                if (imask & (1u << t)) {
+                    q4_dcache_inval(cmd->branch_state_va[t], Q4_GDN_STATE_STRIDE);
+                }
+            }
+        } else {
+            q4_dcache_inval(cmd->s_in_va, Q4_GDN_S_BYTES);
+            q4_dcache_inval(cmd->conv_s_va, Q4_GDN_CONV_BYTES);
+        }
     }
 
     /* Stage 2c: 6-thread HVX L2-coherent Conv1D + SiLU + L2-norm + FP16 DeltaNet + RMSNorm * sigmoid(z) */
     const uintptr_t cb = (uintptr_t)cmd->const_va;
-    g_q4g.qkv_all       = (const float *)(g_io_base + qkv_off);
-    g_q4g.z_all         = (const float *)(g_io_base + z_off);
-    g_q4g.ab_all        = (const float *)(g_io_base + cmd->ab_off);
-    g_q4g.conv_w_tap    = (const uint16_t *)(cb + Q4_GDN_CONST_CONV_OFF);
-    g_q4g.a_exp         = (const float *)(cb + Q4_GDN_CONST_AEXP_OFF);
-    g_q4g.dt_bias       = (const float *)(cb + Q4_GDN_CONST_DTB_OFF);
-    g_q4g.norm_w        = (const uint16_t *)(cb + Q4_GDN_CONST_NORM_OFF);
-    g_q4g.conv_state    = (float *)(uintptr_t)cmd->conv_s_va;
-    g_q4g.s_in          = (const uint16_t *)(uintptr_t)cmd->s_in_va;
-    g_q4g.s_out         = (uint16_t *)(uintptr_t)s_out_va;
-    g_q4g.y_norm        = (float *)(g_io_base + ynorm_off);
-    g_q4g.replay_qkv    = replay_qkv_ptr;
-    g_q4g.conv_snaps    = conv_snaps_ptr;
-    g_q4g.snap_s_pre    = snap_s_ptr;
-    g_q4g.B             = (int)B;
-    g_q4g.readonly      = readonly;
-    g_q4g.export_replay = exp_rep;
-    dispatch_hvx(JOB_Q4_GDN);
+    g_q4g.conv_w_tap = (const uint16_t *)(cb + Q4_GDN_CONST_CONV_OFF);
+    g_q4g.a_exp      = (const float *)(cb + Q4_GDN_CONST_AEXP_OFF);
+    g_q4g.dt_bias    = (const float *)(cb + Q4_GDN_CONST_DTB_OFF);
+    g_q4g.norm_w     = (const uint16_t *)(cb + Q4_GDN_CONST_NORM_OFF);
+    if (multi_branch) {
+        g_q4g.replay_qkv    = (float *)0;
+        g_q4g.conv_snaps    = (float *)0;
+        g_q4g.snap_s_pre    = (uint16_t *)0;
+        g_q4g.B             = 1;
+        g_q4g.readonly      = readonly;
+        g_q4g.export_replay = 0;
+        for (uint32_t t = 0u; t < B; t++) {
+            const uint32_t bva = cmd->branch_state_va[t];
+            g_q4g.qkv_all    = (const float *)(g_io_base + qkv_off) + (size_t)t * Q4_GDN_QKV_DIM;
+            g_q4g.z_all      = (const float *)(g_io_base + z_off)   + (size_t)t * Q4_GDN_Z_DIM;
+            g_q4g.ab_all     = (const float *)(g_io_base + cmd->ab_off) + (size_t)t * Q4_GDN_AB_DIM;
+            g_q4g.s_in       = (const uint16_t *)(uintptr_t)bva;
+            g_q4g.s_out      = (uint16_t *)(uintptr_t)bva;
+            g_q4g.conv_state = (float *)(uintptr_t)(bva + Q4_GDN_S_BYTES);
+            g_q4g.y_norm     = (float *)(g_io_base + ynorm_off) + (size_t)t * Q4_GDN_Z_DIM;
+            dispatch_hvx(JOB_Q4_GDN);
+        }
+        if ((cmd->flags & Q4_GDN_F_FLUSH_STATE) && !readonly) {
+            for (uint32_t t = 0u; t < B; t++) {
+                q4_dcache_flush(cmd->branch_state_va[t], Q4_GDN_STATE_STRIDE);
+            }
+        }
+    } else {
+        g_q4g.qkv_all       = (const float *)(g_io_base + qkv_off);
+        g_q4g.z_all         = (const float *)(g_io_base + z_off);
+        g_q4g.ab_all        = (const float *)(g_io_base + cmd->ab_off);
+        g_q4g.conv_state    = (float *)(uintptr_t)cmd->conv_s_va;
+        g_q4g.s_in          = (const uint16_t *)(uintptr_t)cmd->s_in_va;
+        g_q4g.s_out         = (uint16_t *)(uintptr_t)s_out_va;
+        g_q4g.y_norm        = (float *)(g_io_base + ynorm_off);
+        g_q4g.replay_qkv    = replay_qkv_ptr;
+        g_q4g.conv_snaps    = conv_snaps_ptr;
+        g_q4g.snap_s_pre    = snap_s_ptr;
+        g_q4g.B             = (int)B;
+        g_q4g.readonly      = readonly;
+        g_q4g.export_replay = exp_rep;
+        dispatch_hvx(JOB_Q4_GDN);
 
-    /* Stage 3: Optional DSP->DDR state flush when requested by host */
-    if ((cmd->flags & Q4_GDN_F_FLUSH_STATE) && !readonly) {
-        q4_dcache_flush(s_out_va, Q4_GDN_S_BYTES);
-        q4_dcache_flush(cmd->conv_s_va, Q4_GDN_CONV_BYTES);
+        /* Stage 3: Optional DSP->DDR state flush when requested by host */
+        if ((cmd->flags & Q4_GDN_F_FLUSH_STATE) && !readonly) {
+            q4_dcache_flush(s_out_va, Q4_GDN_S_BYTES);
+            q4_dcache_flush(cmd->conv_s_va, Q4_GDN_CONV_BYTES);
+        }
     }
 
     /* Stage 4: la_out Tile32 Q4_g64 DMA GEMM (K=4096 -> M=2048, hits VTCM preload fast path!) */

@@ -708,23 +708,33 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
             cur_is_fed = 0;
             if (generated >= max_tokens || atomic_load(&g_srv.abort_gen) || m->pos + 2 >= m->max_seq) break;
 
-            int32_t drafts[3];
+            int32_t drafts[N5_SPEC_MAX_DRAFT];
+            n5_draft_dist_t draft_q[N5_SPEC_MAX_DRAFT];
+            int nd = 0, draft_src = N5_DRAFT_SRC_NONE, has_q = 0;
             int rem = max_tokens - generated;
             int avail_ctx = m->max_seq - m->pos - 1;
-            int want_k = rem < 3 ? rem : 3;
+            int want_k = rem < N5_SPEC_MAX_DRAFT ? rem : N5_SPEC_MAX_DRAFT;
             if (want_k > avail_ctx) want_k = avail_ctx;
-            int nd = (in_tc == 0 && want_k >= 1) ? n5_sam_draft(&g_srv.n5_sam, drafts, want_k) : 0;
+            if (in_tc == 0 && want_k >= 1) {
+                nd = n5_spec_draft_cascade(m, &g_srv.n5_sbuf, &g_srv.n5_sam, NULL,
+                                           1, 0, 0, n5_self_spec_allowed(m, srv_n5_self_spec_opt_in()),
+                                           cur, want_k, temp, min_p,
+                                           drafts, draft_q, &has_q, &draft_src, NULL);
+            }
             if (nd > 0 && m->pos + 1 + nd <= m->max_seq) {
                 int n_acc = 0; int32_t bonus = N5_TOK_EOS;
                 float next_h[N5_DIM];
-                if (n5_verify_batch(m, &g_srv.n5_sbuf, cur, drafts, nd, temp, min_p, trunc_budget,
-                                    &n_acc, &bonus, next_h) != 0) { cur_is_fed = 1; break; }
+                if (n5_verify_batch_ex(m, &g_srv.n5_sbuf, cur, drafts, nd, has_q ? draft_q : NULL,
+                                       temp, min_p, trunc_budget,
+                                       &n_acc, &bonus, next_h) != 0) { cur_is_fed = 1; break; }
                 cur_is_fed = 1;
                 N5_OAI_RECORD_COMMITTED(cur);
                 for (int k = 0; k < n_acc; k++) N5_OAI_RECORD_COMMITTED(drafts[k]);
                 memcpy(m->last_h_trunk, next_h, sizeof(next_h));
-                g_srv.n5_sam.rounds++; g_srv.n5_sam.drafts += (uint64_t)nd; g_srv.n5_sam.accepted += (uint64_t)n_acc;
-                if (n_acc == 0) { g_srv.n5_sam.streak = 0; g_srv.n5_sam.cooldown = 4; } else g_srv.n5_sam.streak++;
+                if (draft_src == N5_DRAFT_SRC_SAM) {
+                    g_srv.n5_sam.rounds++; g_srv.n5_sam.drafts += (uint64_t)nd; g_srv.n5_sam.accepted += (uint64_t)n_acc;
+                    if (n_acc == 0) { g_srv.n5_sam.streak = 0; g_srv.n5_sam.cooldown = 4; } else g_srv.n5_sam.streak++;
+                }
                 for (int k = 0; k < n_acc && generated < max_tokens; k++) {
                     if (drafts[k] == N5_TOK_EOS) { hit_eos = 1; cur = N5_TOK_EOS; cur_is_fed = 1; goto n5_oai_end; }
                     N5_OAI_CONSUME(drafts[k]);
@@ -1342,8 +1352,8 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
         OAI_EMIT_TOKEN(tok);
 
         if (use_mtp && !stop_gen && generated < max_tokens) {
-            float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f;
-            mtp_eff_thresholds(m, &g_srv.mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2);
+            float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f, eff_k3_m1 = 0.0f, eff_k3_m3 = 0.0f;
+            mtp_eff_thresholds_ex(m, &g_srv.mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2, &eff_k3_m1, &eff_k3_m3);
             const int use_rej = (temp > 0.01f);
             const int is_loop = (m->loop.loaded && m->loop.mode != Q4_LOOP_OFF);
             srv_dist_t seed_q;
@@ -1381,6 +1391,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                 srv_dist_t draft_q[Q4_MTP_MAX_SNAPS];
                 int K = 0;
                 int used_sam = 0;
+                int used_self = 0;
 
                 if (g_srv.mtp.sam.enabled && g_srv.mtp.sam_pending > 0 && generated + 1 < max_tokens) {
                     int use_k = g_srv.mtp.sam_pending;
@@ -1404,7 +1415,35 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                     }
                 }
 
-                if (!used_sam) {
+                if (!used_sam && q4_self_spec_enabled(m, &g_srv.mtp) &&
+                    generated + 1 < max_tokens) {
+                    int k_self_max = max_tokens - generated - 1;
+                    if (k_self_max > 2) k_self_max = 2;
+                    if (k_self_max > g_srv.mtp.snaps.n_snaps) k_self_max = g_srv.mtp.snaps.n_snaps;
+                    if (k_self_max >= 1) {
+                        srv_q4_self_sample_ctx_t sctx;
+                        sctx.temp = temp;
+                        sctx.rng  = &rng;
+                        if (use_rej) {
+                            if (n_recent > 0) memcpy(sctx.rec[0], recent, (size_t)n_recent * sizeof(int32_t));
+                            sctx.n_rec[0] = n_recent;
+                        }
+                        int ks = q4_self_spec_draft_k(m, &g_srv.mtp, tok, k_self_max, drafts,
+                                                      use_rej ? srv_q4_self_sample_cb : NULL,
+                                                      use_rej ? &sctx : NULL);
+                        if (ks > 0) {
+                            if (use_rej) {
+                                for (int i = 0; i < ks; i++) draft_q[i] = sctx.draft_q[i];
+                            }
+                            K = ks;
+                            used_self = 1;
+                            g_srv.mtp.has_seed = 0;
+                            g_srv.mtp.round_appended = 0;
+                        }
+                    }
+                }
+
+                if (!used_sam && !used_self) {
                     int skip_to_k0 = 0;
                     if (g_srv.mtp.sam_only || !g_srv.mtp.has_seed) {
                         skip_to_k0 = 1;
@@ -1481,12 +1520,13 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                     g_srv.mtp.round_appended = 0;
 
                     int try_k2 = 0;
+                    float qd0 = 0.0f;
                     if (g_srv.mtp.snaps.n_snaps >= 2 &&
                         drafts[0] != Q4_TOK_EOS && drafts[0] != Q4_TOK_IM_END &&
                         drafts[0] != Q4_TOK_THINK_E && drafts[0] != Q4_TOK_TOOL_CALL_E &&
                         generated + 2 < max_tokens) {
                         if (use_rej) {
-                            float qd0 = srv_dist_prob(&draft_q[0], drafts[0]);
+                            qd0 = srv_dist_prob(&draft_q[0], drafts[0]);
                             try_k2 = (qd0 >= (is_loop ? 0.65f : 0.45f));
                         } else {
                             try_k2 = (eff_k2_m1 > 0.0f && g_srv.mtp.seed_margin >= eff_k2_m1);
@@ -1498,16 +1538,17 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                         g_srv.mtp.round_appended = 1;
                         int keep_k2 = 0;
                         int32_t d1 = 0;
+                        float qd1 = 0.0f;
+                        int32_t rec1[64];
+                        int n_rec1 = 0;
                         if (use_rej) {
                             q4_top_ent_t dt1[Q4_LM_TOPK];
-                            int32_t rec1[64];
-                            int n_rec1 = 0;
                             srv_recent_with_tok(recent, n_recent, drafts[0], rec1, &n_rec1);
                             mtp_draft_top48(m, &g_srv.mtp, x_d1, g_srv.logits, dt1);
                             srv_build_dist_top48(dt1, temp, rec1, n_rec1, &draft_q[1]);
                             if (draft_q[1].n > 0) {
                                 d1 = srv_dist_sample(&draft_q[1], &rng);
-                                float qd1 = srv_dist_prob(&draft_q[1], d1);
+                                qd1 = srv_dist_prob(&draft_q[1], d1);
                                 keep_k2 = (qd1 >= (is_loop ? 0.55f : 0.35f));
                             }
                         } else {
@@ -1518,6 +1559,54 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                         if (keep_k2) {
                             drafts[1] = d1;
                             K = 2;
+                            int try_k3 = 0;
+                            if (g_srv.mtp.snaps.n_snaps >= 3 &&
+                                drafts[1] != Q4_TOK_EOS && drafts[1] != Q4_TOK_IM_END &&
+                                drafts[1] != Q4_TOK_THINK_E && drafts[1] != Q4_TOK_TOOL_CALL_E &&
+                                generated + 3 < max_tokens) {
+                                if (use_rej) {
+                                    try_k3 = mtp_should_try_k3_prob(m, &g_srv.mtp, qd0, qd1);
+                                } else {
+                                    try_k3 = (eff_k3_m1 > 0.0f && g_srv.mtp.seed_margin >= eff_k3_m1);
+                                }
+                            }
+                            if (try_k3) {
+                                float x_d2[Q4_D], h_d2[Q4_CD];
+                                mtp_forward_tokens(m, &g_srv.mtp, &drafts[1], h_d1, 1, x_d2, h_d2);
+                                g_srv.mtp.round_appended = 2;
+                                int keep_k3 = 0;
+                                int32_t d2 = 0;
+                                if (use_rej) {
+                                    q4_top_ent_t dt2[Q4_LM_TOPK];
+                                    int32_t rec2[64];
+                                    int n_rec2 = 0;
+                                    srv_recent_with_tok(rec1, n_rec1, drafts[1], rec2, &n_rec2);
+                                    mtp_draft_top48(m, &g_srv.mtp, x_d2, g_srv.logits, dt2);
+                                    srv_build_dist_top48(dt2, temp, rec2, n_rec2, &draft_q[2]);
+                                    if (draft_q[2].n > 0) {
+                                        d2 = srv_dist_sample(&draft_q[2], &rng);
+                                        float qd2 = srv_dist_prob(&draft_q[2], d2);
+                                        float thr3 = (is_loop ? 0.58f : 0.40f) * mtp_ema_thr_scale(&g_srv.mtp);
+                                        if (thr3 < 0.25f) thr3 = 0.25f;
+                                        if (thr3 > 0.85f) thr3 = 0.85f;
+                                        keep_k3 = (qd2 >= thr3);
+                                    }
+                                } else {
+                                    float m2 = 0.0f;
+                                    mtp_draft_argmax(m, &g_srv.mtp, x_d2, g_srv.logits, &d2, &m2);
+                                    keep_k3 = (eff_k3_m3 > 0.0f && m2 >= eff_k3_m3);
+                                }
+                                if (keep_k3) {
+                                    drafts[2] = d2;
+                                    K = 3;
+                                } else {
+                                    g_srv.mtp.pos--;
+                                    int rel_end = g_srv.mtp.pos - g_srv.mtp.kv_base;
+                                    if (rel_end < 0) rel_end = 0;
+                                    if (g_srv.mtp.kv_len < Q4_MTP_RING_CAP) g_srv.mtp.kv_len = rel_end;
+                                    g_srv.mtp.round_appended = 1;
+                                }
+                            }
                         } else {
                             g_srv.mtp.pos--;
                             int rel_end = g_srv.mtp.pos - g_srv.mtp.kv_base;
@@ -1585,6 +1674,13 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                             g_srv.mtp.total_drafts += (uint64_t)K;
                             g_srv.mtp.total_accepted += (uint64_t)accepted;
                             g_srv.mtp.rounds++;
+                            if (used_self) {
+                                g_srv.mtp.self_rounds++;
+                                g_srv.mtp.self_drafts   += (uint64_t)K;
+                                g_srv.mtp.self_accepted += (uint64_t)accepted;
+                            } else if (!used_sam) {
+                                mtp_update_ema(&g_srv.mtp, K, accepted);
+                            }
                             q4_loop_commit_batch_stats(&m->loop, k + 1);
                             early_stop = 1;
                             break;
@@ -1614,6 +1710,13 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                 g_srv.mtp.total_drafts += (uint64_t)K;
                 g_srv.mtp.total_accepted += (uint64_t)accepted;
                 g_srv.mtp.rounds++;
+                if (used_self) {
+                    g_srv.mtp.self_rounds++;
+                    g_srv.mtp.self_drafts   += (uint64_t)K;
+                    g_srv.mtp.self_accepted += (uint64_t)accepted;
+                } else if (!used_sam) {
+                    mtp_update_ema(&g_srv.mtp, K, accepted);
+                }
 
                 int n_next_sam = 0;
                 if (g_srv.mtp.sam.enabled) {

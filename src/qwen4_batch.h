@@ -7145,6 +7145,15 @@ static int x_proxy_predict_cands(q4_model_t *m, int l, const float *H_all, int B
 
     float cand_score[Q4_N_EXPERTS];
     memset(cand_score, 0, sizeof(cand_score));
+    if (m->self_spec_prefetch_armed && m->self_spec_cold_cnt[l] > 0) {
+        const int base_key = l * Q4_N_EXPERTS;
+        for (int j = 0; j < (int)m->self_spec_cold_cnt[l]; j++) {
+            int eid = (int)m->self_spec_cold_id[l][j];
+            if (ec->key_to_slot[base_key + eid] < 0) {
+                cand_score[eid] += 2.5f * m->self_spec_cold_w[l][j];
+            }
+        }
+    }
     int pref_k = g_moe_active_k;
     for (int b = 0; b < B; b++) {
         float *lg = lg_all + (size_t)b * Q4_N_EXPERTS;
@@ -7186,6 +7195,9 @@ static int x_proxy_predict_cands(q4_model_t *m, int l, const float *H_all, int B
 /* Launch or refine x_proxy speculative NVMe prefetch for layer l >= 1 (0 ms shadow during NPU attn_hc!) */
 static void x_proxy_prefetch_start(q4_model_t *m, int l, const float *H_all, int B) {
     int P = g_spec_p;
+    if (m->self_spec_prefetch_armed && l >= 1 && l < Q4_LAYERS && m->self_spec_cold_cnt[l] > 0) {
+        if (P < Q4_SPEC_MAX) P = Q4_SPEC_MAX;
+    }
     if (P <= 0 || l < 1 || l >= Q4_LAYERS || B < 1 || B > 4 || !m->experts.key_to_slot) {
         g_spec_io.active = 0;
         return;
@@ -7641,8 +7653,8 @@ static void sh_exp_down_worker(int tid, int nt, void *vctx) {
 
 static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B, float *out_all,
                                  const float *H_post_attn) {
-    int spec_active = (g_spec_io.active && g_spec_io.layer == l);
-    if (!spec_active) io_pool_wait_copy();
+    int spec_active = (!m->self_spec_draft && g_spec_io.active && g_spec_io.layer == l);
+    if (!spec_active && !m->self_spec_draft) io_pool_wait_copy();
     ensure_batch_scratch();
     const layer_weights_t *lw = &m->layers[l];
 
@@ -7674,7 +7686,71 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
         int pick_k = (g_moe_eq4 && act_k < Q4_TOP_K) ? Q4_TOP_K : act_k;
         int top_idx[Q4_TOP_K];
         float top_w[Q4_TOP_K];
-        if (rbias > 0.0f && ec_rt->key_to_slot) {
+        if (m->self_spec_draft && ec_rt->key_to_slot) {
+            /* Phase 2 Zero-UFS Tier-1-Only Self-Draft Router:
+             * 1) Harvest exact cold UFS misses from true top-8 into self_spec_cold_*[l] for union prefetch.
+             * 2) Route using ONLY Tier-1 NPU-resident experts (0 UFS I/O!) with low-hit-mass damping. */
+            const int base_key = l * Q4_N_EXPERTS;
+            const int max_t1_slot = (ec_rt->n_tier1 > 0) ? ec_rt->n_tier1 : ec_rt->n_slots;
+            float p8[Q4_N_EXPERTS];
+            memcpy(p8, lg, sizeof(p8));
+            int true_idx[Q4_TOP_K];
+            float true_w[Q4_TOP_K];
+            float wsum8 = 0.0f;
+            for (int k = 0; k < Q4_TOP_K; k++) {
+                int best = -1; float bv = -1.0f;
+                for (int i = 0; i < Q4_N_EXPERTS; i++) if (p8[i] > bv) { bv = p8[i]; best = i; }
+                true_idx[k] = best;
+                true_w[k]   = bv;
+                wsum8      += bv;
+                p8[best]    = -2.0f;
+            }
+            const float inv_w8 = (wsum8 > 1e-12f) ? (1.0f / wsum8) : 1.0f;
+            for (int k = 0; k < Q4_TOP_K; k++) {
+                int eid = true_idx[k];
+                float nw = true_w[k] * inv_w8;
+                if (eid >= 0 && nw >= 0.035f && ec_rt->key_to_slot[base_key + eid] < 0) {
+                    int found = -1;
+                    int cnt = (int)m->self_spec_cold_cnt[l];
+                    for (int j = 0; j < cnt; j++) {
+                        if ((int)m->self_spec_cold_id[l][j] == eid) { found = j; break; }
+                    }
+                    if (found >= 0) {
+                        m->self_spec_cold_w[l][found] += nw;
+                    } else if (cnt < 8) {
+                        m->self_spec_cold_id[l][cnt] = (uint8_t)eid;
+                        m->self_spec_cold_w[l][cnt]  = nw;
+                        m->self_spec_cold_cnt[l]     = (uint8_t)(cnt + 1);
+                    }
+                }
+            }
+            int n_sel = 0;
+            float hit_wsum = 0.0f;
+            for (int k = 0; k < 3; k++) {
+                int best = -1; float bv = -1.0f;
+                for (int i = 0; i < Q4_N_EXPERTS; i++) {
+                    int sl = ec_rt->key_to_slot[base_key + i];
+                    if (sl >= 0 && sl < max_t1_slot && lg[i] > bv) { bv = lg[i]; best = i; }
+                }
+                if (best < 0 || bv <= 0.0f) break;
+                top_idx[n_sel] = best;
+                top_w[n_sel]   = bv;
+                hit_wsum      += bv;
+                lg[best]       = -2.0f;
+                n_sel++;
+            }
+            float hit_mass = hit_wsum * inv_w8;
+            if (hit_mass > 1.0f) hit_mass = 1.0f;
+            m->self_spec_hit_mass_sum += hit_mass;
+            m->self_spec_hit_mass_cnt++;
+            if (n_sel > 0 && hit_wsum > 1e-12f) {
+                float damp = (hit_mass < 0.25f) ? sqrtf(hit_mass / 0.25f) : 1.0f;
+                if (hit_mass < 0.08f) damp = 0.0f;
+                float scale = damp / hit_wsum;
+                for (int k = 0; k < n_sel; k++) top_w[k] *= scale;
+            }
+            act_k = (hit_mass >= 0.08f) ? n_sel : 0;
+        } else if (rbias > 0.0f && ec_rt->key_to_slot) {
             /* Cache-aware selection: small logit bonus for RAM-resident experts (Tier-1 = full bias,
              * Tier-2 = half bias), while keeping final weights unbiased from true softmax(raw_l)! */
             float score[Q4_N_EXPERTS];
@@ -7716,6 +7792,36 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
             for (int k = 0; k < act_k; k++) top_w[k] /= wsum;
         }
 
+        /* Phase 2: Hit-Free, Miss-Gated Nucleus Routing (keeps k_min=4 + 100% of Tier-1/2 RAM hits,
+         * pruning ONLY low-weight tail UFS cold misses when cumulative probability >= g_moe_nucleus_p!) */
+        if (!m->self_spec_draft && g_moe_nucleus_p < 0.9999f && act_k > 4 && ec_rt->key_to_slot) {
+            const int base_key = l * Q4_N_EXPERTS;
+            const int k_min = 4;
+            float cum = 0.0f;
+            for (int k = 0; k < k_min; k++) cum += top_w[k];
+            int keep_k = k_min;
+            uint64_t skipped_here = 0;
+            for (int k = k_min; k < act_k; k++) {
+                int is_ram_hit = (ec_rt->key_to_slot[base_key + top_idx[k]] >= 0);
+                if (is_ram_hit || (cum < g_moe_nucleus_p && top_w[k] >= g_moe_cold_min_w)) {
+                    top_idx[keep_k] = top_idx[k];
+                    top_w[keep_k]   = top_w[k];
+                    cum += top_w[k];
+                    keep_k++;
+                } else {
+                    skipped_here++;
+                }
+            }
+            if (skipped_here > 0) {
+                __atomic_fetch_add(&g_moe_nucleus_skipped, skipped_here, __ATOMIC_RELAXED);
+                if (!g_moe_eq4 && cum > 1e-12f) {
+                    float inv_c = 1.0f / cum;
+                    for (int k = 0; k < keep_k; k++) top_w[k] *= inv_c;
+                }
+                act_k = keep_k;
+            }
+        }
+
         for (int k = 0; k < act_k; k++) {
             int e = top_idx[k];
             int ui = exp_to_u[e];
@@ -7739,22 +7845,24 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
     /* 2. Tier-1 (rpcmem) + Tier-2 (Elastic Host-RAM) Resolution with 2-Hit W-TinyLFU,
      *    F2a-2: x_proxy Spec-Hit Matching, Ascending LBA Sort, Tier-1->2 Victim Demotion & Hot Tier-2->1 Promotion! */
     expert_cache_t *ec = &m->experts;
-    ec->clock++;
-    uint8_t *pinned = (ec->n_slots > 0) ? (uint8_t *)calloc((size_t)ec->n_slots, 1) : NULL;
+    if (!m->self_spec_draft) ec->clock++;
+    uint8_t *pinned = (!m->self_spec_draft && ec->n_slots > 0) ? (uint8_t *)calloc((size_t)ec->n_slots, 1) : NULL;
     int miss_indices[Q4_N_EXPERTS];
     int n_miss = 0;
     int t2_promo_u[2], n_t2_promo = 0;
-    const int has_t2 = (ec->npu_backed && ec->n_slots > ec->n_tier1);
+    const int has_t2 = (!m->self_spec_draft && ec->npu_backed && ec->n_slots > ec->n_tier1);
 
     for (int u = 0; u < n_uniq; u++) {
         int key = l * Q4_N_EXPERTS + uexps[u].exp_id;
-        if (ec_mark_seen_in_step(ec, l, uexps[u].exp_id)) {
+        if (!m->self_spec_draft && ec_mark_seen_in_step(ec, l, uexps[u].exp_id)) {
             ec_touch_freq(ec, key, uexps[u].n_toks);
         }
         int slot = ec->key_to_slot[key];
         if (slot >= 0) {
-            ec->hits += (uint64_t)uexps[u].n_toks;
-            ec->slot_lru[slot] = ec->clock;
+            if (!m->self_spec_draft) {
+                ec->hits += (uint64_t)uexps[u].n_toks;
+                ec->slot_lru[slot] = ec->clock;
+            }
             if (pinned) pinned[slot] = 1;
             uexps[u].host_ptr = ec->slots[slot].host;
             uexps[u].cache_slot = slot;
@@ -7762,7 +7870,7 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
                 t2_promo_u[n_t2_promo++] = u;
             }
         } else {
-            ec->misses += (uint64_t)uexps[u].n_toks;
+            if (!m->self_spec_draft) ec->misses += (uint64_t)uexps[u].n_toks;
             uexps[u].is_miss = 1;
             miss_indices[n_miss++] = u;
         }
@@ -9091,6 +9199,7 @@ static void q4_forward_batch_ex(q4_model_t *m, const int32_t *toks, int B,
         }
     }
 
+    m->self_spec_prefetch_armed = 0;
     m->state.pos += B;
     if (H_out_all) memcpy(H_out_all, H_all, (size_t)B * Q4_CD * sizeof(float));
 
@@ -11421,6 +11530,960 @@ static void q4_prefill_chunked_cb(q4_model_t *m, const int32_t *ids, int n_ids,
 static void q4_prefill_chunked(q4_model_t *m, const int32_t *ids, int n_ids,
                                float *last_logits, float *all_H_out, _Atomic int *abort_flag) {
     q4_prefill_chunked_vis(m, ids, n_ids, NULL, last_logits, all_H_out, abort_flag, NULL, NULL);
+}
+
+/* ---------------- Phase 3: "3 Acidan Dusun" Multi-Branch Council Batch Engine (B = 1..3) ----------------
+ * Shares 1x UFS 4.0 / Tier-1 / Tier-2 MoE expert loads, 1x Tile32 dense projections, and 1x Dual-Chip
+ * 248K LM head across up to 3 independent parallel reasoning branches while keeping m->state 100% immutable! */
+
+static void council_run_ple_slots(q4_model_t *m, q4_council_state_t *cs,
+                                  const int *slot_branch, const int32_t *slot_toks,
+                                  int B_slots, float *H_all) {
+    int64_t row_ids[4 * Q4_PLE_HEADS];
+    float   e_chunk[4 * Q4_D];
+    float   k_raw_chunk[4 * Q4_CD];
+    float   v_chunk[4 * Q4_D];
+    xq_cpu_t xqs[4];
+
+    double tio0 = now_s();
+    for (int k = 0; k < B_slots; k++) {
+        int b = slot_branch[k];
+        int64_t s0 = (int64_t)slot_toks[k];
+        int64_t s1 = cs->ple_prev1[b];
+        int64_t s2 = (s1 == Q4_TOK_EOS) ? Q4_TOK_EOS : cs->ple_prev2[b];
+        int64_t mix2 = (s0 * m->ple.multipliers[0]) ^ (s1 * m->ple.multipliers[1]);
+        int64_t mix3 = mix2 ^ (s2 * m->ple.multipliers[2]);
+        for (int h = 0; h < Q4_PLE_HEADS; h++) {
+            int64_t mix = (h < 8) ? mix2 : mix3;
+            row_ids[k * Q4_PLE_HEADS + h] = (mix % m->ple.vocab_sizes[h]) + m->ple.offsets[h];
+        }
+        cs->ple_prev2[b] = s1;
+        cs->ple_prev1[b] = s0;
+    }
+    ple_batch_io_ctx_t ioc = { m->fd_engram, m->engram_bf16, B_slots, row_ids, e_chunk };
+    cpu_pool_run(&m->pool, ple_batch_io_worker, &ioc);
+    m->ple_io_s += now_s() - tio0;
+
+    double tp0 = now_s();
+    if (B_slots == 1) {
+        qmat_gemv_cpu(&m->pool, &m->ple.key_proj,   e_chunk, k_raw_chunk);
+        qmat_gemv_cpu(&m->pool, &m->ple.value_proj, e_chunk, v_chunk);
+    } else {
+        quantize_x_batch(e_chunk, B_slots, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &m->ple.key_proj,   e_chunk, xqs, B_slots, k_raw_chunk);
+        qmat_gemm_cpu_preq(&m->pool, &m->ple.value_proj, e_chunk, xqs, B_slots, v_chunk);
+    }
+
+    const float inv_sqrt_d = 1.0f / sqrtf((float)Q4_D);
+    const uint16_t *cw = m->ple.conv1d;
+    float kn[Q4_CD], qn[Q4_CD], gv[Q4_CD], gv_norm[Q4_CD];
+    for (int k = 0; k < B_slots; k++) {
+        int b = slot_branch[k];
+        float *st = cs->ple_conv_state[b];
+        float *H  = H_all + (size_t)k * Q4_CD;
+        const float *k_raw = k_raw_chunk + (size_t)k * Q4_CD;
+        const float *v     = v_chunk     + (size_t)k * Q4_D;
+
+        rmsnorm_0centered(k_raw, m->ple.norm_key,   Q4_CD, Q4_D, kn);
+        rmsnorm_0centered(H,     m->ple.norm_query, Q4_CD, Q4_D, qn);
+        for (int s = 0; s < Q4_C; s++) {
+            float dot = 0.0f;
+            const float *ks = kn + s * Q4_D, *qs = qn + s * Q4_D;
+#if defined(__aarch64__)
+            float32x4_t vd0 = vdupq_n_f32(0.0f), vd1 = vdupq_n_f32(0.0f);
+            for (int d = 0; d < Q4_D; d += 8) {
+                vd0 = vfmaq_f32(vd0, vld1q_f32(ks + d),     vld1q_f32(qs + d));
+                vd1 = vfmaq_f32(vd1, vld1q_f32(ks + d + 4), vld1q_f32(qs + d + 4));
+            }
+            dot = vaddvq_f32(vaddq_f32(vd0, vd1));
+#else
+            for (int d = 0; d < Q4_D; d++) dot += ks[d] * qs[d];
+#endif
+            dot *= inv_sqrt_d;
+            float sgn = (dot > 0.0f) ? 1.0f : ((dot < 0.0f) ? -1.0f : 0.0f);
+            float ad = fabsf(dot);
+            float gate = sigmoid_f(sgn * sqrtf(ad > Q4_EPS ? ad : Q4_EPS));
+            float *gvs = gv + s * Q4_D;
+#if defined(__aarch64__)
+            float32x4_t vg = vdupq_n_f32(gate);
+            for (int d = 0; d < Q4_D; d += 4) vst1q_f32(gvs + d, vmulq_f32(vg, vld1q_f32(v + d)));
+#else
+            for (int d = 0; d < Q4_D; d++) gvs[d] = gate * v[d];
+#endif
+        }
+
+        rmsnorm_0centered(gv, m->ple.norm_conv, Q4_CD, Q4_D, gv_norm);
+#if defined(__aarch64__)
+        for (int c = 0; c < Q4_CD; c += 4) {
+            float r0 = bf16_to_f32(cw[(c+0)*4+0])*st[0*Q4_CD+c+0] + bf16_to_f32(cw[(c+0)*4+1])*st[3*Q4_CD+c+0]
+                     + bf16_to_f32(cw[(c+0)*4+2])*st[6*Q4_CD+c+0] + bf16_to_f32(cw[(c+0)*4+3])*gv_norm[c+0];
+            float r1 = bf16_to_f32(cw[(c+1)*4+0])*st[0*Q4_CD+c+1] + bf16_to_f32(cw[(c+1)*4+1])*st[3*Q4_CD+c+1]
+                     + bf16_to_f32(cw[(c+1)*4+2])*st[6*Q4_CD+c+1] + bf16_to_f32(cw[(c+1)*4+3])*gv_norm[c+1];
+            float r2 = bf16_to_f32(cw[(c+2)*4+0])*st[0*Q4_CD+c+2] + bf16_to_f32(cw[(c+2)*4+1])*st[3*Q4_CD+c+2]
+                     + bf16_to_f32(cw[(c+2)*4+2])*st[6*Q4_CD+c+2] + bf16_to_f32(cw[(c+2)*4+3])*gv_norm[c+2];
+            float r3 = bf16_to_f32(cw[(c+3)*4+0])*st[0*Q4_CD+c+3] + bf16_to_f32(cw[(c+3)*4+1])*st[3*Q4_CD+c+3]
+                     + bf16_to_f32(cw[(c+3)*4+2])*st[6*Q4_CD+c+3] + bf16_to_f32(cw[(c+3)*4+3])*gv_norm[c+3];
+            float tmp4[4] = { r0, r1, r2, r3 };
+            float32x4_t addv = vaddq_f32(vld1q_f32(gv + c), fast_siluq_f32(vld1q_f32(tmp4)));
+            vst1q_f32(H + c, vaddq_f32(vld1q_f32(H + c), addv));
+        }
+#else
+        for (int c = 0; c < Q4_CD; c++) {
+            float r = bf16_to_f32(cw[c * 4 + 0]) * st[0 * Q4_CD + c]
+                    + bf16_to_f32(cw[c * 4 + 1]) * st[3 * Q4_CD + c]
+                    + bf16_to_f32(cw[c * 4 + 2]) * st[6 * Q4_CD + c]
+                    + bf16_to_f32(cw[c * 4 + 3]) * gv_norm[c];
+            H[c] += gv[c] + silu_f(r);
+        }
+#endif
+        memmove(st, st + Q4_CD, 8 * Q4_CD * sizeof(float));
+        memcpy(st + 8 * Q4_CD, gv_norm, Q4_CD * sizeof(float));
+    }
+    m->p_ple_comp_s += now_s() - tp0;
+}
+
+#ifdef Q4_HAS_HEXAGON_NPU
+static void council_gdn_sync_layer_before_cpu(q4_model_t *m, q4_council_state_t *cs, int b, int l) {
+    if (!cs->cdsp_gdn_active || !m->npu.enabled) return;
+    int g = m->gdn_idx[l];
+    if (g < 0 || g >= (int)Q4_GDN_LAYERS) return;
+    const uint32_t bit = 1u << (uint32_t)g;
+    if (cs->gdn_inval_mask[b] & bit) return; /* CDSP has not dirtied this layer since last host flush */
+    const npu_chunk_t *chk = (b == 0) ? &m->gdn_state_chunk : &cs->gdn_chunks[b];
+    if (!chk->dsp_va) return;
+    const uint32_t off = (uint32_t)((size_t)g * Q4_GDN_STATE_STRIDE);
+    q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.q4_gdn.op           = Q4_OP_Q4_GDN_STEP;
+    cmd.q4_gdn.batch        = 0u;
+    cmd.q4_gdn.flags        = Q4_GDN_F_SYNC_ONLY;
+    cmd.q4_gdn.s_in_va      = chk->dsp_va + off;
+    cmd.q4_gdn.state_fd     = (uint32_t)chk->fd;
+    cmd.q4_gdn.state_fd_off = off;
+    cmd.q4_gdn.state_fd_sz  = Q4_GDN_STATE_STRIDE;
+    (void)npu_dq_call(&m->npu, &cmd, NULL, 0);
+}
+
+static void council_gdn_flush_layer_after_cpu(q4_model_t *m, q4_council_state_t *cs, int b, int l) {
+    if (!cs->cdsp_gdn_active || !m->npu.enabled) return;
+    int g = m->gdn_idx[l];
+    if (g < 0 || g >= (int)Q4_GDN_LAYERS) return;
+    const npu_chunk_t *chk = (b == 0) ? &m->gdn_state_chunk : &cs->gdn_chunks[b];
+    if (!chk->dsp_va) return;
+    const uint32_t off = (uint32_t)((size_t)g * Q4_GDN_STATE_STRIDE);
+    q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.hdr.op = Q4_OP_NOP;
+    struct q4_dq_buffer txb = {
+        (uint32_t)chk->fd, Q4_GDN_STATE_STRIDE, off,
+        Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0}
+    };
+    (void)npu_dq_call(&m->npu, &cmd, &txb, 1);
+    cs->gdn_inval_mask[b] |= (1u << (uint32_t)g);
+}
+
+/* Single-branch causal CDSP GDN micro-batch (cb = 1..4) for Council suffix prefill:
+ * keeps 100% of branch GDN state in CDSP L2 across suffix prefill -> multi-branch decode -> commit! */
+static int council_run_gdn_single_cdsp(q4_model_t *m, q4_council_state_t *cs, int l,
+                                       int branch, const float *x_all, int cb, float *out_all) {
+    if (!m || !cs || !cs->active || !cs->cdsp_gdn_active || !m->npu.enabled ||
+        branch < 0 || branch >= Q4_COUNCIL_MAX_B || cb < 1 || cb > 4) return -1;
+    int g = m->gdn_idx[l];
+    if (g < 0 || g >= (int)Q4_GDN_LAYERS) return -1;
+    const layer_weights_t *lw = &m->layers[l];
+    if (!lw->la_qkv.tile32_va || !lw->la_z.tile32_va || !lw->la_out.tile32_va) return -1;
+    uint32_t base_va = (branch == 0) ? m->gdn_state_chunk.dsp_va : cs->gdn_chunks[branch].dsp_va;
+    if (!base_va) return -1;
+
+    float ab[4][Q4_GDN_AB_DIM];
+    for (int t = 0; t < cb; t++) {
+        const float *xt = x_all + (size_t)t * Q4_D;
+        xq_cpu_t xq;
+#if defined(Q4_HAS_ARM_DOT)
+        quantize_x_cpu(xt, Q4_D, 64, &xq);
+#endif
+        gemv_ctx_t ca = { &lw->la_a, xt, &xq, ab[t] };
+        gemv_ctx_t cb_ctx = { &lw->la_b, xt, &xq, ab[t] + Q4_LA_HV };
+        gemv_q8_slice(0, 1, &ca);
+        gemv_q8_slice(0, 1, &cb_ctx);
+    }
+
+    const size_t x_bytes  = (size_t)cb * Q4_D * sizeof(float);
+    const size_t ab_bytes = (size_t)cb * Q4_GDN_AB_DIM * sizeof(float);
+    const uint32_t x_off  = Q4_NPU_IO_X_OFF;
+    const uint32_t ab_off = (uint32_t)x_bytes;
+    memcpy(m->npu.io_buf + x_off,  x_all, x_bytes);
+    memcpy(m->npu.io_buf + ab_off, ab,    ab_bytes);
+
+    struct q4_dq_buffer txb = {
+        (uint32_t)m->npu.io_fd, (uint32_t)(ab_off + ab_bytes), 0u,
+        Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0}
+    };
+
+    const uint32_t bit = 1u << (uint32_t)g;
+    const uint32_t s_va = base_va + (uint32_t)((size_t)g * Q4_GDN_STATE_STRIDE);
+    q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.q4_gdn.op          = Q4_OP_Q4_GDN_STEP;
+    cmd.q4_gdn.flags       = (cs->gdn_inval_mask[branch] & bit) ? Q4_GDN_F_INVAL_STATE : 0u;
+    cmd.q4_gdn.batch       = (uint32_t)cb;
+    cmd.q4_gdn.x_off       = x_off;
+    cmd.q4_gdn.ab_off      = ab_off;
+    cmd.q4_gdn.y_off       = Q4_NPU_IO_Y_OFF;
+    cmd.q4_gdn.scratch_off = 0u;
+    cmd.q4_gdn.qkv_va      = lw->la_qkv.tile32_va;
+    cmd.q4_gdn.z_va        = lw->la_z.tile32_va;
+    cmd.q4_gdn.out_va      = lw->la_out.tile32_va;
+    cmd.q4_gdn.const_va    = m->gdn_const_chunk.dsp_va + (uint32_t)((size_t)g * Q4_GDN_CONST_STRIDE);
+    cmd.q4_gdn.s_in_va     = s_va;
+    cmd.q4_gdn.s_out_va    = s_va;
+    cmd.q4_gdn.conv_s_va   = s_va + Q4_GDN_S_BYTES;
+
+    q4_npu_resp_t resp = npu_dq_call(&m->npu, &cmd, &txb, 1);
+    if (resp.status != 0) return -2;
+
+    memcpy(out_all, m->npu.io_buf + Q4_NPU_IO_Y_OFF, (size_t)cb * Q4_D * sizeof(float));
+    cs->gdn_inval_mask[branch] &= ~bit;
+    return 0;
+}
+#endif
+
+static void council_run_gdn_slots(q4_model_t *m, q4_council_state_t *cs, int l,
+                                  const int *slot_branch, int B_slots, int same_branch,
+                                  const float *x_all, float *out_all) {
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (same_branch) {
+        if (council_run_gdn_single_cdsp(m, cs, l, slot_branch[0], x_all, B_slots, out_all) == 0) return;
+    } else {
+        if (q4_gdn_run_council_cdsp(m, cs, l, slot_branch, B_slots, x_all, out_all, 0) == 0) return;
+    }
+#endif
+
+    const layer_weights_t *lw = &m->layers[l];
+    f2a_dec_scr_t *ds = ensure_dec_scratch();
+    float *qkv_all    = ds->qkv;
+    float *z_all      = ds->z;
+    float *conv_all   = ds->conv;
+    float *y_norm_all = ds->y_norm;
+    xq_cpu_t *xqs     = ds->xqs;
+    float a_all[4 * Q4_LA_HV], b_all[4 * Q4_LA_HV];
+
+    double tp0 = now_s();
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->npu.dense_npu && B_slots >= 1 && B_slots <= 4 &&
+        lw->la_qkv.tile32_va && lw->la_z.tile32_va) {
+        const qmat_t *ms2[2] = { &lw->la_qkv, &lw->la_z };
+        float *ys2[2]        = { qkv_all, z_all };
+        npu_submit_q4_tile32_multi(&m->npu, ms2, 2, x_all, B_slots);
+        quantize_x_batch(x_all, B_slots, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_a, x_all, xqs, B_slots, a_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_b, x_all, xqs, B_slots, b_all);
+        npu_finish_q4_tile32_multi(&m->npu, ms2, 2, ys2, B_slots);
+    } else if (m->npu.enabled && m->npu.dense_npu && B_slots == 1 &&
+               lw->la_qkv.w_va && lw->la_qkv.bits == 4) {
+        npu_submit_gemv1(&m->npu, &lw->la_qkv, x_all);
+        quantize_x_batch(x_all, 1, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_z, x_all, xqs, 1, z_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_a, x_all, xqs, 1, a_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_b, x_all, xqs, 1, b_all);
+        npu_finish_gemv1(&m->npu, Q4_LA_QKV_DIM, qkv_all);
+    } else
+#endif
+    {
+        quantize_x_batch(x_all, B_slots, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_qkv, x_all, xqs, B_slots, qkv_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_z,   x_all, xqs, B_slots, z_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_a,   x_all, xqs, B_slots, a_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->la_b,   x_all, xqs, B_slots, b_all);
+    }
+    double tp1 = now_s();
+    m->p_la_proj_s += tp1 - tp0;
+
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->npu.dense_npu && B_slots >= 2 && lw->la_out.tile32_va) {
+        npu_preload_vtcm(&m->npu, lw->la_out.tile32_va,
+                         (uint32_t)q4_tile32_mat_bytes(Q4_D, Q4_LA_Z_DIM));
+    }
+#endif
+
+    if (same_branch) {
+        int b = slot_branch[0];
+#ifdef Q4_HAS_HEXAGON_NPU
+        council_gdn_sync_layer_before_cpu(m, cs, b, l);
+#endif
+        deltanet_batch_ctx_t dc = {
+            lw, l, B_slots, 1, qkv_all, cs->cpu_la_conv[b][l], conv_all,
+            z_all, a_all, b_all, cs->cpu_la_S[b][l], cs->cpu_la_S[b][l],
+            NULL, y_norm_all
+        };
+        cpu_pool_run(&m->pool, deltanet_batch_worker, &dc);
+#ifdef Q4_HAS_HEXAGON_NPU
+        council_gdn_flush_layer_after_cpu(m, cs, b, l);
+#endif
+    } else {
+        for (int k = 0; k < B_slots; k++) {
+            int b = slot_branch[k];
+#ifdef Q4_HAS_HEXAGON_NPU
+            council_gdn_sync_layer_before_cpu(m, cs, b, l);
+#endif
+            deltanet_batch_ctx_t dc = {
+                lw, l, 1, 1,
+                qkv_all + (size_t)k * Q4_LA_QKV_DIM,
+                cs->cpu_la_conv[b][l],
+                conv_all + (size_t)k * Q4_LA_QKV_DIM,
+                z_all + (size_t)k * Q4_LA_Z_DIM,
+                a_all + (size_t)k * Q4_LA_HV,
+                b_all + (size_t)k * Q4_LA_HV,
+                cs->cpu_la_S[b][l], cs->cpu_la_S[b][l],
+                NULL,
+                y_norm_all + (size_t)k * Q4_LA_Z_DIM
+            };
+            cpu_pool_run(&m->pool, deltanet_batch_worker, &dc);
+#ifdef Q4_HAS_HEXAGON_NPU
+            council_gdn_flush_layer_after_cpu(m, cs, b, l);
+#endif
+        }
+    }
+    double tp2 = now_s();
+    m->p_la_state_s += tp2 - tp1;
+
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->npu.dense_npu && B_slots >= 2 && B_slots <= 4 && lw->la_out.tile32_va) {
+        const qmat_t *ms1[1] = { &lw->la_out };
+        float *ys1[1]        = { out_all };
+        npu_submit_q4_tile32_multi(&m->npu, ms1, 1, y_norm_all, B_slots);
+        npu_finish_q4_tile32_multi(&m->npu, ms1, 1, ys1, B_slots);
+    } else if (m->npu.enabled && m->npu.dense_npu && B_slots == 1 && lw->la_out.w_va && lw->la_out.bits == 4) {
+        qmat_gemv1(m, &lw->la_out, y_norm_all, out_all);
+    } else
+#endif
+    {
+        qmat_gemm_cpu(&m->pool, &lw->la_out, y_norm_all, B_slots, out_all);
+    }
+    m->p_la_proj_s += now_s() - tp2;
+}
+
+typedef struct {
+    const q4_model_t         *m;
+    const q4_council_state_t *cs;
+    int                       fi;
+    int                       n_act, n_max;
+    int                       n_comp[4];
+    int                       act_slot[4];
+    int                       act_branch[4];
+    int8_t                    qq[4][Q4_QSA_HQ][Q4_QSA_HD] __attribute__((aligned(64)));
+    float                     qsc[4][Q4_QSA_HQ];
+    float                    *sc_buf;
+} council_qsa_sel_ctx_t;
+
+static void council_qsa_score_worker(int tid, int nt, void *vctx) {
+    const council_qsa_sel_ctx_t *c = (const council_qsa_sel_ctx_t *)vctx;
+    int blk0 = (c->n_max * tid) / nt;
+    int blk1 = (c->n_max * (tid + 1)) / nt;
+    const int n_act = c->n_act;
+    const int n_max = c->n_max;
+    const int shared_blks = c->cs->shared_qsa_blks;
+    float *sc_buf = c->sc_buf;
+
+    for (int blk = blk0; blk < blk1; blk++) {
+        if (blk < shared_blks) {
+            const int8_t *bk = NULL;
+            float bs = 0.0f;
+            if (q4_council_qsa_get_blk(c->m, c->cs, 0, c->fi, blk, &bk, &bs) != 0) {
+                for (int a = 0; a < n_act; a++) sc_buf[(size_t)a * (size_t)n_max + (size_t)blk] = -1e30f;
+                continue;
+            }
+#if defined(__ARM_FEATURE_DOTPROD)
+            int8x16_t k0 = vld1q_s8(bk +   0), k1 = vld1q_s8(bk +  16);
+            int8x16_t k2 = vld1q_s8(bk +  32), k3 = vld1q_s8(bk +  48);
+            int8x16_t k4 = vld1q_s8(bk +  64), k5 = vld1q_s8(bk +  80);
+            int8x16_t k6 = vld1q_s8(bk +  96), k7 = vld1q_s8(bk + 112);
+            for (int a = 0; a < n_act; a++) {
+                float sum_r = 0.0f;
+                for (int h = 0; h < Q4_QSA_HQ; h++) {
+                    const int8_t *qh = c->qq[a][h];
+                    int32x4_t vd = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(qh +  0), k0), vld1q_s8(qh +  16), k1);
+                    vd = vdotq_s32(vdotq_s32(vd, vld1q_s8(qh +  32), k2), vld1q_s8(qh +  48), k3);
+                    vd = vdotq_s32(vdotq_s32(vd, vld1q_s8(qh +  64), k4), vld1q_s8(qh +  80), k5);
+                    vd = vdotq_s32(vdotq_s32(vd, vld1q_s8(qh +  96), k6), vld1q_s8(qh + 112), k7);
+                    float rv = (float)vaddvq_s32(vd) * (c->qsc[a][h] * bs);
+                    if (rv > 0.0f) sum_r += rv;
+                }
+                sc_buf[(size_t)a * (size_t)n_max + (size_t)blk] = sum_r;
+            }
+#else
+            for (int a = 0; a < n_act; a++) {
+                float sum_r = 0.0f;
+                for (int h = 0; h < Q4_QSA_HQ; h++) {
+                    float rv = (float)dot_i8_128(c->qq[a][h], bk) * (c->qsc[a][h] * bs);
+                    if (rv > 0.0f) sum_r += rv;
+                }
+                sc_buf[(size_t)a * (size_t)n_max + (size_t)blk] = sum_r;
+            }
+#endif
+        } else {
+            for (int a = 0; a < n_act; a++) {
+                if (blk >= c->n_comp[a]) {
+                    sc_buf[(size_t)a * (size_t)n_max + (size_t)blk] = -1e30f;
+                    continue;
+                }
+                const int8_t *bk = NULL;
+                float bs = 0.0f;
+                if (q4_council_qsa_get_blk(c->m, c->cs, c->act_branch[a], c->fi, blk, &bk, &bs) != 0) {
+                    sc_buf[(size_t)a * (size_t)n_max + (size_t)blk] = -1e30f;
+                    continue;
+                }
+                float sum_r = 0.0f;
+                for (int h = 0; h < Q4_QSA_HQ; h++) {
+                    float rv = (float)dot_i8_128(c->qq[a][h], bk) * (c->qsc[a][h] * bs);
+                    if (rv > 0.0f) sum_r += rv;
+                }
+                sc_buf[(size_t)a * (size_t)n_max + (size_t)blk] = sum_r;
+            }
+        }
+    }
+}
+
+typedef struct {
+    const q4_model_t         *m;
+    const q4_council_state_t *cs;
+    int                       fi;
+    int                       B_slots;
+    const int                *slot_branch;
+    const int                *slot_pos;
+    const float              *q_all;
+    const float              *gate_all;
+    const int32_t            *sel_blocks_all; /* NULL or [4][Q4_QSA_TOPK] */
+    const uint8_t            *slot_sparse;    /* [4]: 1 if slot uses sel_blocks_all */
+    float                    *o_in_all;
+} council_fa_attn_ctx_t;
+
+static void council_fa_attn_worker(int tid, int nt, void *vctx) {
+    const council_fa_attn_ctx_t *c = (const council_fa_attn_ctx_t *)vctx;
+    const float scale = 1.0f / sqrtf((float)Q4_FA_HD);
+    kv_page_t *pg_scr = (c->m->state.kvswap_n_evicted > 0) ? (kv_page_t *)malloc(sizeof(kv_page_t)) : NULL;
+
+    const int g_size   = (c->B_slots == 1) ? 2 : 4;
+    const int g_per_kv = 8 / g_size;
+    const int total    = c->B_slots * Q4_FA_HKV * g_per_kv;
+
+    for (int job = tid; job < total; job += nt) {
+        int k   = job / (Q4_FA_HKV * g_per_kv);
+        int rem = job % (Q4_FA_HKV * g_per_kv);
+        int kv  = rem / g_per_kv;
+        int h0  = kv * 8 + (rem % g_per_kv) * g_size;
+
+        int b          = c->slot_branch[k];
+        int self_pos   = c->slot_pos[k];
+        int seq_len    = self_pos + 1;
+        int n_complete = seq_len / Q4_QSA_BLOCK;
+        int use_sparse = (c->slot_sparse && c->slot_sparse[k] && c->sel_blocks_all != NULL && n_complete > Q4_QSA_TOPK);
+
+        kv_page_t pg0_buf;
+        const kv_page_t *pg0  = q4_council_get_page(c->m, c->cs, b, c->fi, 0, pg_scr ? &pg0_buf : NULL);
+        const kv_page_t *pg_s = q4_council_get_page(c->m, c->cs, b, c->fi, self_pos / Q4_KV_PAGE_TOKENS, pg_scr);
+        int off_s = self_pos % Q4_KV_PAGE_TOKENS;
+
+        fa_qg64_t qq[8];
+        float  acc_buf[8][Q4_FA_HD] __attribute__((aligned(64)));
+        float *acc[8];
+        float  m_max[8], l_sum[8], thr[8];
+
+        for (int g = 0; g < g_size; g++) {
+            const float *qh = c->q_all + ((size_t)k * Q4_FA_HQ + (h0 + g)) * Q4_FA_HD;
+            fa_quant_q_g64(qh, scale, &qq[g]);
+            acc[g] = acc_buf[g];
+            memset(acc[g], 0, Q4_FA_HD * sizeof(float));
+            m_max[g] = -1e30f;
+            l_sum[g] = 0.0f;
+            float s0 = pg0  ? fa_g64_dot_k_single(&qq[g], pg0,  kv, 0)     : -1e30f;
+            float ss = pg_s ? fa_g64_dot_k_single(&qq[g], pg_s, kv, off_s) : -1e30f;
+            thr[g] = ((s0 > ss) ? s0 : ss) - 18.0f;
+        }
+
+        float vf[Q4_FA_HD] __attribute__((aligned(64)));
+        if (!use_sparse) {
+            int n_pages = (seq_len + Q4_KV_PAGE_TOKENS - 1) / Q4_KV_PAGE_TOKENS;
+            for (int pg = 0; pg < n_pages; pg++) {
+                const kv_page_t *page = q4_council_get_page(c->m, c->cs, b, c->fi, pg, pg_scr);
+                if (!page) continue;
+                int lim = (pg == n_pages - 1) ? (seq_len - pg * Q4_KV_PAGE_TOKENS) : Q4_KV_PAGE_TOKENS;
+                for (int t = 0; t < lim; t++) {
+                    fa_g64_accum_tok_ptrs(g_size, qq, page, kv, t, m_max, l_sum, thr, acc, vf);
+                }
+            }
+        } else {
+            const int32_t *sel = c->sel_blocks_all + (size_t)k * Q4_QSA_TOPK;
+            int cached_pg = -1;
+            const kv_page_t *page = NULL;
+            for (int bi = 0; bi < Q4_QSA_TOPK; bi++) {
+                int tok0 = sel[bi] * Q4_QSA_BLOCK;
+                int pg   = tok0 / Q4_KV_PAGE_TOKENS;
+                int off0 = tok0 % Q4_KV_PAGE_TOKENS;
+                if (pg != cached_pg) {
+                    page = q4_council_get_page(c->m, c->cs, b, c->fi, pg, pg_scr);
+                    cached_pg = pg;
+                }
+                if (!page) continue;
+                for (int t = off0; t < off0 + Q4_QSA_BLOCK; t++) {
+                    fa_g64_accum_tok_ptrs(g_size, qq, page, kv, t, m_max, l_sum, thr, acc, vf);
+                }
+            }
+            int tail_start = n_complete * Q4_QSA_BLOCK;
+            if (tail_start < seq_len) {
+                int pg   = tail_start / Q4_KV_PAGE_TOKENS;
+                int off0 = tail_start % Q4_KV_PAGE_TOKENS;
+                int lim  = off0 + (seq_len - tail_start);
+                const kv_page_t *tpage = q4_council_get_page(c->m, c->cs, b, c->fi, pg, pg_scr);
+                if (tpage) {
+                    for (int t = off0; t < lim; t++) {
+                        fa_g64_accum_tok_ptrs(g_size, qq, tpage, kv, t, m_max, l_sum, thr, acc, vf);
+                    }
+                }
+            }
+        }
+
+        for (int g = 0; g < g_size; g++) {
+            int h = h0 + g;
+            float inv_l = (l_sum[g] > 0.0f) ? (1.0f / l_sum[g]) : 0.0f;
+            float *oh = c->o_in_all + ((size_t)k * Q4_FA_HQ + h) * Q4_FA_HD;
+            const float *gh = c->gate_all + ((size_t)k * Q4_FA_HQ + h) * Q4_FA_HD;
+#if defined(__aarch64__)
+            float32x4_t vil = vdupq_n_f32(inv_l);
+            for (int d = 0; d < Q4_FA_HD; d += 4) {
+                vst1q_f32(oh + d, vmulq_f32(vmulq_f32(vld1q_f32(acc[g] + d), vil), fast_sigmoidq_f32(vld1q_f32(gh + d))));
+            }
+#else
+            for (int d = 0; d < Q4_FA_HD; d++) oh[d] = (acc[g][d] * inv_l) * sigmoid_f(gh[d]);
+#endif
+        }
+    }
+    free(pg_scr);
+}
+
+static void council_run_full_attn(q4_model_t *m, q4_council_state_t *cs, int l,
+                                  const int *slot_branch, const int *slot_pos, int B_slots,
+                                  const float *x_all, float *out_all) {
+    const layer_weights_t *lw = &m->layers[l];
+    const int has_qsa = (lw->qsa_q_norm != NULL && lw->qsa_k_norm != NULL && lw->qsa_qk.w != NULL);
+    f2a_dec_scr_t *ds = ensure_dec_scratch();
+    float    *qg_all     = ds->qg;
+    float    *k_all      = ds->k;
+    float    *v_all      = ds->v;
+    float    *qsa_qk_all = has_qsa ? ds->qsa_qk : NULL;
+    xq_cpu_t *xqs        = ds->xqs;
+    float    *q_all      = ds->q;
+    float    *gate_all   = ds->gate;
+    float    *o_in_all   = ds->o_in;
+    const int fi         = lw->fa_idx;
+
+    double tf0 = now_s();
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->npu.dense_npu && B_slots >= 2 && B_slots <= 4 && lw->fa_q.tile32_va) {
+        const qmat_t *ms1[1] = { &lw->fa_q };
+        float *ys1[1]        = { qg_all };
+        npu_submit_q4_tile32_multi(&m->npu, ms1, 1, x_all, B_slots);
+        quantize_x_batch(x_all, B_slots, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_k, x_all, xqs, B_slots, k_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_v, x_all, xqs, B_slots, v_all);
+        if (has_qsa) qmat_gemm_cpu_preq(&m->pool, &lw->qsa_qk, x_all, xqs, B_slots, qsa_qk_all);
+        npu_finish_q4_tile32_multi(&m->npu, ms1, 1, ys1, B_slots);
+    } else if (m->npu.enabled && m->npu.dense_npu && B_slots == 1 && lw->fa_q.w_va && lw->fa_q.bits == 4) {
+        npu_submit_gemv1(&m->npu, &lw->fa_q, x_all);
+        quantize_x_batch(x_all, 1, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_k, x_all, xqs, 1, k_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_v, x_all, xqs, 1, v_all);
+        if (has_qsa) qmat_gemm_cpu_preq(&m->pool, &lw->qsa_qk, x_all, xqs, 1, qsa_qk_all);
+        npu_finish_gemv1(&m->npu, Q4_FA_HQ * Q4_FA_HD * 2, qg_all);
+    } else if (m->npu.enabled && m->npu.dense_npu && B_slots >= 2 && B_slots <= 4 && lw->fa_q.w_va && lw->fa_q.bits == 4) {
+        npu_submit_q4_gemm1(&m->npu, &lw->fa_q, x_all, B_slots);
+        quantize_x_batch(x_all, B_slots, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_k, x_all, xqs, B_slots, k_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_v, x_all, xqs, B_slots, v_all);
+        if (has_qsa) qmat_gemm_cpu_preq(&m->pool, &lw->qsa_qk, x_all, xqs, B_slots, qsa_qk_all);
+        npu_finish_q4_gemm1(&m->npu, Q4_FA_HQ * Q4_FA_HD * 2, B_slots, qg_all);
+    } else
+#endif
+    {
+        quantize_x_batch(x_all, B_slots, Q4_D, 64, xqs);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_q, x_all, xqs, B_slots, qg_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_k, x_all, xqs, B_slots, k_all);
+        qmat_gemm_cpu_preq(&m->pool, &lw->fa_v, x_all, xqs, B_slots, v_all);
+        if (has_qsa) qmat_gemm_cpu_preq(&m->pool, &lw->qsa_qk, x_all, xqs, B_slots, qsa_qk_all);
+    }
+    double tf1 = now_s();
+    m->p_fa_proj_s += tf1 - tf0;
+
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->npu.dense_npu && B_slots >= 2 && lw->fa_o.tile32_va) {
+        npu_preload_vtcm(&m->npu, lw->fa_o.tile32_va,
+                         (uint32_t)q4_tile32_mat_bytes(Q4_D, Q4_FA_HQ * Q4_FA_HD));
+    }
+#endif
+
+    float k_tmp[Q4_FA_HD];
+    for (int k = 0; k < B_slots; k++) {
+        int b   = slot_branch[k];
+        int pos = slot_pos[k];
+        int rp  = pos + cs->branch_rope_delta[b];
+        const float *qgb = qg_all + (size_t)k * Q4_FA_HQ * Q4_FA_HD * 2;
+        for (int h = 0; h < Q4_FA_HQ; h++) {
+            const float *src = qgb + h * 512;
+            float *qd = q_all + ((size_t)k * Q4_FA_HQ + h) * Q4_FA_HD;
+            rmsnorm_0centered(src, lw->fa_q_norm, Q4_FA_HD, Q4_FA_HD, qd);
+            apply_partial_rope_3d(qd, rp, rp, rp, m->state.rope_inv_freq);
+            memcpy(gate_all + ((size_t)k * Q4_FA_HQ + h) * Q4_FA_HD, src + Q4_FA_HD, Q4_FA_HD * sizeof(float));
+        }
+        kv_page_t *page = q4_council_ensure_page(cs, b, fi, pos / Q4_KV_PAGE_TOKENS);
+        if (page) {
+            int off = pos % Q4_KV_PAGE_TOKENS;
+            const float *kb = k_all + (size_t)k * Q4_FA_HKV * Q4_FA_HD;
+            const float *vb = v_all + (size_t)k * Q4_FA_HKV * Q4_FA_HD;
+            for (int kv = 0; kv < Q4_FA_HKV; kv++) {
+                rmsnorm_0centered(kb + kv * Q4_FA_HD, lw->fa_k_norm, Q4_FA_HD, Q4_FA_HD, k_tmp);
+                apply_partial_rope_3d(k_tmp, rp, rp, rp, m->state.rope_inv_freq);
+                kv_store_k_asym_g64(page, kv, off, k_tmp);
+                kv_store_v_asym_g64(page, kv, off, vb + kv * Q4_FA_HD);
+            }
+        }
+        if (has_qsa) {
+            q4_council_qsa_push_key(m, cs, b, lw, fi, pos,
+                                    qsa_qk_all + (size_t)k * (Q4_QSA_HQ + 1) * Q4_QSA_HD + Q4_QSA_HQ * Q4_QSA_HD);
+        }
+    }
+
+    int32_t sel_blocks_all[4 * Q4_QSA_TOPK];
+    uint8_t slot_sparse[4] = {0, 0, 0, 0};
+    int any_sparse = 0;
+    if (has_qsa) {
+        council_qsa_sel_ctx_t sctx;
+        sctx.m    = m;
+        sctx.cs   = cs;
+        sctx.fi   = fi;
+        sctx.n_act = 0;
+        sctx.n_max = 0;
+        for (int k = 0; k < B_slots; k++) {
+            int b   = slot_branch[k];
+            int pos = slot_pos[k];
+            int nc  = (pos + 1) / Q4_QSA_BLOCK;
+            if (nc <= Q4_QSA_TOPK) continue;
+            float q_idx[Q4_QSA_HQ * Q4_QSA_HD];
+            const float *q_raw = qsa_qk_all + (size_t)k * (Q4_QSA_HQ + 1) * Q4_QSA_HD;
+            int rp = pos + cs->branch_rope_delta[b];
+            qsa_prepare_query(q_raw, lw->qsa_q_norm, rp, m->state.rope_inv_freq, q_idx);
+            int a = sctx.n_act++;
+            for (int h = 0; h < Q4_QSA_HQ; h++) {
+                quantize_vec128_i8(q_idx + h * Q4_QSA_HD, sctx.qq[a][h], &sctx.qsc[a][h]);
+            }
+            sctx.n_comp[a]     = nc;
+            sctx.act_slot[a]   = k;
+            sctx.act_branch[a] = b;
+            if (nc > sctx.n_max) sctx.n_max = nc;
+            slot_sparse[k] = 1u;
+            any_sparse = 1;
+        }
+        if (sctx.n_act > 0) {
+            float sc_stack[4 * 2048];
+            sctx.sc_buf = (sctx.n_max <= 2048)
+                        ? sc_stack
+                        : (float *)malloc((size_t)sctx.n_act * (size_t)sctx.n_max * sizeof(float));
+            if (sctx.n_max >= 64) cpu_pool_run(&m->pool, council_qsa_score_worker, &sctx);
+            else                  council_qsa_score_worker(0, 1, &sctx);
+            for (int a = 0; a < sctx.n_act; a++) {
+                qsa_pick_topk_from_scores(sctx.sc_buf + (size_t)a * (size_t)sctx.n_max, sctx.n_comp[a],
+                                          sel_blocks_all + (size_t)sctx.act_slot[a] * Q4_QSA_TOPK);
+            }
+            if (sctx.sc_buf != sc_stack) free(sctx.sc_buf);
+
+            if (m->state.mflash.enabled && cs->shared_base_pg > 0) {
+                int32_t shared_sel[4 * Q4_QSA_TOPK];
+                int n_sh = 0;
+                const int sh_blk_lim = cs->shared_base_pg * (Q4_KV_PAGE_TOKENS / Q4_QSA_BLOCK);
+                for (int a = 0; a < sctx.n_act; a++) {
+                    const int32_t *sb = sel_blocks_all + (size_t)sctx.act_slot[a] * Q4_QSA_TOPK;
+                    for (int bi = 0; bi < Q4_QSA_TOPK; bi++) {
+                        if (sb[bi] >= 0 && sb[bi] < sh_blk_lim) shared_sel[n_sh++] = sb[bi];
+                    }
+                }
+                if (n_sh > 0) {
+                    q4_mflash_prefetch_qsa_blocks_ex(&m->state.mflash, m->state.fa_pages, fi,
+                                                     shared_sel, n_sh, cs->shared_base_pg * Q4_KV_PAGE_TOKENS,
+                                                     m->state.kvlog_epoch, q4_mflash_cpu_pool_run, &m->pool);
+                    m->state.kvswap_n_evicted = m->state.mflash.n_evicted;
+                }
+            }
+        }
+    }
+
+    council_fa_attn_ctx_t fc = {
+        m, cs, fi, B_slots, slot_branch, slot_pos, q_all, gate_all,
+        any_sparse ? sel_blocks_all : NULL, any_sparse ? slot_sparse : NULL, o_in_all
+    };
+    cpu_pool_run(&m->pool, council_fa_attn_worker, &fc);
+    if (m->state.mflash.enabled) q4_mflash_unpin_all(&m->state.mflash);
+
+    double tf2 = now_s();
+    m->p_fa_attn_s += tf2 - tf1;
+
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->npu.dense_npu && B_slots >= 2 && B_slots <= 4 && lw->fa_o.tile32_va) {
+        const qmat_t *ms1[1] = { &lw->fa_o };
+        float *ys1[1]        = { out_all };
+        npu_submit_q4_tile32_multi(&m->npu, ms1, 1, o_in_all, B_slots);
+        npu_finish_q4_tile32_multi(&m->npu, ms1, 1, ys1, B_slots);
+    } else if (m->npu.enabled && m->npu.dense_npu && B_slots == 1 && lw->fa_o.w_va && lw->fa_o.bits == 4) {
+        qmat_gemv1(m, &lw->fa_o, o_in_all, out_all);
+    } else if (m->npu.enabled && m->npu.dense_npu && B_slots >= 2 && B_slots <= 4 && lw->fa_o.w_va && lw->fa_o.bits == 4) {
+        npu_submit_q4_gemm1(&m->npu, &lw->fa_o, o_in_all, B_slots);
+        npu_finish_q4_gemm1(&m->npu, Q4_D, B_slots, out_all);
+    } else
+#endif
+    {
+        qmat_gemm_cpu(&m->pool, &lw->fa_o, o_in_all, B_slots, out_all);
+    }
+    m->p_fa_proj_s += now_s() - tf2;
+}
+
+static void council_forward_micro(q4_model_t *m, q4_council_state_t *cs,
+                                  const int *slot_branch, const int *slot_pos,
+                                  const int32_t *slot_toks, int B_slots, int same_branch,
+                                  float *x_final_out, int collapse_last_only) {
+    m->has_top48 = 0;
+    ec_step_reset_seen(&m->experts);
+
+    f2a_dec_scr_t *ds = ensure_dec_scratch();
+    float *H_all    = ds->H_all;
+    float *Hn_all   = ds->Hn_all;
+    float *x_in_all = ds->x_in_all;
+    float *y_sub    = ds->y_sub;
+    float inj_all[4 * Q4_C];
+
+    for (int k = 0; k < B_slots; k++) {
+        float e[Q4_D];
+        lookup_embed(m, slot_toks[k], e);
+        for (int s = 0; s < Q4_C; s++) {
+            memcpy(H_all + (size_t)k * Q4_CD + (size_t)s * Q4_D, e, Q4_D * sizeof(float));
+        }
+    }
+
+    for (int l = 0; l < Q4_LAYERS; l++) {
+        if (l == 1) council_run_ple_slots(m, cs, slot_branch, slot_toks, B_slots, H_all);
+
+        double td0 = now_s();
+        double th0 = td0;
+#ifdef Q4_HAS_HEXAGON_NPU
+        if (l >= 1 && g_spec_p > 0 && m->npu.enabled && m->npu.dense_npu && B_slots >= 2 && B_slots <= 4 &&
+            m->layers[l].attn_hc.down.w_va && m->layers[l].attn_hc.down.bits == 4 &&
+            m->layers[l].attn_hc.up.w_va   && m->layers[l].attn_hc.up.bits == 4 &&
+            m->layers[l].attn_hc.inject.w_va) {
+            for (int k = 0; k < B_slots; k++) {
+                rmsnorm_0centered(H_all + (size_t)k * Q4_CD, m->layers[l].attn_hc.hc_norm,
+                                  Q4_CD, Q4_D, Hn_all + (size_t)k * Q4_CD);
+            }
+            npu_submit_hc_collapse_batch(&m->npu, &m->layers[l].attn_hc, Hn_all, B_slots, 1);
+            x_proxy_prefetch_start(m, l, H_all, B_slots);
+            npu_finish_hc_collapse_batch(&m->npu, B_slots, x_in_all, inj_all);
+        } else
+#endif
+        {
+            hc_collapse_batch(m, &m->layers[l].attn_hc, H_all, B_slots, Hn_all, x_in_all, inj_all);
+            if (l >= 1 && g_spec_p > 0 && B_slots >= 2 && B_slots <= 4) {
+                x_proxy_prefetch_start(m, l, H_all, B_slots);
+            }
+        }
+        m->p_hc_s += now_s() - th0;
+
+        if (!m->layers[l].is_full_attn) {
+            council_run_gdn_slots(m, cs, l, slot_branch, B_slots, same_branch, x_in_all, y_sub);
+        } else {
+            council_run_full_attn(m, cs, l, slot_branch, slot_pos, B_slots, x_in_all, y_sub);
+        }
+
+        for (int k = 0; k < B_slots; k++) {
+            float *Hk = H_all + (size_t)k * Q4_CD;
+            const float *yk = y_sub + (size_t)k * Q4_D;
+            for (int s = 0; s < Q4_C; s++) {
+                float w = inj_all[k * Q4_C + s];
+                float *Hs = Hk + (size_t)s * Q4_D;
+#if defined(__aarch64__)
+                float32x4_t vw = vdupq_n_f32(w);
+                for (int d = 0; d < Q4_D; d += 8) {
+                    vst1q_f32(Hs + d,     vfmaq_f32(vld1q_f32(Hs + d),     vw, vld1q_f32(yk + d)));
+                    vst1q_f32(Hs + d + 4, vfmaq_f32(vld1q_f32(Hs + d + 4), vw, vld1q_f32(yk + d + 4)));
+                }
+#else
+                for (int d = 0; d < Q4_D; d++) Hs[d] += w * yk[d];
+#endif
+            }
+        }
+
+        th0 = now_s();
+        uint32_t sh_pre_va = 0u;
+#ifdef Q4_HAS_HEXAGON_NPU
+        {
+            static int s_sh_ovl_c = -1;
+            if (s_sh_ovl_c < 0) {
+                const char *ev = getenv("Q4_SH_OVERLAP");
+                s_sh_ovl_c = (ev && atoi(ev) == 0) ? 0 : 1;
+            }
+            if (s_sh_ovl_c && m->experts.npu_backed && m->layers[l].sh_exp_va != 0u &&
+                m->layers[l].sh_exp_gate.group_size == 64 && B_slots >= 2 && B_slots <= 4) {
+                sh_pre_va = m->layers[l].sh_exp_va;
+            }
+        }
+#endif
+        hc_collapse_batch_ex(m, &m->layers[l].mlp_hc, H_all, B_slots, Hn_all, x_in_all, inj_all, sh_pre_va);
+        m->p_hc_s += now_s() - th0;
+        m->dense_compute_s += now_s() - td0;
+
+        run_moe_mlp_batch_ex(m, l, x_in_all, B_slots, y_sub, (l >= 1) ? H_all : NULL);
+
+        for (int k = 0; k < B_slots; k++) {
+            float *Hk = H_all + (size_t)k * Q4_CD;
+            const float *yk = y_sub + (size_t)k * Q4_D;
+            for (int s = 0; s < Q4_C; s++) {
+                float w = inj_all[k * Q4_C + s];
+                float *Hs = Hk + (size_t)s * Q4_D;
+#if defined(__aarch64__)
+                float32x4_t vw = vdupq_n_f32(w);
+                for (int d = 0; d < Q4_D; d += 8) {
+                    vst1q_f32(Hs + d,     vfmaq_f32(vld1q_f32(Hs + d),     vw, vld1q_f32(yk + d)));
+                    vst1q_f32(Hs + d + 4, vfmaq_f32(vld1q_f32(Hs + d + 4), vw, vld1q_f32(yk + d + 4)));
+                }
+#else
+                for (int d = 0; d < Q4_D; d++) Hs[d] += w * yk[d];
+#endif
+            }
+        }
+    }
+
+    io_pool_wait_copy();
+    m->self_spec_prefetch_armed = 0;
+
+    if (x_final_out) {
+        if (collapse_last_only) {
+            hc_collapse(m, &m->final_hc, H_all + (size_t)(B_slots - 1) * Q4_CD, Hn_all, x_final_out, NULL);
+        } else {
+            hc_collapse_batch(m, &m->final_hc, H_all, B_slots, Hn_all, x_final_out, NULL);
+        }
+    }
+}
+
+/* Prefill a short role/perspective suffix (1..2048 tokens) exclusively into branch `branch` (0..2)
+ * without mutating m->state or other branches. Pass last_logits == NULL when holding back the last
+ * suffix token for the first B=3 q4_forward_council_step! */
+static int q4_council_prefill_branch_suffix(q4_model_t *m, q4_council_state_t *cs,
+                                            int branch, const int32_t *toks, int n_toks,
+                                            float *last_logits) {
+    if (!m || !cs || !cs->active || branch < 0 || branch >= Q4_COUNCIL_MAX_B) return -1;
+    if (n_toks == 0) return 0;
+    if (!toks || n_toks < 0) return -1;
+
+    const int start_pos = cs->branch_pos[branch];
+    const int end_pos   = start_pos + n_toks;
+    if (end_pos > m->state.max_seq) return -2;
+    const int last_dp = ((end_pos - 1) / Q4_KV_PAGE_TOKENS) - cs->shared_base_pg;
+    if (last_dp < 0 || last_dp >= Q4_COUNCIL_MAX_DELTA_PAGES) return -2;
+
+    for (int t0 = 0; t0 < n_toks; t0 += 4) {
+        int cb = n_toks - t0;
+        if (cb > 4) cb = 4;
+        const int is_last = (t0 + cb == n_toks);
+        int s_br[4], s_pos[4];
+        for (int t = 0; t < cb; t++) {
+            s_br[t]  = branch;
+            s_pos[t] = cs->branch_pos[branch] + t;
+        }
+        float x_final[Q4_D];
+        council_forward_micro(m, cs, s_br, s_pos, toks + t0, cb, 1,
+                              (is_last && last_logits) ? x_final : NULL, 1);
+        cs->branch_pos[branch] += cb;
+
+        if (is_last && last_logits) {
+            double tl0 = now_s();
+            run_lm_head(m, x_final, last_logits);
+            m->lm_head_s += now_s() - tl0;
+            if (m->has_top48 >= 1 && branch > 0) {
+                memcpy(m->last_top48[branch], m->last_top48[0], Q4_LM_TOPK * sizeof(q4_top_ent_t));
+                m->has_top48 = branch + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Advance 1..3 active Council branches by 1 decode step in lockstep at ~1x MoE UFS bandwidth!
+ * Scatters NPU Top-48 logits into m->last_top48[b] (with m->has_top48 = Q4_COUNCIL_MAX_B) so
+ * srv_sample_token_m(m, b, logits_out[b], ...) indexes directly by branch id `b` (0..2) even
+ * after early EOS completion on other branches. */
+static int q4_forward_council_step(q4_model_t *m, q4_council_state_t *cs,
+                                   const int32_t branch_toks[3], uint32_t active_mask,
+                                   float * const logits_out[3]) {
+    if (!m || !cs || !cs->active || !branch_toks) return -1;
+    active_mask &= ((1u << Q4_COUNCIL_MAX_B) - 1u);
+    if (active_mask == 0u) return 0;
+
+    int     act_b[Q4_COUNCIL_MAX_B];
+    int     act_pos[Q4_COUNCIL_MAX_B];
+    int32_t act_toks[Q4_COUNCIL_MAX_B];
+    int     B_act = 0;
+
+    for (int b = 0; b < Q4_COUNCIL_MAX_B; b++) {
+        if ((active_mask & (1u << b)) == 0u) continue;
+        int pos = cs->branch_pos[b];
+        if (pos + 1 > m->state.max_seq) return -2;
+        int dp = (pos / Q4_KV_PAGE_TOKENS) - cs->shared_base_pg;
+        if (dp < 0 || dp >= Q4_COUNCIL_MAX_DELTA_PAGES) return -2;
+        act_b[B_act]    = b;
+        act_pos[B_act]  = pos;
+        act_toks[B_act] = branch_toks[b];
+        B_act++;
+    }
+
+    float x_final_all[Q4_COUNCIL_MAX_B * Q4_D];
+    council_forward_micro(m, cs, act_b, act_pos, act_toks, B_act, (B_act == 1), x_final_all, 0);
+
+    for (int k = 0; k < B_act; k++) {
+        cs->branch_pos[act_b[k]]++;
+    }
+
+    double tl0 = now_s();
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m->npu.enabled && m->dense.lm_head_npu_split) {
+        run_lm_head_top48_npu(m, x_final_all, B_act);
+    } else
+#endif
+    {
+        m->has_top48 = 0;
+    }
+
+    if (m->has_top48 == B_act) {
+        /* Scatter compact [0..B_act-1] -> branch slot act_b[k] in reverse order (k <= act_b[k] -> 0 overwrite!) */
+        for (int k = B_act - 1; k >= 0; k--) {
+            int b = act_b[k];
+            if (b != k) {
+                memcpy(m->last_top48[b], m->last_top48[k], Q4_LM_TOPK * sizeof(q4_top_ent_t));
+            }
+        }
+        for (int b = 0; b < Q4_COUNCIL_MAX_B; b++) {
+            if ((active_mask & (1u << b)) == 0u) {
+                for (int j = 0; j < Q4_LM_TOPK; j++) {
+                    m->last_top48[b][j].id  = -1;
+                    m->last_top48[b][j].val = -1e30f;
+                }
+            }
+        }
+        m->has_top48 = Q4_COUNCIL_MAX_B;
+    } else {
+        m->has_top48 = 0;
+        if (logits_out) {
+            for (int k = 0; k < B_act; k++) {
+                int b = act_b[k];
+                if (logits_out[b]) {
+                    qmat_gemv_cpu(&m->pool, &m->lm_head, x_final_all + (size_t)k * Q4_D, logits_out[b]);
+                }
+            }
+        }
+    }
+    m->lm_head_s += now_s() - tl0;
+    return 0;
 }
 
 #endif /* QWEN4_BATCH_H */

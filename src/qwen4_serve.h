@@ -62,6 +62,9 @@ typedef struct {
     int  loop_mode; /* Q4_LOOP_OFF/AUTO/T2/T3 (persisted across idle unload/reload) */
     q4_model_t model;
     q4_mtp_t   mtp;
+    q4_council_state_t council;
+    char       council_state_id[64];
+    char       council_roles[Q4_COUNCIL_MAX_B][64];
     int        q4_hot_dirty;
     float      q4_loop_base_tau1;
     float      base_router_bias;
@@ -94,6 +97,13 @@ typedef struct {
 static q4_server_t g_srv;
 
 /* Dalga 3A: Dynamic CDSP sleep/wake helpers (0.77 ms wake, aggressive DCVS sleep between chat turns!) */
+static inline int srv_n5_self_spec_opt_in(void) {
+    const char *ns = getenv("N5_NO_SELF_SPEC");
+    if (ns && atoi(ns) == 1) return 0;
+    const char *s = getenv("N5_SELF_SPEC");
+    return (s && atoi(s) == 1) ? 1 : 0;
+}
+
 static inline void srv_n5_cdsp_power(n5_model_t *m, int turbo) {
 #ifdef N5_HAS_NPU
     if (m && m->npu.enabled) n5_npu_set_power(&m->npu, turbo);
@@ -157,6 +167,13 @@ static void srv_q4_apply_profile_tunables_locked(void) {
     g_moe_router_bias = (g_q4_perf_profile == 0)
         ? ((g_srv.base_router_bias > 0.16f) ? g_srv.base_router_bias : 0.16f)
         : g_srv.base_router_bias;
+    if (g_q4_perf_profile == 0 || (g_q4_perf_profile == 1 && g_q4_thermal_status >= 2)) {
+        g_moe_nucleus_p  = 0.90f;
+        g_moe_cold_min_w = 0.035f;
+    } else {
+        g_moe_nucleus_p  = g_base_moe_nucleus_p;
+        g_moe_cold_min_w = g_base_moe_cold_min_w;
+    }
     if (g_srv.loaded && !g_srv.is_nemo5 && !g_srv.is_inkling2 &&
         g_srv.model.loop.loaded && g_srv.q4_loop_base_tau1 > 0.0f) {
         float scale = 1.0f;
@@ -1139,7 +1156,7 @@ static int srv_ensure_loaded_locked(void) {
         if (rc == 0) {
             /* Drop CDSP Turbo+ immediately after init so pure UFS->RAM prewarm runs at idle power! */
             srv_n5_cdsp_power(&g_srv.n5_model, 0);
-            n5_sam_init(&g_srv.n5_sam, 3);
+            n5_sam_init(&g_srv.n5_sam, N5_SPEC_MAX_DRAFT);
             if (g_srv.state_dir[0] && g_srv.model_fp != 0u) {
                 char rpath[512];
                 srv_n5_sam_ring_path(rpath, sizeof(rpath));
@@ -1258,14 +1275,14 @@ static int srv_ensure_loaded_locked(void) {
             want_mtp_load = 0;
         }
         if (want_mtp_load) {
-            mtp_rc = q4_mtp_load(&g_srv.mtp, &g_srv.model, g_srv.dir, 434, 2);
+            mtp_rc = q4_mtp_load(&g_srv.mtp, &g_srv.model, g_srv.dir, 434, 3);
         } else {
             HEXA_LOG("[HEXA-SRV] Skipping 434 MiB CPU-MTP (wanted=%d avail_pre=%ldMB avail_post=%ldMB thermal=%d profile=%s)",
                      g_srv.mtp_wanted, avail_pre, avail_post, g_q4_thermal_status, srv_q4_profile_str(g_q4_perf_profile));
         }
         if (mtp_rc != 0 && get_mem_avail_mb() >= 1200L) {
-            if (q4_mtp_load_sam_only(&g_srv.mtp, &g_srv.model, 2) == 0) {
-                HEXA_LOG("[HEXA-SRV] SAM-only speculative mode active (~2 MiB SAM + ~34 MiB snaps, 0 MiB MTP weights)");
+            if (q4_mtp_load_sam_only(&g_srv.mtp, &g_srv.model, 3) == 0) {
+                HEXA_LOG("[HEXA-SRV] SAM-only speculative mode active (~2 MiB SAM + ~43 MiB snaps, 0 MiB MTP weights)");
             }
         }
         long t2_avail = get_mem_avail_mb();
@@ -1358,6 +1375,8 @@ static void srv_unload_locked(void) {
             g_srv.q4_hot_dirty = 0;
         }
         g_srv.q4_loop_base_tau1 = 0.0f;
+        if (g_srv.council.active) q4_council_free(&g_srv.model, &g_srv.council);
+        g_srv.council_state_id[0] = 0;
         q4_mtp_free(&g_srv.mtp);
         q4_model_free(&g_srv.model);
     }
@@ -1581,6 +1600,34 @@ static inline void srv_recent_with_tok(const int32_t *recent, int n_recent, int3
     }
 }
 
+typedef struct {
+    float       temp;
+    uint64_t   *rng;
+    srv_dist_t  draft_q[Q4_MTP_MAX_SNAPS];
+    int32_t     rec[Q4_MTP_MAX_SNAPS][64];
+    int         n_rec[Q4_MTP_MAX_SNAPS];
+} srv_q4_self_sample_ctx_t;
+
+static int32_t srv_q4_self_sample_cb(int step, const q4_top_ent_t *top48, float *out_chosen_prob, void *ud) {
+    srv_q4_self_sample_ctx_t *ctx = (srv_q4_self_sample_ctx_t *)ud;
+    if (!ctx || step < 0 || step >= Q4_MTP_MAX_SNAPS) return -1;
+    srv_build_dist_top48(top48, ctx->temp, ctx->rec[step], ctx->n_rec[step], &ctx->draft_q[step]);
+    if (ctx->draft_q[step].n <= 0) return -1;
+    if (step == 0) {
+        float q_top2 = ctx->draft_q[0].probs[0]
+                     + (ctx->draft_q[0].n > 1 ? ctx->draft_q[0].probs[1] : 0.0f);
+        if (q_top2 < 0.35f) return -1;
+    }
+    int32_t d = srv_dist_sample(&ctx->draft_q[step], ctx->rng);
+    float p = srv_dist_prob(&ctx->draft_q[step], d);
+    if (step >= 1 && p < 0.35f) return -1;
+    if (out_chosen_prob) *out_chosen_prob = p;
+    if (step + 1 < Q4_MTP_MAX_SNAPS) {
+        srv_recent_with_tok(ctx->rec[step], ctx->n_rec[step], d, ctx->rec[step + 1], &ctx->n_rec[step + 1]);
+    }
+    return d;
+}
+
 /* JSON helpers (minimal, zero deps) */
 static int send_all(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -1741,6 +1788,67 @@ static int sse_send_text_event(int fd, const char *field, const uint8_t *bytes, 
     }
     o += (size_t)snprintf(out + o, sizeof(out) - o, "\"}\n\n");
     return send_all(fd, out, o);
+}
+
+static int sse_send_branch_text_event(int fd, int branch, const char *field, const uint8_t *bytes, size_t len) {
+    char out[2048];
+    size_t o = (size_t)snprintf(out, sizeof(out), "data: {\"branch\":%d,\"%s\":\"", branch, field);
+    for (size_t i = 0; i < len && o + 16 < sizeof(out); i++) {
+        uint8_t c = bytes[i];
+        if (c == '"')       { out[o++] = '\\'; out[o++] = '"'; }
+        else if (c == '\\') { out[o++] = '\\'; out[o++] = '\\'; }
+        else if (c == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
+        else if (c == '\r') { out[o++] = '\\'; out[o++] = 'r'; }
+        else if (c == '\t') { out[o++] = '\\'; out[o++] = 't'; }
+        else if (c < 0x20)  { o += (size_t)snprintf(out + o, sizeof(out) - o, "\\u%04x", c); }
+        else                { out[o++] = (char)c; }
+    }
+    o += (size_t)snprintf(out + o, sizeof(out) - o, "\"}\n\n");
+    return send_all(fd, out, o);
+}
+
+static int json_get_str_array(const char *json, const char *key, char out[][64], int max_n) {
+    if (!json || !key || !out || max_n <= 0) return 0;
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return 0;
+    p = json_skip_ws(p + 1);
+    if (*p != '[') return 0;
+    p++;
+    int n = 0;
+    while (*p && n < max_n) {
+        p = json_skip_ws(p);
+        if (*p == ']' || !*p) break;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') { p = json_skip_value(p); continue; }
+        p++;
+        size_t o = 0;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) {
+                p++;
+                char c = *p++;
+                if (c == 'n') c = '\n';
+                else if (c == 'r') c = '\r';
+                else if (c == 't') c = '\t';
+                if (o + 1 < 64) out[n][o++] = c;
+            } else {
+                if (o + 1 < 64) out[n][o++] = *p;
+                p++;
+            }
+        }
+        out[n][o] = 0;
+        if (*p == '"') p++;
+        if (o > 0) n++;
+    }
+    return n;
+}
+
+static inline void srv_council_clear_locked(void) {
+    if (g_srv.council.active) q4_council_free(&g_srv.model, &g_srv.council);
+    g_srv.council_state_id[0] = 0;
 }
 
 /* Count complete UTF-8 prefix bytes so partial multi-byte Turkish chars wait for the next token */
@@ -2592,30 +2700,30 @@ n5_build_ids: ;
                 continue;
             }
 
-            int32_t drafts[3];
-            int nd = 0, from_sam = 0, mtp_saved = g_srv.n5_mtp.pos;
+            int32_t drafts[N5_SPEC_MAX_DRAFT];
+            n5_draft_dist_t draft_q[N5_SPEC_MAX_DRAFT];
+            int nd = 0, draft_src = N5_DRAFT_SRC_NONE, has_q = 0, mtp_saved = g_srv.n5_mtp.pos;
             int rem = max_tokens - generated;
             int avail_ctx = m->max_seq - m->pos - 2;
-            int want_k = rem < 3 ? rem : 3;
+            int want_k = rem < N5_SPEC_MAX_DRAFT ? rem : N5_SPEC_MAX_DRAFT;
             if (want_k > avail_ctx) want_k = avail_ctx;
             if (in_tc == 0 && want_k >= 1 && !(in_think && atomic_load(&g_srv.force_answer))) {
-                nd = n5_sam_draft(&g_srv.n5_sam, drafts, want_k);
-                if (nd > 0) from_sam = 1;
-            }
-            if (in_tc == 0 && nd == 0 && use_mtp && want_k >= 1 && !(in_think && atomic_load(&g_srv.force_answer))) {
-                int mk = want_k < 2 ? want_k : 2;
-                nd = n5_mtp_draft_k(m, &g_srv.n5_mtp, cur, m->last_h_trunk, mk, drafts, &mtp_saved);
-                if (nd == 0) g_srv.n5_mtp.pos = mtp_saved;
+                int allow_self = n5_self_spec_allowed(m, srv_n5_self_spec_opt_in());
+                nd = n5_spec_draft_cascade(m, &g_srv.n5_sbuf, &g_srv.n5_sam, &g_srv.n5_mtp,
+                                           1, use_mtp, 3, allow_self,
+                                           cur, want_k, temp, min_p,
+                                           drafts, draft_q, &has_q, &draft_src, &mtp_saved);
             }
             if (nd > 0 && m->pos + 1 + nd + 2 <= m->max_seq) {
                 int n_acc = 0; int32_t bonus = N5_TOK_EOS;
                 float next_h[N5_DIM], prev_h[N5_DIM];
                 memcpy(prev_h, m->last_h_trunk, sizeof(prev_h));
-                if (n5_verify_batch(m, &g_srv.n5_sbuf, cur, drafts, nd, temp, min_p, trunc_budget,
-                                    &n_acc, &bonus, next_h) != 0) break;
+                if (n5_verify_batch_ex(m, &g_srv.n5_sbuf, cur, drafts, nd, has_q ? draft_q : NULL,
+                                       temp, min_p, trunc_budget,
+                                       &n_acc, &bonus, next_h) != 0) break;
                 cur_is_fed = 1;
                 memcpy(m->last_h_trunk, next_h, sizeof(next_h));
-                if (from_sam) {
+                if (draft_src == N5_DRAFT_SRC_SAM) {
                     g_srv.n5_sam.rounds++; g_srv.n5_sam.drafts += (uint64_t)nd; g_srv.n5_sam.accepted += (uint64_t)n_acc;
                     if (n_acc == 0) { g_srv.n5_sam.streak = 0; g_srv.n5_sam.cooldown = 4; } else g_srv.n5_sam.streak++;
                     if (use_mtp) {
@@ -2625,13 +2733,19 @@ n5_build_ids: ;
                             n5_mtp_step(m, &g_srv.n5_mtp, drafts[k], g_srv.n5_sbuf.b_h_trunk + (size_t)k * N5_DIM, h_tmp, 0);
                         }
                     }
-                } else if (use_mtp) {
+                } else if (draft_src == N5_DRAFT_SRC_MTP && use_mtp) {
                     g_srv.n5_mtp.rounds++; g_srv.n5_mtp.drafts += (uint64_t)nd; g_srv.n5_mtp.accepted += (uint64_t)n_acc;
                     int kept = (n_acc < nd) ? (n_acc + 1) : nd;
                     g_srv.n5_mtp.pos = mtp_saved + kept;
                     if (n_acc == nd && nd >= 1) {
                         float h_tmp[N5_DIM];
                         n5_mtp_step(m, &g_srv.n5_mtp, drafts[nd - 1], g_srv.n5_sbuf.b_h_trunk + (size_t)(nd - 1) * N5_DIM, h_tmp, 0);
+                    }
+                } else if (draft_src == N5_DRAFT_SRC_SELF && use_mtp) {
+                    float h_tmp[N5_DIM];
+                    n5_mtp_step(m, &g_srv.n5_mtp, cur, prev_h, h_tmp, 0);
+                    for (int k = 0; k < n_acc; k++) {
+                        n5_mtp_step(m, &g_srv.n5_mtp, drafts[k], g_srv.n5_sbuf.b_h_trunk + (size_t)k * N5_DIM, h_tmp, 0);
                     }
                 }
                 for (int k = 0; k < n_acc && generated < max_tokens; k++) {
@@ -3226,6 +3340,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         return;
     }
     q4_model_t *m = &g_srv.model;
+    srv_council_clear_locked();
     m->lm_topk_hint = Q4_LM_TOPK;
     if (reset) {
         q4_state_reset(&m->state, m->layers);
@@ -3545,8 +3660,8 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         SRV_EMIT_TOKEN(tok);
 
         if (use_mtp && !stop_gen) {
-            float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f;
-            mtp_eff_thresholds(m, &g_srv.mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2);
+            float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f, eff_k3_m1 = 0.0f, eff_k3_m3 = 0.0f;
+            mtp_eff_thresholds_ex(m, &g_srv.mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2, &eff_k3_m1, &eff_k3_m3);
             const int use_rej = (temp > 0.01f);
             const int is_loop = (m->loop.loaded && m->loop.mode != Q4_LOOP_OFF);
             uint64_t rng = srv_rng_init((uint64_t)(uintptr_t)&rng ^ (uint64_t)m->state.pos);
@@ -3581,6 +3696,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 srv_dist_t draft_q[Q4_MTP_MAX_SNAPS];
                 int K = 0;
                 int used_sam = 0;
+                int used_self = 0;
 
                 if (g_srv.mtp.sam.enabled && g_srv.mtp.sam_pending > 0 && generated + 1 < max_tokens) {
                     int use_k = g_srv.mtp.sam_pending;
@@ -3604,7 +3720,36 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                     }
                 }
 
-                if (!used_sam) {
+                if (!used_sam && q4_self_spec_enabled(m, &g_srv.mtp) &&
+                    generated + 1 < max_tokens &&
+                    !(in_think && atomic_load(&g_srv.force_answer))) {
+                    int k_self_max = max_tokens - generated - 1;
+                    if (k_self_max > 2) k_self_max = 2;
+                    if (k_self_max > g_srv.mtp.snaps.n_snaps) k_self_max = g_srv.mtp.snaps.n_snaps;
+                    if (k_self_max >= 1) {
+                        srv_q4_self_sample_ctx_t sctx;
+                        sctx.temp = temp;
+                        sctx.rng  = &rng;
+                        if (use_rej) {
+                            if (n_recent > 0) memcpy(sctx.rec[0], recent, (size_t)n_recent * sizeof(int32_t));
+                            sctx.n_rec[0] = n_recent;
+                        }
+                        int ks = q4_self_spec_draft_k(m, &g_srv.mtp, tok, k_self_max, drafts,
+                                                      use_rej ? srv_q4_self_sample_cb : NULL,
+                                                      use_rej ? &sctx : NULL);
+                        if (ks > 0) {
+                            if (use_rej) {
+                                for (int i = 0; i < ks; i++) draft_q[i] = sctx.draft_q[i];
+                            }
+                            K = ks;
+                            used_self = 1;
+                            g_srv.mtp.has_seed = 0;
+                            g_srv.mtp.round_appended = 0;
+                        }
+                    }
+                }
+
+                if (!used_sam && !used_self) {
                     /* Lazy seed_q computation: reuse cached mtp->seed_x (no double hc_collapse!) */
                     if (use_rej && !has_seed_q && !g_srv.mtp.sam_only) {
                         if (g_srv.mtp.has_seed || g_srv.mtp.has_seed_x) {
@@ -3718,12 +3863,13 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                     g_srv.mtp.round_appended = 0;
 
                     int try_k2 = 0;
+                    float qd0 = 0.0f;
                     if (g_srv.mtp.snaps.n_snaps >= 2 &&
                         drafts[0] != Q4_TOK_EOS && drafts[0] != Q4_TOK_IM_END &&
                         drafts[0] != Q4_TOK_THINK_E && drafts[0] != Q4_TOK_TOOL_CALL_E &&
                         generated + 2 < max_tokens) {
                         if (use_rej) {
-                            float qd0 = srv_dist_prob(&draft_q[0], drafts[0]);
+                            qd0 = srv_dist_prob(&draft_q[0], drafts[0]);
                             try_k2 = (qd0 >= (is_loop ? 0.65f : 0.45f));
                         } else {
                             try_k2 = (eff_k2_m1 > 0.0f && g_srv.mtp.seed_margin >= eff_k2_m1);
@@ -3735,16 +3881,17 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                         g_srv.mtp.round_appended = 1;
                         int keep_k2 = 0;
                         int32_t d1 = 0;
+                        float qd1 = 0.0f;
+                        int32_t rec1[64];
+                        int n_rec1 = 0;
                         if (use_rej) {
                             q4_top_ent_t dt1[Q4_LM_TOPK];
-                            int32_t rec1[64];
-                            int n_rec1 = 0;
                             srv_recent_with_tok(recent, n_recent, drafts[0], rec1, &n_rec1);
                             mtp_draft_top48(m, &g_srv.mtp, x_d1, g_srv.logits, dt1);
                             srv_build_dist_top48(dt1, temp, rec1, n_rec1, &draft_q[1]);
                             if (draft_q[1].n > 0) {
                                 d1 = srv_dist_sample(&draft_q[1], &rng);
-                                float qd1 = srv_dist_prob(&draft_q[1], d1);
+                                qd1 = srv_dist_prob(&draft_q[1], d1);
                                 keep_k2 = (qd1 >= (is_loop ? 0.55f : 0.35f));
                             }
                         } else {
@@ -3755,6 +3902,54 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                         if (keep_k2) {
                             drafts[1] = d1;
                             K = 2;
+                            int try_k3 = 0;
+                            if (g_srv.mtp.snaps.n_snaps >= 3 &&
+                                drafts[1] != Q4_TOK_EOS && drafts[1] != Q4_TOK_IM_END &&
+                                drafts[1] != Q4_TOK_THINK_E && drafts[1] != Q4_TOK_TOOL_CALL_E &&
+                                generated + 3 < max_tokens) {
+                                if (use_rej) {
+                                    try_k3 = mtp_should_try_k3_prob(m, &g_srv.mtp, qd0, qd1);
+                                } else {
+                                    try_k3 = (eff_k3_m1 > 0.0f && g_srv.mtp.seed_margin >= eff_k3_m1);
+                                }
+                            }
+                            if (try_k3) {
+                                float x_d2[Q4_D], h_d2[Q4_CD];
+                                mtp_forward_tokens(m, &g_srv.mtp, &drafts[1], h_d1, 1, x_d2, h_d2);
+                                g_srv.mtp.round_appended = 2;
+                                int keep_k3 = 0;
+                                int32_t d2 = 0;
+                                if (use_rej) {
+                                    q4_top_ent_t dt2[Q4_LM_TOPK];
+                                    int32_t rec2[64];
+                                    int n_rec2 = 0;
+                                    srv_recent_with_tok(rec1, n_rec1, drafts[1], rec2, &n_rec2);
+                                    mtp_draft_top48(m, &g_srv.mtp, x_d2, g_srv.logits, dt2);
+                                    srv_build_dist_top48(dt2, temp, rec2, n_rec2, &draft_q[2]);
+                                    if (draft_q[2].n > 0) {
+                                        d2 = srv_dist_sample(&draft_q[2], &rng);
+                                        float qd2 = srv_dist_prob(&draft_q[2], d2);
+                                        float thr3 = (is_loop ? 0.58f : 0.40f) * mtp_ema_thr_scale(&g_srv.mtp);
+                                        if (thr3 < 0.25f) thr3 = 0.25f;
+                                        if (thr3 > 0.85f) thr3 = 0.85f;
+                                        keep_k3 = (qd2 >= thr3);
+                                    }
+                                } else {
+                                    float m2 = 0.0f;
+                                    mtp_draft_argmax(m, &g_srv.mtp, x_d2, g_srv.logits, &d2, &m2);
+                                    keep_k3 = (eff_k3_m3 > 0.0f && m2 >= eff_k3_m3);
+                                }
+                                if (keep_k3) {
+                                    drafts[2] = d2;
+                                    K = 3;
+                                } else {
+                                    g_srv.mtp.pos--;
+                                    int rel_end = g_srv.mtp.pos - g_srv.mtp.kv_base;
+                                    if (rel_end < 0) rel_end = 0;
+                                    if (g_srv.mtp.kv_len < Q4_MTP_RING_CAP) g_srv.mtp.kv_len = rel_end;
+                                    g_srv.mtp.round_appended = 1;
+                                }
+                            }
                         } else {
                             g_srv.mtp.pos--;
                             int rel_end = g_srv.mtp.pos - g_srv.mtp.kv_base;
@@ -3824,6 +4019,13 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                             g_srv.mtp.rounds++;
                             g_srv.mtp.total_drafts += (uint64_t)K;
                             g_srv.mtp.total_accepted += (uint64_t)accepted;
+                            if (used_self) {
+                                g_srv.mtp.self_rounds++;
+                                g_srv.mtp.self_drafts   += (uint64_t)K;
+                                g_srv.mtp.self_accepted += (uint64_t)accepted;
+                            } else if (!used_sam) {
+                                mtp_update_ema(&g_srv.mtp, K, accepted);
+                            }
                             q4_loop_commit_batch_stats(&m->loop, k + 1);
                             early_stop = 1;
                             break;
@@ -3935,6 +4137,13 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 g_srv.mtp.rounds++;
                 g_srv.mtp.total_drafts += (uint64_t)K;
                 g_srv.mtp.total_accepted += (uint64_t)accepted;
+                if (used_self) {
+                    g_srv.mtp.self_rounds++;
+                    g_srv.mtp.self_drafts   += (uint64_t)K;
+                    g_srv.mtp.self_accepted += (uint64_t)accepted;
+                } else if (!used_sam) {
+                    mtp_update_ema(&g_srv.mtp, K, accepted);
+                }
             }
         } else {
             while (!stop_gen && generated < max_tokens) {
@@ -4321,6 +4530,9 @@ static void handle_title_req(int cfd, const char *body) {
 
 #define Q4_HTTP_MAX_REQ (16 * 1024 * 1024 + 16384)
 
+static void handle_council_sse(int cfd, const char *body, size_t body_len);
+static void handle_council_commit(int cfd, const char *body);
+
 static void *client_thread(void *arg) {
     int cfd = (int)(intptr_t)arg;
     struct timeval tv = { 15, 0 };
@@ -4415,10 +4627,23 @@ static void *client_thread(void *arg) {
             mtp_on = g_srv.mtp_wanted && (!loaded || g_srv.mtp.enabled);
         }
         double mtp_acc = 0.0;
-        if (loaded && g_srv.is_nemo5 && g_srv.n5_sbuf.total_draft_verified > 0)
-            mtp_acc = 100.0 * (double)g_srv.n5_sbuf.total_draft_accepted / (double)g_srv.n5_sbuf.total_draft_verified;
-        else if (!is_alt && loaded && g_srv.mtp.total_drafts > 0)
-            mtp_acc = 100.0 * (double)g_srv.mtp.total_accepted / (double)g_srv.mtp.total_drafts;
+        double self_spec_acc = 0.0;
+        uint64_t self_spec_rounds = 0ULL;
+        float nucleus_p_cur = g_moe_nucleus_p;
+        uint64_t nucleus_skipped = g_moe_nucleus_skipped;
+        if (loaded && g_srv.is_nemo5) {
+            if (g_srv.n5_sbuf.total_draft_verified > 0)
+                mtp_acc = 100.0 * (double)g_srv.n5_sbuf.total_draft_accepted / (double)g_srv.n5_sbuf.total_draft_verified;
+            if (g_srv.n5_sbuf.self_drafts > 0)
+                self_spec_acc = 100.0 * (double)g_srv.n5_sbuf.self_accepted / (double)g_srv.n5_sbuf.self_drafts;
+            self_spec_rounds = g_srv.n5_sbuf.self_rounds;
+        } else if (!is_alt && loaded) {
+            if (g_srv.mtp.total_drafts > 0)
+                mtp_acc = 100.0 * (double)g_srv.mtp.total_accepted / (double)g_srv.mtp.total_drafts;
+            if (g_srv.mtp.self_drafts > 0)
+                self_spec_acc = 100.0 * (double)g_srv.mtp.self_accepted / (double)g_srv.mtp.self_drafts;
+            self_spec_rounds = g_srv.mtp.self_rounds;
+        }
         int npu_ready = 0;
         int fused_gdp = 0;
 #ifdef Q4_HAS_HEXAGON_NPU
@@ -4530,7 +4755,8 @@ static void *client_thread(void *arg) {
             "\"loop_available\":%s,\"loop_mode\":\"%s\","
             "\"model_dir\":\"%s\",\"model_fp\":\"%08x\","
             "\"state_id\":\"%s\",\"tok_s\":%.2f,\"pos\":%d,\"max_seq\":%d,\"cache_hit\":%.1f,\"mem_avail_mb\":%ld,"
-            "\"t1_slots\":%d,\"t2_slots\":%d,\"t1_mb\":%d,\"t2_mb\":%d,\"npu_exp_cnt\":%llu,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\",\"fused_gdp\":%s}",
+            "\"t1_slots\":%d,\"t2_slots\":%d,\"t1_mb\":%d,\"t2_mb\":%d,\"npu_exp_cnt\":%llu,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\",\"fused_gdp\":%s,"
+            "\"self_spec_acc\":%.1f,\"self_spec_rounds\":%llu,\"nucleus_p\":%.2f,\"nucleus_skipped\":%llu}",
             loaded ? "true" : "false", loading ? "true" : "false", busy ? "true" : "false",
             arch_str, eff_str, expert_mb, relu2_zero,
             is_q4 ? "4bit" : "8bit", mtp_on ? "true" : "false", mtp_active ? "true" : "false",
@@ -4542,7 +4768,8 @@ static void *client_thread(void *arg) {
             dir_esc, cur_fp,
             st_id, lts, pos, eff_max_seq, hit_pct, get_mem_avail_mb(),
             t1_slots, t2_slots, t1_mb, t2_mb, (unsigned long long)npu_exp_cnt, kvswap_pages, spec_hit_rate, adp_str,
-            fused_gdp ? "true" : "false");
+            fused_gdp ? "true" : "false",
+            self_spec_acc, (unsigned long long)self_spec_rounds, nucleus_p_cur, (unsigned long long)nucleus_skipped);
         send_json_resp(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/effort", 15) == 0) {
         char eff[16] = {0};
@@ -4594,12 +4821,13 @@ static void *client_thread(void *arg) {
         int hr_o = g_q4_thermal_headroom_pct;
         const char *pr_o = srv_q4_profile_str(g_q4_perf_profile);
         float rb_o = g_moe_router_bias;
+        float np_o = g_moe_nucleus_p;
         pthread_mutex_unlock(&g_srv.mu);
-        char js[256];
+        char js[288];
         snprintf(js, sizeof(js),
                  "{\"ok\":true,\"thermal_status\":%d,\"battery_c\":%.1f,\"headroom_pct\":%d,"
-                 "\"perf_profile\":\"%s\",\"router_bias\":%.2f}",
-                 ts_o, bc_o, hr_o, pr_o, rb_o);
+                 "\"perf_profile\":\"%s\",\"router_bias\":%.2f,\"nucleus_p\":%.2f}",
+                 ts_o, bc_o, hr_o, pr_o, rb_o, np_o);
         send_json_resp(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/stop", 13) == 0) {
         atomic_store(&g_srv.abort_gen, 1);
@@ -4616,6 +4844,7 @@ static void *client_thread(void *arg) {
             } else if (g_srv.is_inkling2) {
                 ik_state_reset(&g_srv.ik_model);
             } else {
+                srv_council_clear_locked();
                 q4_state_reset(&g_srv.model.state, g_srv.model.layers);
                 q4_gdn_mark_host_dirty(&g_srv.model);
                 q4_mtp_reset(&g_srv.mtp);
@@ -5237,6 +5466,10 @@ static void *client_thread(void *arg) {
                      mounted > 0 ? "true" : "false", mounted > 0 ? mounted : 0, cur_pos, (now_s() - t0) * 1000.0);
             send_json_resp(cfd, mounted > 0 ? 200 : 409, js);
         }
+    } else if (strncmp(req, "POST /v1/council/commit", 23) == 0) {
+        handle_council_commit(cfd, body);
+    } else if (strncmp(req, "POST /v1/council", 16) == 0) {
+        handle_council_sse(cfd, body, body_len);
     } else if (strncmp(req, "POST /v1/chat/completions", 25) == 0) {
         handle_oai_chat_completions(cfd, body, body_len);
     } else if (strncmp(req, "POST /v1/chat", 13) == 0) {
@@ -5248,6 +5481,396 @@ static void *client_thread(void *arg) {
     free(req);
     close(cfd);
     return NULL;
+}
+
+static void handle_council_sse(int cfd, const char *body, size_t body_len) {
+    (void)body_len;
+    const size_t msg_cap = 1048576;
+    char *msg = (char *)calloc(1, msg_cap);
+    char *sys_prompt = (char *)calloc(1, 65536);
+    if (!msg || !sys_prompt) { free(msg); free(sys_prompt); send_json_resp(cfd, 500, "{\"error\":\"oom\"}"); return; }
+
+    json_get_string(body, "message", msg, msg_cap);
+    json_get_string(body, "system", sys_prompt, 65536);
+    char session_id[64] = {0};
+    if (json_get_string(body, "state_id", session_id, sizeof(session_id)) <= 0) {
+        json_get_string(body, "session_id", session_id, sizeof(session_id));
+    }
+    char req_model_dir[256] = {0};
+    int has_model_dir = (json_get_string(body, "model_dir", req_model_dir, sizeof(req_model_dir)) > 0);
+    char roles[Q4_COUNCIL_MAX_B][64];
+    memset(roles, 0, sizeof(roles));
+    int n_roles = json_get_str_array(body, "roles", roles, Q4_COUNCIL_MAX_B);
+    const char *def_roles[Q4_COUNCIL_MAX_B] = { "Davacı", "Davalı", "Hâkim" };
+    for (int i = 0; i < Q4_COUNCIL_MAX_B; i++) {
+        if (i >= n_roles || !roles[i][0]) snprintf(roles[i], sizeof(roles[i]), "%s", def_roles[i]);
+    }
+    int think = json_get_bool(body, "think", 0);
+    int reset = json_get_bool(body, "reset", 0);
+    int max_tokens = (int)json_get_num(body, "max_tokens", 256);
+    if (max_tokens < 16) max_tokens = 16;
+    if (max_tokens > 1536) max_tokens = 1536;
+    float temp = (float)json_get_num(body, "temp", 0.60);
+    if (temp < 0.0f) temp = 0.0f;
+    if (temp > 2.0f) temp = 2.0f;
+
+    const char *sse_hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream; charset=utf-8\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n";
+    if (send_all(cfd, sse_hdr, strlen(sse_hdr)) != 0) { free(msg); free(sys_prompt); return; }
+
+    pthread_mutex_lock(&g_srv.mu);
+    for (int w = 0; g_srv.busy && g_srv.busy_kind == 2 && w < 100; w++) {
+        atomic_store(&g_srv.abort_gen, 1);
+        pthread_mutex_unlock(&g_srv.mu);
+        usleep(20000);
+        pthread_mutex_lock(&g_srv.mu);
+    }
+    if (g_srv.busy) {
+        pthread_mutex_unlock(&g_srv.mu);
+        free(msg); free(sys_prompt);
+        const char *eb = "data: {\"error\":\"busy\"}\n\n";
+        send_all(cfd, eb, strlen(eb));
+        return;
+    }
+    g_srv.busy = 1;
+    g_srv.busy_kind = 1;
+    g_srv.oai_n_ids = 0;
+    atomic_store(&g_srv.abort_gen, 0);
+
+    if (has_model_dir && srv_validate_model_dir(req_model_dir) && strcmp(g_srv.dir, req_model_dir) != 0) {
+        srv_unload_locked();
+        snprintf(g_srv.dir, sizeof(g_srv.dir), "%s", req_model_dir);
+        srv_pick_available_dense_locked();
+        g_srv.model_fp = srv_compute_model_fp(g_srv.dir);
+        g_srv.has_autosave = 0;
+        g_srv.active_state_id[0] = 0;
+        srv_unlink_autosave();
+    }
+    if (!g_srv.loaded) {
+        const char *ev = "data: {\"status\":\"loading\"}\n\n";
+        send_all(cfd, ev, strlen(ev));
+        if (srv_ensure_loaded_locked() != 0) {
+            g_srv.busy = 0; g_srv.busy_kind = 0;
+            pthread_mutex_unlock(&g_srv.mu);
+            free(msg); free(sys_prompt);
+            const char *eb = "data: {\"error\":\"load_failed\"}\n\n";
+            send_all(cfd, eb, strlen(eb));
+            return;
+        }
+    }
+    if (g_srv.is_nemo5 || g_srv.is_inkling2) {
+        g_srv.busy = 0; g_srv.busy_kind = 0;
+        pthread_mutex_unlock(&g_srv.mu);
+        free(msg); free(sys_prompt);
+        const char *eb = "data: {\"error\":\"swift_only\"}\n\n";
+        send_all(cfd, eb, strlen(eb));
+        return;
+    }
+
+    q4_model_t *m = &g_srv.model;
+    srv_council_clear_locked();
+    m->lm_topk_hint = Q4_LM_TOPK;
+
+    if (reset) {
+        q4_state_reset(&m->state, m->layers);
+        q4_gdn_mark_host_dirty(m);
+        q4_mtp_reset(&g_srv.mtp);
+        g_srv.has_autosave = 0;
+        g_srv.active_state_id[0] = 0;
+        srv_unlink_autosave();
+        if (session_id[0]) srv_unlink_all_session_states(session_id);
+    } else if (session_id[0] && (m->state.pos == 0 || strcmp(g_srv.active_state_id, session_id) != 0)) {
+        char sp[512];
+        if (srv_make_state_path(session_id, sp, sizeof(sp)) == 0 &&
+            srv_state_load_file(m, &g_srv.mtp, sp) == 0) {
+            snprintf(g_srv.active_state_id, sizeof(g_srv.active_state_id), "%s", session_id);
+            g_srv.has_autosave = 0;
+        } else if (m->state.pos > 0) {
+            q4_state_reset(&m->state, m->layers);
+            q4_gdn_mark_host_dirty(m);
+            q4_mtp_reset(&g_srv.mtp);
+            g_srv.active_state_id[0] = 0;
+        }
+    }
+
+    int need_turn_sep = (m->state.pos > 0);
+    int want_sys = (!need_turn_sep && sys_prompt[0] != 0);
+    const int ids_cap = (int)(strlen(msg) + strlen(sys_prompt) + 1024);
+    int32_t *ids = (int32_t *)malloc((size_t)ids_cap * sizeof(int32_t));
+    if (!ids) {
+        g_srv.busy = 0; g_srv.busy_kind = 0;
+        pthread_mutex_unlock(&g_srv.mu);
+        free(msg); free(sys_prompt);
+        const char *eb = "data: {\"error\":\"oom\"}\n\n";
+        send_all(cfd, eb, strlen(eb));
+        return;
+    }
+
+    int n_ids = 0;
+    if (want_sys) {
+        ids[n_ids++] = Q4_TOK_IM_START;
+        n_ids += q4_tok_encode(&m->tok, "system\n", ids + n_ids, ids_cap - n_ids - 128);
+        n_ids += q4_tok_encode(&m->tok, sys_prompt, ids + n_ids, ids_cap - n_ids - 128);
+        ids[n_ids++] = Q4_TOK_IM_END;
+        n_ids += q4_tok_encode(&m->tok, "\n", ids + n_ids, ids_cap - n_ids - 64);
+    }
+    if (need_turn_sep && n_ids < ids_cap - 64) {
+        ids[n_ids++] = Q4_TOK_IM_END;
+        n_ids += q4_tok_encode(&m->tok, "\n", ids + n_ids, ids_cap - n_ids - 32);
+    }
+    ids[n_ids++] = Q4_TOK_IM_START;
+    n_ids += q4_tok_encode(&m->tok, "user\n", ids + n_ids, ids_cap - n_ids - 64);
+    n_ids += q4_tok_encode(&m->tok, msg, ids + n_ids, ids_cap - n_ids - 64);
+    ids[n_ids++] = Q4_TOK_IM_END;
+    n_ids += q4_tok_encode(&m->tok, "\n", ids + n_ids, ids_cap - n_ids - 32);
+    ids[n_ids++] = Q4_TOK_IM_START;
+    n_ids += q4_tok_encode(&m->tok, "assistant\n", ids + n_ids, ids_cap - n_ids - 16);
+    free(msg); free(sys_prompt);
+
+    if (m->state.pos + n_ids + max_tokens + 64 >= m->state.max_seq) {
+        q4_state_reset(&m->state, m->layers);
+        q4_gdn_mark_host_dirty(m);
+        q4_mtp_reset(&g_srv.mtp);
+    }
+
+    int saved_loop_mode = m->loop.mode;
+    m->loop.mode = Q4_LOOP_OFF;
+    cpu_pool_set_active(&m->pool, 1);
+
+    char pev[128];
+    snprintf(pev, sizeof(pev), "data: {\"status\":\"prefill\",\"done\":0,\"total\":%d}\n\n", n_ids);
+    send_all(cfd, pev, strlen(pev));
+    q4_prefill_chunked_vis_multi_ex(m, ids, n_ids, NULL, 0,
+                                    g_srv.logits, NULL, 0,
+                                    &g_srv.abort_gen,
+                                    (n_ids > Q4_MAX_BATCH) ? srv_prefill_progress_cb : NULL,
+                                    (void *)(intptr_t)cfd);
+    free(ids);
+
+    if (!atomic_load(&g_srv.abort_gen)) {
+        int c_before = m->experts.n_t2_chunks;
+        long av_before = get_mem_avail_mb();
+        while (m->experts.n_t2_chunks > 0 && get_mem_avail_mb() < 1050L) {
+            expert_cache_shrink_tier2(&m->experts, m->experts.n_t2_chunks - 1);
+        }
+        if (m->experts.n_t2_chunks != c_before) {
+            HEXA_LOG("[COUNCIL] Auto-trimmed Tier-2 %d->%d chunks (MemAvail %ld->%ld MB)",
+                     c_before, m->experts.n_t2_chunks, av_before, get_mem_avail_mb());
+        }
+    }
+    int ok_init = (!atomic_load(&g_srv.abort_gen) && q4_council_init(m, &g_srv.council) == 0);
+    if (!ok_init) {
+        m->loop.mode = saved_loop_mode;
+        srv_q4_cdsp_power_mode(m, Q4_PWR_IDLE);
+        cpu_pool_set_active(&m->pool, 0);
+        g_srv.busy = 0; g_srv.busy_kind = 0;
+        pthread_mutex_unlock(&g_srv.mu);
+        const char *eb = atomic_load(&g_srv.abort_gen) ? "data: {\"done\":true,\"total_tok_s\":0.0}\n\n"
+                                                       : "data: {\"error\":\"oom\"}\n\n";
+        send_all(cfd, eb, strlen(eb));
+        return;
+    }
+
+    snprintf(g_srv.council_state_id, sizeof(g_srv.council_state_id), "%s", session_id);
+    memcpy(g_srv.council_roles, roles, sizeof(roles));
+
+    int32_t suf_ids[Q4_COUNCIL_MAX_B][160];
+    int     n_suf[Q4_COUNCIL_MAX_B];
+    int32_t toks[Q4_COUNCIL_MAX_B];
+    int     gen[Q4_COUNCIL_MAX_B] = {0, 0, 0};
+    int     in_think[Q4_COUNCIL_MAX_B] = {think, think, think};
+    uint8_t utf_buf[Q4_COUNCIL_MAX_B][64];
+    size_t  utf_len[Q4_COUNCIL_MAX_B] = {0, 0, 0};
+    int32_t recent[Q4_COUNCIL_MAX_B][64];
+    int     n_recent[Q4_COUNCIL_MAX_B] = {0, 0, 0};
+    double  br_tok_s[Q4_COUNCIL_MAX_B] = {0.0, 0.0, 0.0};
+    int     br_done[Q4_COUNCIL_MAX_B] = {0, 0, 0};
+    const int delta_tok_cap = Q4_COUNCIL_MAX_DELTA_PAGES * Q4_KV_PAGE_TOKENS - 4;
+
+    uint32_t active_mask = 0x7u;
+    for (int b = 0; b < Q4_COUNCIL_MAX_B; b++) {
+        char sbuf[160];
+        snprintf(sbuf, sizeof(sbuf), "[Bakış açısı: %s]\n", roles[b]);
+        int ns = q4_tok_encode(&m->tok, sbuf, suf_ids[b], 150);
+        if (ns < 0) ns = 0;
+        suf_ids[b][ns++] = Q4_TOK_THINK_S;
+        if (!think) suf_ids[b][ns++] = Q4_TOK_THINK_E;
+        n_suf[b] = ns;
+        if (ns > 1) {
+            if (q4_council_prefill_branch_suffix(m, &g_srv.council, b, suf_ids[b], ns - 1, NULL) != 0) {
+                active_mask &= ~(1u << b);
+                br_done[b] = 1;
+                continue;
+            }
+        }
+        toks[b] = suf_ids[b][ns - 1];
+    }
+
+    srv_q4_cdsp_power_mode(m, srv_q4_pick_decode_pwr());
+    double td0 = now_s();
+    float *lptrs[Q4_COUNCIL_MAX_B] = {
+        g_srv.logits,
+        g_srv.logits + (size_t)Q4_VOCAB,
+        g_srv.logits + (size_t)2 * Q4_VOCAB
+    };
+    int total_gen = 0;
+
+    while (active_mask != 0u && !atomic_load(&g_srv.abort_gen)) {
+        if (q4_forward_council_step(m, &g_srv.council, toks, active_mask, lptrs) != 0) break;
+        for (int b = 0; b < Q4_COUNCIL_MAX_B; b++) {
+            if ((active_mask & (1u << b)) == 0u) continue;
+            int32_t next_t = srv_sample_token_m(m, b, lptrs[b], temp, recent[b], n_recent[b]);
+            if (next_t == Q4_TOK_EOS || next_t == Q4_TOK_IM_END) {
+                if (utf_len[b] > 0) {
+                    sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", utf_buf[b], utf_len[b]);
+                    utf_len[b] = 0;
+                }
+                double dt = now_s() - td0;
+                br_tok_s[b] = (gen[b] > 0 && dt > 0.001) ? ((double)gen[b] / dt) : 0.0;
+                char dev[128];
+                snprintf(dev, sizeof(dev), "data: {\"branch\":%d,\"done\":true,\"tokens\":%d,\"tok_s\":%.2f}\n\n",
+                         b, gen[b], br_tok_s[b]);
+                send_all(cfd, dev, strlen(dev));
+                active_mask &= ~(1u << b);
+                br_done[b] = 1;
+                continue;
+            }
+            if (in_think[b] && next_t == Q4_TOK_THINK_E) {
+                if (utf_len[b] > 0) {
+                    sse_send_branch_text_event(cfd, b, "think", utf_buf[b], utf_len[b]);
+                    utf_len[b] = 0;
+                }
+                in_think[b] = 0;
+            } else if (next_t != Q4_TOK_THINK_S) {
+                uint16_t plen = 0;
+                const uint8_t *piece = q4_tok_decode(&m->tok, next_t, &plen);
+                if (piece && plen > 0) {
+                    size_t psz = (size_t)plen;
+                    if (utf_len[b] + psz >= sizeof(utf_buf[b])) {
+                        sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", utf_buf[b], utf_len[b]);
+                        utf_len[b] = 0;
+                    }
+                    if (psz < sizeof(utf_buf[b])) {
+                        memcpy(utf_buf[b] + utf_len[b], piece, psz);
+                        utf_len[b] += psz;
+                        size_t ok = utf8_complete_prefix(utf_buf[b], utf_len[b]);
+                        if (ok > 0) {
+                            sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", utf_buf[b], ok);
+                            if (ok < utf_len[b]) memmove(utf_buf[b], utf_buf[b] + ok, utf_len[b] - ok);
+                            utf_len[b] -= ok;
+                        }
+                    } else {
+                        sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", piece, psz);
+                    }
+                }
+            }
+            if (n_recent[b] < 64) recent[b][n_recent[b]++] = next_t;
+            else { memmove(recent[b], recent[b] + 1, 63 * sizeof(int32_t)); recent[b][63] = next_t; }
+            toks[b] = next_t;
+            gen[b]++;
+            total_gen++;
+            if (gen[b] >= max_tokens ||
+                g_srv.council.branch_pos[b] + 2 >= m->state.max_seq ||
+                g_srv.council.branch_pos[b] - g_srv.council.shared_pos >= delta_tok_cap) {
+                if (utf_len[b] > 0) {
+                    sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", utf_buf[b], utf_len[b]);
+                    utf_len[b] = 0;
+                }
+                double dt = now_s() - td0;
+                br_tok_s[b] = (gen[b] > 0 && dt > 0.001) ? ((double)gen[b] / dt) : 0.0;
+                char dev[128];
+                snprintf(dev, sizeof(dev), "data: {\"branch\":%d,\"done\":true,\"tokens\":%d,\"tok_s\":%.2f}\n\n",
+                         b, gen[b], br_tok_s[b]);
+                send_all(cfd, dev, strlen(dev));
+                active_mask &= ~(1u << b);
+                br_done[b] = 1;
+            }
+        }
+    }
+
+    double tot_dt = now_s() - td0;
+    double tot_tok_s = (total_gen > 0 && tot_dt > 0.001) ? ((double)total_gen / tot_dt) : 0.0;
+    for (int b = 0; b < Q4_COUNCIL_MAX_B; b++) {
+        if (utf_len[b] > 0) {
+            sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", utf_buf[b], utf_len[b]);
+            utf_len[b] = 0;
+        }
+        if (!br_done[b]) {
+            br_tok_s[b] = (gen[b] > 0 && tot_dt > 0.001) ? ((double)gen[b] / tot_dt) : 0.0;
+            char dev[128];
+            snprintf(dev, sizeof(dev), "data: {\"branch\":%d,\"done\":true,\"tokens\":%d,\"tok_s\":%.2f}\n\n",
+                     b, gen[b], br_tok_s[b]);
+            send_all(cfd, dev, strlen(dev));
+        }
+    }
+
+    if (atomic_load(&g_srv.abort_gen) || total_gen == 0) {
+        srv_council_clear_locked();
+    }
+
+    m->loop.mode = saved_loop_mode;
+    srv_q4_cdsp_power_mode(m, Q4_PWR_IDLE);
+    cpu_pool_set_active(&m->pool, 0);
+    g_srv.last_tok_s = tot_tok_s;
+    g_srv.last_active_s = now_s();
+    g_srv.busy = 0;
+    g_srv.busy_kind = 0;
+    int shared_pos = m->state.pos;
+    pthread_mutex_unlock(&g_srv.mu);
+
+    char ev[512];
+    snprintf(ev, sizeof(ev),
+             "data: {\"done\":true,\"total_tok_s\":%.2f,\"pos\":%d,\"mem_avail_mb\":%ld,"
+             "\"branches\":[{\"branch\":0,\"tokens\":%d,\"tok_s\":%.2f},"
+             "{\"branch\":1,\"tokens\":%d,\"tok_s\":%.2f},"
+             "{\"branch\":2,\"tokens\":%d,\"tok_s\":%.2f}]}\n\n",
+             tot_tok_s, shared_pos, get_mem_avail_mb(),
+             gen[0], br_tok_s[0], gen[1], br_tok_s[1], gen[2], br_tok_s[2]);
+    send_all(cfd, ev, strlen(ev));
+}
+
+static void handle_council_commit(int cfd, const char *body) {
+    int branch = (int)json_get_num(body, "branch", -1);
+    if (branch < 0 || branch >= Q4_COUNCIL_MAX_B) {
+        send_json_resp(cfd, 400, "{\"ok\":false,\"error\":\"bad_branch\"}");
+        return;
+    }
+    pthread_mutex_lock(&g_srv.mu);
+    if (!g_srv.loaded || g_srv.busy || g_srv.is_nemo5 || g_srv.is_inkling2 || !g_srv.council.active) {
+        pthread_mutex_unlock(&g_srv.mu);
+        send_json_resp(cfd, 409, "{\"ok\":false,\"error\":\"no_council\"}");
+        return;
+    }
+    int rc = q4_council_commit(&g_srv.model, &g_srv.council, branch);
+    if (rc != 0) {
+        pthread_mutex_unlock(&g_srv.mu);
+        send_json_resp(cfd, 500, "{\"ok\":false,\"error\":\"commit_failed\"}");
+        return;
+    }
+    q4_mtp_reset(&g_srv.mtp);
+    g_srv.oai_n_ids = 0;
+    int pos = g_srv.model.state.pos;
+    char sid[64];
+    snprintf(sid, sizeof(sid), "%s", g_srv.council_state_id);
+    if (sid[0]) snprintf(g_srv.active_state_id, sizeof(g_srv.active_state_id), "%s", sid);
+    g_srv.council_state_id[0] = 0;
+    g_srv.last_active_s = now_s();
+    int do_save = (sid[0] && pos > 0);
+    if (do_save) {
+        char sp[512];
+        if (srv_make_state_path(sid, sp, sizeof(sp)) == 0) {
+            size_t saved_bytes = 0;
+            (void)srv_state_save_file(&g_srv.model, &g_srv.mtp, sp, &saved_bytes);
+        }
+    }
+    pthread_mutex_unlock(&g_srv.mu);
+    char js[160];
+    snprintf(js, sizeof(js), "{\"ok\":true,\"branch\":%d,\"pos\":%d}", branch, pos);
+    send_json_resp(cfd, 200, js);
 }
 
 static void *idle_watchdog_thread(void *arg) {

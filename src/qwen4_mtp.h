@@ -31,6 +31,7 @@ typedef struct {
     int enabled;
     int inited;
     int sam_only;
+    int self_spec_opt_in;
     dense_file_t dense;
     expert_cache_t experts;
 
@@ -86,6 +87,10 @@ typedef struct {
     uint64_t skipped_rounds;
     uint64_t total_drafts;
     uint64_t total_accepted;
+    uint64_t self_rounds;
+    uint64_t self_drafts;
+    uint64_t self_accepted;
+    uint64_t self_prefetched;
     double draft_time_s;
     double verify_time_s;
 } q4_mtp_t;
@@ -105,6 +110,7 @@ static void q4_mtp_reset(q4_mtp_t *mtp) {
     mtp->seed_margin = 10.0f;
     mtp->ema_accept = 0.80f;
     mtp->rounds = mtp->skipped_rounds = mtp->total_drafts = mtp->total_accepted = 0;
+    mtp->self_rounds = mtp->self_drafts = mtp->self_accepted = mtp->self_prefetched = 0;
     mtp->draft_time_s = mtp->verify_time_s = 0.0;
     mtp->sam_pending = 0;
     if (mtp->sam.enabled) {
@@ -1427,19 +1433,247 @@ static void mtp_seed_from_prefill(q4_model_t *m, q4_mtp_t *mtp, const int32_t *i
 /* One full lossless MTP speculative round (K drafts = 1..3, greedy verify + adaptive K=1 <-> K=0 gate).
  * Returns number of newly committed tokens (1 .. K+1) written into out_toks[].
  * `cur_tok` is updated to the final committed bonus token for the next round! */
+static inline float mtp_ema_thr_scale(const q4_mtp_t *mtp) {
+    if (!mtp || mtp->user_thr_override || mtp->rounds < 3) return 1.0f;
+    if (mtp->ema_accept >= 0.70f) return 0.75f;
+    if (mtp->ema_accept <  0.42f) return 1.35f;
+    return 1.0f;
+}
+
+static inline void mtp_eff_thresholds_ex(const q4_model_t *m, const q4_mtp_t *mtp,
+                                         float *out_m,
+                                         float *out_k2_m1, float *out_k2_m2,
+                                         float *out_k3_m1, float *out_k3_m3) {
+    const int is_loop = (!mtp->user_thr_override && m->loop.loaded && m->loop.mode != Q4_LOOP_OFF);
+    const float s = mtp_ema_thr_scale(mtp);
+    float m0    = is_loop ? 0.80f : mtp->margin_thr;
+    float k2_1  = (is_loop ? 3.0f : mtp->k2_margin_thr) * s;
+    float k2_2  = (is_loop ? 1.6f : mtp->k2_second_thr) * s;
+    float k3_1  = (is_loop ? 4.2f : mtp->k3_margin_thr) * s;
+    float k3_3  = (is_loop ? 2.2f : mtp->k3_third_thr)  * s;
+    if (out_m)     *out_m     = m0;
+    if (out_k2_m1) *out_k2_m1 = k2_1;
+    if (out_k2_m2) *out_k2_m2 = k2_2;
+    if (out_k3_m1) *out_k3_m1 = k3_1;
+    if (out_k3_m3) *out_k3_m3 = k3_3;
+}
+
 static inline void mtp_eff_thresholds(const q4_model_t *m, const q4_mtp_t *mtp,
                                       float *out_m, float *out_k2_m1, float *out_k2_m2) {
-    if (!mtp->user_thr_override && m->loop.loaded && m->loop.mode != Q4_LOOP_OFF) {
-        /* Loop-aware MTP thresholds: skip marginal drafts and gate B=3 verify more strictly
-         * since rejected drafts multiply core-loop work by 2-3x. */
-        *out_m     = 0.80f;
-        *out_k2_m1 = 3.0f;
-        *out_k2_m2 = 1.6f;
-    } else {
-        *out_m     = mtp->margin_thr;
-        *out_k2_m1 = mtp->k2_margin_thr;
-        *out_k2_m2 = mtp->k2_second_thr;
+    mtp_eff_thresholds_ex(m, mtp, out_m, out_k2_m1, out_k2_m2, NULL, NULL);
+}
+
+static inline int mtp_should_try_k3_prob(const q4_model_t *m, const q4_mtp_t *mtp,
+                                         float qd0, float qd1) {
+    if (!mtp || mtp->snaps.n_snaps < 3) return 0;
+    const int is_loop = (m && m->loop.loaded && m->loop.mode != Q4_LOOP_OFF);
+    const float s = mtp_ema_thr_scale(mtp);
+    float thr0 = (is_loop ? 0.78f : 0.62f) * (s < 1.0f ? 0.90f : (s > 1.0f ? 1.12f : 1.0f));
+    float thr1 = (is_loop ? 0.72f : 0.54f) * (s < 1.0f ? 0.90f : (s > 1.0f ? 1.12f : 1.0f));
+    if (thr0 > 0.94f) thr0 = 0.94f;
+    if (thr1 > 0.92f) thr1 = 0.92f;
+    return (qd0 >= thr0 && qd1 >= thr1) ? 1 : 0;
+}
+
+static inline void mtp_update_ema(q4_mtp_t *mtp, int K, int accepted) {
+    if (!mtp || K <= 0) return;
+    mtp->ema_accept = 0.85f * mtp->ema_accept + 0.15f * ((float)accepted / (float)K);
+}
+
+/* ---------------- Phase 2: Zero-UFS Tier-1-Only Self-Speculation (for sam_only / trimmed mode) ---------------- */
+typedef int32_t (*q4_self_sample_fn)(int step, const q4_top_ent_t *top48, float *out_chosen_prob, void *ud);
+
+typedef struct {
+    expert_cache_t *ec;
+    int             n_items;
+    int             keys[6];
+    uint8_t        *dsts[6];
+    _Atomic int     next_job;
+    uint8_t         ok[6];
+} q4_self_prewarm_ctx_t;
+
+static void q4_self_prewarm_io_worker(int tid, int nt, void *vctx) {
+    (void)tid; (void)nt;
+    q4_self_prewarm_ctx_t *c = (q4_self_prewarm_ctx_t *)vctx;
+    expert_cache_t *ec = c->ec;
+    const int fd = (ec->fd_direct >= 0) ? ec->fd_direct : ec->fd_normal;
+    for (;;) {
+        int j = atomic_fetch_add_explicit(&c->next_job, 1, memory_order_relaxed);
+        if (j >= c->n_items) break;
+        if (ec->xd.enabled) {
+            ec_pread_expert_full(ec, c->keys[j], c->dsts[j]);
+            c->ok[j] = 1u;
+        } else {
+            off_t off = (off_t)c->keys[j] * (off_t)Q4_EXPERT_STRIDE;
+            c->ok[j] = (pread_full(fd, c->dsts[j], Q4_EXPERT_STRIDE, off) == 0 ||
+                        (ec->fd_normal >= 0 && fd != ec->fd_normal &&
+                         pread_full(ec->fd_normal, c->dsts[j], Q4_EXPERT_STRIDE, off) == 0)) ? 1u : 0u;
+        }
     }
+}
+
+static int g_q4_self_spec_opt_in = 0; /* explicit --self-spec CLI opt-in */
+
+static inline int q4_self_spec_env_opt_in(void) {
+    static int s_env = -1;
+    if (s_env < 0) {
+        const char *ev = getenv("Q4_SELF_SPEC");
+        s_env = (ev && ev[0] && atoi(ev) > 0) ? 1 : 0;
+    }
+    return s_env;
+}
+
+static inline int q4_self_spec_enabled(const q4_model_t *m, const q4_mtp_t *mtp) {
+    if (!m || !mtp || g_q4_no_self_spec) return 0;
+    if (!g_q4_self_spec_opt_in && !mtp->self_spec_opt_in && !q4_self_spec_env_opt_in()) return 0;
+    if (!mtp->enabled || !mtp->sam_only || mtp->snaps.n_snaps < 1) return 0;
+    if (m->loop.loaded && m->loop.mode != Q4_LOOP_OFF) return 0;
+    if (m->state.kvswap_n_evicted > 0) return 0;
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (!m->npu.enabled || m->npu.io_error || !m->dense.lm_head_npu_split) return 0;
+    if (m->experts.n_tier1 < 256) return 0;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+static int q4_self_spec_draft_k(q4_model_t *m, q4_mtp_t *mtp, int32_t cur_tok, int K_max,
+                                int32_t *drafts_out, q4_self_sample_fn sample_fn, void *sample_ud) {
+    if (!q4_self_spec_enabled(m, mtp) || K_max < 1 || !drafts_out) return 0;
+    if (cur_tok == Q4_TOK_EOS || cur_tok == Q4_TOK_IM_END) return 0;
+    if (K_max > 2) K_max = 2;
+    if (K_max > mtp->snaps.n_snaps) K_max = mtp->snaps.n_snaps;
+    if (m->state.pos + K_max + 2 >= m->state.max_seq) return 0;
+
+    io_pool_wait_copy();
+    (void)q4_gdn_sync_to_host(m);
+
+    const int start_pos       = m->state.pos;
+    const int64_t saved_p1    = m->state.ple_prev1;
+    const int64_t saved_p2    = m->state.ple_prev2;
+    const int saved_topk_hint = m->lm_topk_hint;
+
+    memcpy(mtp->snaps.ple_conv[0], m->state.ple_conv_state, 9 * Q4_CD * sizeof(float));
+    memcpy(mtp->snaps.qsa_pending_k[0], m->state.qsa_pending_k, sizeof(m->state.qsa_pending_k));
+    memcpy(mtp->snaps.qsa_blk_pos3d[0], m->state.qsa_blk_pos3d, sizeof(m->state.qsa_blk_pos3d));
+
+    memset(m->self_spec_cold_cnt, 0, sizeof(m->self_spec_cold_cnt));
+    m->self_spec_hit_mass_sum = 0.0f;
+    m->self_spec_hit_mass_cnt = 0;
+    m->lm_topk_hint = sample_fn ? Q4_LM_TOPK : 2;
+    m->self_spec_draft = 1;
+
+    q4_self_prewarm_ctx_t pw_ctx;
+    memset(&pw_ctx, 0, sizeof(pw_ctx));
+    int pw_slots[6];
+    int pw_launched = 0;
+
+    int n_draft = 0;
+    for (int step = 0; step < K_max; step++) {
+        int32_t in_tok = (step == 0) ? cur_tok : drafts_out[step - 1];
+        q4_forward_token_h(m, in_tok, NULL, NULL, 0);
+#ifdef Q4_HAS_HEXAGON_NPU
+        if (!m->npu.enabled || m->npu.io_error) break;
+#endif
+        if (m->has_top48 < 1 || m->last_top48[0][0].id < 0) break;
+
+        float avg_hm = (m->self_spec_hit_mass_cnt > 0)
+                     ? (m->self_spec_hit_mass_sum / (float)m->self_spec_hit_mass_cnt)
+                     : 0.0f;
+        if (step == 0 && avg_hm < 0.18f) break;
+
+        q4_top_ent_t step_top[Q4_LM_TOPK];
+        memcpy(step_top, m->last_top48[0], sizeof(step_top));
+
+        int32_t d_tok = -1;
+        int go_next = 0;
+        if (sample_fn) {
+            float q_prob = 0.0f;
+            d_tok = sample_fn(step, step_top, &q_prob, sample_ud);
+            if (d_tok < 0 || d_tok >= Q4_VOCAB) break;
+            drafts_out[n_draft++] = d_tok;
+            go_next = (step + 1 < K_max && avg_hm >= 0.32f && q_prob >= 0.52f);
+        } else {
+            d_tok = step_top[0].id;
+            float margin = step_top[0].val - step_top[1].val;
+            if (step == 0 && margin < 0.55f) break;
+            drafts_out[n_draft++] = d_tok;
+            go_next = (step + 1 < K_max && avg_hm >= 0.32f && margin >= 1.55f);
+        }
+
+        if (d_tok == Q4_TOK_EOS || d_tok == Q4_TOK_IM_END ||
+            d_tok == Q4_TOK_THINK_E || d_tok == Q4_TOK_TOOL_CALL_E) {
+            go_next = 0;
+        }
+
+        /* Overlap UFS 4.0 Tier-2 pre-warm of up to 6 guaranteed cur_tok cold misses behind step 1 CDSP compute! */
+        if (step == 0 && go_next && m->experts.n_slots > m->experts.n_tier1 && m->experts.key_to_slot) {
+            expert_cache_t *ec = &m->experts;
+            pw_ctx.ec = ec;
+            for (int l = 0; l < Q4_LAYERS && pw_ctx.n_items < 6; l++) {
+                for (int j = 0; j < (int)m->self_spec_cold_cnt[l] && pw_ctx.n_items < 6; j++) {
+                    int key = l * Q4_N_EXPERTS + (int)m->self_spec_cold_id[l][j];
+                    if (ec->key_to_slot[key] >= 0) continue;
+                    int best_v = -1;
+                    uint64_t best_lru = UINT64_MAX;
+                    for (int s = ec->n_tier1; s < ec->n_slots; s++) {
+                        int already = 0;
+                        for (int p = 0; p < pw_ctx.n_items; p++) {
+                            if (pw_slots[p] == s) { already = 1; break; }
+                        }
+                        if (already) continue;
+                        if (ec->slot_key[s] < 0) { best_v = s; break; }
+                        if (ec->slot_lru[s] < best_lru) { best_lru = ec->slot_lru[s]; best_v = s; }
+                    }
+                    if (best_v < 0) break;
+                    int old_k = ec->slot_key[best_v];
+                    if (old_k >= 0) ec->key_to_slot[old_k] = -1;
+                    ec->slot_key[best_v] = -1;
+                    int idx = pw_ctx.n_items++;
+                    pw_slots[idx]    = best_v;
+                    pw_ctx.keys[idx] = key;
+                    pw_ctx.dsts[idx] = ec->slots[best_v].host;
+                    pw_ctx.ok[idx]   = 0u;
+                }
+            }
+            if (pw_ctx.n_items > 0) {
+                atomic_init(&pw_ctx.next_job, 0);
+                io_pool_start_raw(q4_self_prewarm_io_worker, &pw_ctx);
+                pw_launched = 1;
+            }
+        }
+
+        if (!go_next) break;
+    }
+
+    if (pw_launched) {
+        io_pool_wait();
+        expert_cache_t *ec = &m->experts;
+        for (int i = 0; i < pw_ctx.n_items; i++) {
+            if (pw_ctx.ok[i]) {
+                int v = pw_slots[i];
+                int key = pw_ctx.keys[i];
+                ec->slot_key[v] = key;
+                ec->slot_lru[v] = ++ec->clock;
+                ec->key_to_slot[key] = v;
+                mtp->self_prefetched++;
+            }
+        }
+    }
+
+    m->self_spec_draft = 0;
+    m->lm_topk_hint    = saved_topk_hint;
+    m->state.pos       = start_pos;
+    m->state.ple_prev1 = saved_p1;
+    m->state.ple_prev2 = saved_p2;
+    memcpy(m->state.ple_conv_state, mtp->snaps.ple_conv[0], 9 * Q4_CD * sizeof(float));
+    memcpy(m->state.qsa_pending_k, mtp->snaps.qsa_pending_k[0], sizeof(m->state.qsa_pending_k));
+    memcpy(m->state.qsa_blk_pos3d, mtp->snaps.qsa_blk_pos3d[0], sizeof(m->state.qsa_blk_pos3d));
+    q4_gdn_mark_host_dirty(m);
+
+    m->self_spec_prefetch_armed = (n_draft > 0) ? 1 : 0;
+    return n_draft;
 }
 
 static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
@@ -1450,11 +1684,12 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     if (caller_K > mtp->snaps.n_snaps) caller_K = mtp->snaps.n_snaps;
     K = caller_K;
 
-    float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f;
-    mtp_eff_thresholds(m, mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2);
+    float eff_margin = 0.0f, eff_k2_m1 = 0.0f, eff_k2_m2 = 0.0f, eff_k3_m1 = 0.0f, eff_k3_m3 = 0.0f;
+    mtp_eff_thresholds_ex(m, mtp, &eff_margin, &eff_k2_m1, &eff_k2_m2, &eff_k3_m1, &eff_k3_m3);
 
     int32_t drafts[Q4_MTP_MAX_SNAPS];
     int used_sam = 0;
+    int used_self = 0;
     float *vl_use = verify_logits;
     float *vh_use = verify_H;
 
@@ -1478,6 +1713,30 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
         mtp->has_seed = 0;
         mtp->round_appended = 0;
         used_sam = 1;
+    } else if (mtp->sam_only) {
+        double tds0 = now_s();
+        int sk = q4_self_spec_draft_k(m, mtp, *cur_tok, caller_K > 2 ? 2 : caller_K, drafts, NULL, NULL);
+        mtp->draft_time_s += now_s() - tds0;
+        if (sk > 0) {
+            K = sk;
+            mtp->round_appended = 0;
+            used_self = 1;
+        } else {
+            double tv0 = now_s();
+            q4_forward_token_h(m, *cur_tok, verify_logits, verify_H, 0);
+            int32_t bonus_tok = q4_model_argmax(m, 0, verify_logits, NULL);
+            mtp->verify_time_s += now_s() - tv0;
+            if (mtp->sam.enabled) {
+                q4_sam_push(&mtp->sam, bonus_tok);
+                if (bonus_tok != Q4_TOK_EOS && bonus_tok != Q4_TOK_IM_END) {
+                    mtp->sam_pending = q4_sam_draft(&mtp->sam, mtp->sam_drafts, mtp->snaps.n_snaps);
+                }
+            }
+            mtp->skipped_rounds++;
+            out_toks[0] = bonus_tok;
+            *cur_tok = bonus_tok;
+            return 1;
+        }
     } else {
         if (mtp->has_seed && eff_margin > 0.0f && mtp->seed_margin < eff_margin) {
             double tv0 = now_s();
@@ -1523,6 +1782,9 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
         }
 
         int eff_K = K;
+        if (eff_K >= 3 && eff_k3_m1 > 0.0f && mtp->seed_margin < eff_k3_m1) {
+            eff_K = 2;
+        }
         if (eff_K >= 2 && eff_k2_m1 > 0.0f && mtp->seed_margin < eff_k2_m1) {
             eff_K = 1;
         }
@@ -1569,7 +1831,20 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
                 eff_K = 1;
                 break;
             }
+            if (n_draft == 2 && eff_k3_m3 > 0.0f && d_margin < eff_k3_m3) {
+                mtp->pos--;
+                int rel_end = mtp->pos - mtp->kv_base;
+                if (rel_end < 0) rel_end = 0;
+                if (mtp->kv_len < Q4_MTP_RING_CAP) mtp->kv_len = rel_end;
+                mtp->round_appended--;
+                eff_K = 2;
+                break;
+            }
             drafts[n_draft++] = d_tok;
+            if (n_draft == 2 && eff_K >= 3 && eff_k3_m3 > 0.0f && d_margin < eff_k3_m3) {
+                eff_K = 2;
+                break;
+            }
             memcpy(h_prev, h_next, sizeof(h_prev));
         }
         K = eff_K;
@@ -1615,9 +1890,14 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     if (mtp->sam.enabled) {
         if (used_sam) q4_sam_feedback(&mtp->sam, K, accepted);
         q4_sam_push_batch(&mtp->sam, out_toks, n_emitted);
-        if (mtp->sam.streak >= 1 && bonus_tok != Q4_TOK_EOS && bonus_tok != Q4_TOK_IM_END) {
+        if ((mtp->sam_only || mtp->sam.streak >= 1) && bonus_tok != Q4_TOK_EOS && bonus_tok != Q4_TOK_IM_END) {
             n_next_sam = q4_sam_draft(&mtp->sam, mtp->sam_drafts, mtp->snaps.n_snaps);
         }
+    }
+    if (used_self) {
+        mtp->self_rounds++;
+        mtp->self_drafts   += (uint64_t)K;
+        mtp->self_accepted += (uint64_t)accepted;
     }
 
     /* 5. Sync MTP cache & produce next round's seed_tok (or skip argmax scan on hot SAM streak!) */
@@ -1669,7 +1949,7 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     mtp->rounds++;
     mtp->total_drafts   += (uint64_t)K;
     mtp->total_accepted += (uint64_t)accepted;
-    mtp->ema_accept = 0.85f * mtp->ema_accept + 0.15f * ((float)accepted / (float)K);
+    if (!used_sam && !used_self) mtp_update_ema(mtp, K, accepted);
 
     *cur_tok = bonus_tok;
     return n_emitted;

@@ -1021,11 +1021,29 @@ static void n5_npu_shutdown(n5_npu_t *n) {
 
 static int n5_npu_init(n5_npu_t *n, const char *skel_dir) {
     memset(n, 0, sizeof(*n));
-    if (skel_dir && skel_dir[0]) {
+    {
         char eb[1024];
-        snprintf(eb, sizeof(eb), "%s;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp", skel_dir);
-        setenv("ADSP_LIBRARY_PATH", eb, 1);
-        setenv("DSP_LIBRARY_PATH", eb, 1);
+        if (skel_dir && skel_dir[0]) {
+            snprintf(eb, sizeof(eb), "%s;/data/local/tmp;/data/local/tmp/v15;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp", skel_dir);
+            setenv("ADSP_LIBRARY_PATH", eb, 1);
+            setenv("DSP_LIBRARY_PATH", eb, 1);
+        } else {
+            const char *cur_env = getenv("ADSP_LIBRARY_PATH");
+            if (cur_env && cur_env[0]) {
+                snprintf(eb, sizeof(eb), "%s;/data/local/tmp;/data/local/tmp/v15;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp", cur_env);
+            } else {
+                struct stat st_tmp, st_v15;
+                int ok_tmp = (stat("/data/local/tmp/libqwen4_skel.so", &st_tmp) == 0);
+                int ok_v15 = (stat("/data/local/tmp/v15/libqwen4_skel.so", &st_v15) == 0);
+                if (ok_v15 && (!ok_tmp || st_v15.st_mtime > st_tmp.st_mtime)) {
+                    snprintf(eb, sizeof(eb), "/data/local/tmp/v15;/data/local/tmp;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp");
+                } else {
+                    snprintf(eb, sizeof(eb), "/data/local/tmp;/data/local/tmp/v15;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp");
+                }
+            }
+            setenv("ADSP_LIBRARY_PATH", eb, 1);
+            setenv("DSP_LIBRARY_PATH", eb, 1);
+        }
     }
 #ifdef HEXA_JNI_LIB
     n->lib = dlopen("libcdsprpc.so", RTLD_NOW);
@@ -1418,6 +1436,8 @@ typedef struct {
     uint32_t  slot_fd_off[N5_MAX_CACHE_SLOTS];     /* byte offset inside ION chunk */
     uint8_t   slot_dirty[N5_MAX_CACHE_SLOTS];      /* 1 = CPU wrote to Tier-1 ION slot; flush to DDR before DSP! */
     uint8_t   pinned[N5_MAX_CACHE_SLOTS];
+    uint8_t   temp_spec[N5_MAX_CACHE_SLOTS];       /* 1 = temp draft-prefetched slot (victim-first after verify!) */
+    int       temp_spec_last;                      /* O(1) hint to most recent unpinned temp_spec T2 slot (-1=none) */
     int16_t   exp_to_slot[N5_TOTAL_EXPERTS];
     uint8_t   freq[N5_TOTAL_EXPERTS];
     uint32_t  last_use[N5_MAX_CACHE_SLOTS];
@@ -1438,6 +1458,7 @@ static int n5_ecache_init_ex(n5_ecache_t *ec, int cache_mb, uint32_t exp_stride,
     memset(ec, 0, sizeof(*ec));
     ec->exp_stride = exp_stride;
     ec->npu_ref    = npu_ptr;
+    ec->temp_spec_last = -1;
     int slots = (int)(((uint64_t)cache_mb * 1024ULL * 1024ULL) / (uint64_t)exp_stride);
     if (slots > N5_MAX_CACHE_SLOTS) slots = N5_MAX_CACHE_SLOTS;
     if (slots < 16) slots = 16;
@@ -1590,6 +1611,7 @@ static void n5_ecache_maybe_admit_swap_ion(n5_ecache_t *ec, int gexp,
         ec->slot_exp[victim] = gexp;
         ec->exp_to_slot[gexp] = (int16_t)victim;
         ec->last_use[victim] = ec->tick;
+        ec->temp_spec[victim] = 0;
         #undef N5_EC_SWAP_T1_ION
         return;
     }
@@ -1607,11 +1629,18 @@ static void n5_ecache_maybe_admit_swap_ion(n5_ecache_t *ec, int gexp,
     if (t2_n > 0) {
         int victim = -1;
         uint32_t oldest = 0xFFFFFFFFu;
-        int base = (int)(ec->tick % (uint32_t)t2_n);
-        for (int k = 0; k < 12; k++) {
-            int s = ec->n_t1 + ((base + k * 97) % t2_n);
-            if (ec->pinned[s]) continue;
-            if (ec->last_use[s] < oldest) { oldest = ec->last_use[s]; victim = s; }
+        if (ec->temp_spec_last >= ec->n_t1 && ec->temp_spec_last < ec->n_slots &&
+            !ec->pinned[ec->temp_spec_last] && ec->temp_spec[ec->temp_spec_last]) {
+            victim = ec->temp_spec_last;
+            ec->temp_spec_last = -1;
+        } else {
+            int base = (int)(ec->tick % (uint32_t)t2_n);
+            for (int k = 0; k < 12; k++) {
+                int s = ec->n_t1 + ((base + k * 97) % t2_n);
+                if (ec->pinned[s]) continue;
+                if (ec->temp_spec[s]) { victim = s; break; } /* reclaim temp spec-prefetch slot first! */
+                if (ec->last_use[s] < oldest) { oldest = ec->last_use[s]; victim = s; }
+            }
         }
         /* Tier-1 promotion: if gexp is very hot (>= 6) and beats a cold Tier-1 slot by +3,
          * O(1) ION-swap straight into Tier-1! Demote t1_e -> Tier-2 ONLY if t1_e beats Tier-2 victim! */
@@ -1655,7 +1684,7 @@ static void n5_ecache_maybe_admit_swap_ion(n5_ecache_t *ec, int gexp,
         }
         if (victim < 0) return;
         int old_e = ec->slot_exp[victim];
-        if (old_e >= 0 && ec->freq[gexp] < ec->freq[old_e]) return;
+        if (old_e >= 0 && !ec->temp_spec[victim] && ec->freq[gexp] < ec->freq[old_e]) return;
         if (old_e >= 0) ec->exp_to_slot[old_e] = -1;
         if (src_in_ion_range) {
             memcpy(ec->slot_ptrs[victim], *src_ptr_io, ec->exp_stride);
@@ -1667,6 +1696,7 @@ static void n5_ecache_maybe_admit_swap_ion(n5_ecache_t *ec, int gexp,
         ec->slot_exp[victim] = gexp;
         ec->exp_to_slot[gexp] = (int16_t)victim;
         ec->last_use[victim] = ec->tick;
+        ec->temp_spec[victim] = 0;
     } else if (ec->n_t1 > 0) {
         int victim = -1;
         uint32_t oldest = 0xFFFFFFFFu;
@@ -1698,6 +1728,63 @@ static void n5_ecache_maybe_admit_swap_ion(n5_ecache_t *ec, int gexp,
 
 static inline void n5_ecache_maybe_admit_swap(n5_ecache_t *ec, int gexp, uint8_t **src_ptr_io) {
     n5_ecache_maybe_admit_swap_ion(ec, gexp, src_ptr_io, NULL, NULL, NULL, NULL);
+}
+
+/* Temporary zero-pollution admission for draft-time UFS union prefetch:
+ * Accepts freq==1 experts into the coldest unpinned Tier-2 slot marked temp_spec=1 so they survive
+ * until n5_verify_batch consumes them and then become victim-first (0 long-term W-TinyLFU pollution!). */
+static int n5_ecache_admit_spec_temp_ion(n5_ecache_t *ec, int gexp,
+                                         uint8_t **src_ptr_io, uint32_t *src_va_io,
+                                         int *src_fd_io, uint32_t *src_off_io,
+                                         uint8_t *src_dirty_io) {
+    if (!ec || gexp < 0 || gexp >= N5_TOTAL_EXPERTS || !src_ptr_io || !*src_ptr_io) return -1;
+    int cur = ec->exp_to_slot[gexp];
+    if (cur >= 0) return cur;
+    int t2_cap = ec->n_slots - ec->n_t1;
+    if (ec->t1_used < ec->n_t1 || ec->t2_used < t2_cap || ec->freq[gexp] >= 2) {
+        n5_ecache_maybe_admit_swap_ion(ec, gexp, src_ptr_io, src_va_io, src_fd_io, src_off_io, src_dirty_io);
+        cur = ec->exp_to_slot[gexp];
+        if (cur >= 0) return cur;
+    }
+    if (t2_cap <= 0) return -1;
+    int victim = -1;
+    int best_is_temp = 0;
+    int best_freq = 1000000;
+    uint32_t best_lru = 0xFFFFFFFFu;
+    int base = (int)(ec->tick % (uint32_t)t2_cap);
+    for (int k = 0; k < 16; k++) {
+        int s = ec->n_t1 + ((base + k * 89) % t2_cap);
+        if (ec->pinned[s]) continue;
+        int e = ec->slot_exp[s];
+        int f = (e >= 0) ? (int)ec->freq[e] : 0;
+        int is_t = ec->temp_spec[s] ? 1 : 0;
+        if (!is_t && f >= 6) continue; /* never evict genuinely hot experts for a freq<2 prefetch */
+        if (victim < 0 || (is_t > best_is_temp) ||
+            (is_t == best_is_temp && (f < best_freq || (f == best_freq && ec->last_use[s] < best_lru)))) {
+            victim = s;
+            best_is_temp = is_t;
+            best_freq = f;
+            best_lru = ec->last_use[s];
+        }
+    }
+    if (victim < 0) return -1;
+    int old_e = ec->slot_exp[victim];
+    if (old_e >= 0) ec->exp_to_slot[old_e] = -1;
+    int src_is_ion = (src_va_io && *src_va_io != 0u && src_fd_io && src_off_io && src_dirty_io);
+    int src_in_ion_range = src_is_ion || n5_ecache_is_ion_ptr(ec, *src_ptr_io);
+    if (src_in_ion_range) {
+        memcpy(ec->slot_ptrs[victim], *src_ptr_io, ec->exp_stride);
+    } else {
+        uint8_t *old_buf = ec->slot_ptrs[victim];
+        ec->slot_ptrs[victim] = *src_ptr_io;
+        *src_ptr_io = old_buf;
+    }
+    ec->slot_exp[victim] = gexp;
+    ec->exp_to_slot[gexp] = (int16_t)victim;
+    ec->last_use[victim] = ec->tick;
+    ec->temp_spec[victim] = (ec->freq[gexp] < 2) ? 1 : 0;
+    if (ec->temp_spec[victim]) ec->temp_spec_last = victim;
+    return victim;
 }
 
 /* Dynamically shrink Tier-2 Host-RAM expert slots under Android onTrimMemory / /v1/trim pressure.
@@ -1746,6 +1833,7 @@ static int n5_ecache_shrink_t2_raw(n5_ecache_t *ec, int drop_slots) {
             ec->slot_exp[best]  = ec->slot_exp[last];
             ec->last_use[best]  = ec->last_use[last];
             ec->pinned[best]    = ec->pinned[last];
+            ec->temp_spec[best] = ec->temp_spec[last];
             int mv_exp = ec->slot_exp[best];
             if (mv_exp >= 0 && mv_exp < N5_TOTAL_EXPERTS) ec->exp_to_slot[mv_exp] = (int16_t)best;
         }
@@ -1753,6 +1841,7 @@ static int n5_ecache_shrink_t2_raw(n5_ecache_t *ec, int drop_slots) {
         ec->slot_exp[last]  = -1;
         ec->last_use[last]  = 0;
         ec->pinned[last]    = 0;
+        ec->temp_spec[last] = 0;
         ec->n_slots--;
         freed++;
     }
@@ -1768,9 +1857,11 @@ static int n5_ecache_shrink_t2_raw(n5_ecache_t *ec, int drop_slots) {
                 ec->slot_exp[w]  = ec->slot_exp[s];
                 ec->last_use[w]  = ec->last_use[s];
                 ec->pinned[w]    = ec->pinned[s];
+                ec->temp_spec[w] = ec->temp_spec[s];
                 ec->slot_exp[s]  = -1;
                 ec->last_use[s]  = 0;
                 ec->pinned[s]    = 0;
+                ec->temp_spec[s] = 0;
                 if (ec->slot_exp[w] >= 0 && ec->slot_exp[w] < N5_TOTAL_EXPERTS)
                     ec->exp_to_slot[ec->slot_exp[w]] = (int16_t)w;
             }
@@ -2399,6 +2490,7 @@ typedef struct {
     int        disable_lm_cs;
     int        no_npu_moe;
     int        disable_fused_gdp; /* Dalga 4: --no-fused-gdp / N5_NO_FUSED_GDP=1 kill switch */
+    int        disable_self_spec; /* Phase 2: N5_NO_SELF_SPEC=1 kill switch */
 
     n5_file_t  embed_file;
     n5_file_t  exp_file;
@@ -2415,10 +2507,15 @@ typedef struct {
     uint32_t   lm_head_va[4]; /* Shards staged on NPU (3 with CPU row-split, or 4) */
     int        lm_head_n_npu; /* 3 = Shards 0..2 NPU || Shard 3 CPU; 4 = all NPU */
     n5_chunk_t cold_la_chunk;   /* Dalga 4: 50-slot unified ION pool (10 cold + 40 la/pf_ring) */
-    n5_chunk_t gdp_state_chunk; /* Dalga 4: 30.19 MiB ION gdp_S + gdp_conv_state */
+    n5_chunk_t gdp_state_chunk; /* Dalga 4: 30.19 MiB ION Bank 0 gdp_S + gdp_conv_state */
+    n5_chunk_t gdp_alt_chunk;   /* Phase 2: 30.19 MiB ION Bank 1 (lazy, replaces malloc gdp_S_b0/conv_b0!) */
+    n5_chunk_t gdp_rep_chunk;   /* Phase 2: 11.25 MiB ION CDSP-local qkvg[32][5][18432] replay buffer */
     n5_chunk_t gdp_const_chunk; /* Dalga 4: 8.45 MiB ION per-layer GDP constants */
     uint32_t   gdp_S_va;
     uint32_t   gdp_conv_va;
+    uint32_t   gdp_alt_S_va;
+    uint32_t   gdp_alt_conv_va;
+    uint32_t   gdp_rep_qkvg_va;
 #endif
 
     n5_block_t blocks[N5_N_BLOCKS];
@@ -2429,12 +2526,18 @@ typedef struct {
     int        max_seq;
     int        max_kv_pages;
     int        pos;
-    float     *gdp_conv_state; /* [32][3][16896] FP32 (ION-backed when gdp_ion_ok==1!) */
-    float     *gdp_S;          /* [32][24][64][128] FP32 (ION-backed when gdp_ion_ok==1!) */
+    float     *gdp_conv_state; /* Bank 0: [32][3][16896] FP32 (ION-backed when gdp_ion_ok==1!) */
+    float     *gdp_S;          /* Bank 0: [32][24][64][128] FP32 (ION-backed when gdp_ion_ok==1!) */
+    float     *gdp_conv_alt;   /* Bank 1: [32][3][16896] FP32 (lazy, ION if gdp_ion_ok else malloc) */
+    float     *gdp_S_alt;      /* Bank 1: [32][24][64][128] FP32 (lazy, ION if gdp_ion_ok else malloc) */
     int        gdp_ion_ok;     /* 1 = gdp_S & gdp_conv_state live in FastRPC ION (NEVER free/swap!) */
+    int        gdp_alt_ok;     /* 1 = Bank 1 (+ CDSP replay chunk if ION) allocated */
+    int        gdp_cdsp_spec_ok; /* 1 = active libqwen4_skel.so verified Phase-2 Op 31 REPLAY_ONLY/EXPORT_QKVG */
     int        use_fused_gdp;  /* 1 = active Q4_OP_N5_GDP_BLOCK decode path */
     int        gdp_state_owner;    /* 0 = CPU up-to-date, 1 = CDSP L2 up-to-date (sync before CPU read!) */
-    uint32_t   gdp_cpu_dirty_mask; /* bit gi=1: CPU mutated layer gi state -> flush+CDSP L2 inval! */
+    uint32_t   gdp_active_bank_mask;     /* bit gi: 0 = Bank 0 live, 1 = Bank 1 live (O(1) rollback flip!) */
+    uint32_t   gdp_cpu_dirty_mask;       /* bit gi=1: CPU mutated Bank 0 layer gi -> flush+CDSP L2 inval! */
+    uint32_t   gdp_bank1_cpu_dirty_mask; /* bit gi=1: CPU mutated Bank 1 layer gi -> flush+CDSP L2 inval! */
     int        gdp_parity_chk; /* N5_PARITY_CHK=1: live CDSP vs CPU 32-layer GDP parity check */
     int        gdp_parity_done;
     n5_dsa_page_t *dsa_pages[N5_N_DSA][N5_MAX_KV_PAGES];
@@ -2502,7 +2605,132 @@ static inline void n5_admit_la_slot(n5_model_t *m, int gexp, int sidx) {
     }
 }
 
-/* Dalga 4: Fused CDSP GDP (Op 31) ION state coherency helpers (always safe no-ops when !gdp_ion_ok) */
+static inline int n5_admit_la_slot_spec_temp(n5_model_t *m, int gexp, int sidx) {
+    if (m->cold_la_ion) {
+        return n5_ecache_admit_spec_temp_ion(&m->ecache, gexp, &m->la_ptrs[sidx],
+                                            &m->la_va[sidx], &m->la_fd[sidx], &m->la_fd_off[sidx], &m->la_dirty[sidx]);
+    }
+    return n5_ecache_admit_spec_temp_ion(&m->ecache, gexp, &m->la_ptrs[sidx], NULL, NULL, NULL, NULL);
+}
+
+/* Phase 2 Dual-Bank GDP layer accessors (bank bit gi: 0=Bank 0, 1=Bank 1) */
+static inline float *n5_gdp_layer_s_host(const n5_model_t *m, int gi) {
+    size_t off = (size_t)gi * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM;
+    int b1 = (m->gdp_alt_ok && ((m->gdp_active_bank_mask >> (uint32_t)gi) & 1u) != 0u);
+    return (b1 ? m->gdp_S_alt : m->gdp_S) + off;
+}
+static inline float *n5_gdp_layer_conv_host(const n5_model_t *m, int gi) {
+    size_t off = (size_t)gi * 3u * N5_GDP_QKV_DIM;
+    int b1 = (m->gdp_alt_ok && ((m->gdp_active_bank_mask >> (uint32_t)gi) & 1u) != 0u);
+    return (b1 ? m->gdp_conv_alt : m->gdp_conv_state) + off;
+}
+static inline float *n5_gdp_layer_alt_s_host(const n5_model_t *m, int gi) {
+    size_t off = (size_t)gi * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM;
+    int live_b1 = (m->gdp_alt_ok && ((m->gdp_active_bank_mask >> (uint32_t)gi) & 1u) != 0u);
+    return (live_b1 ? m->gdp_S : m->gdp_S_alt) + off;
+}
+static inline float *n5_gdp_layer_alt_conv_host(const n5_model_t *m, int gi) {
+    size_t off = (size_t)gi * 3u * N5_GDP_QKV_DIM;
+    int live_b1 = (m->gdp_alt_ok && ((m->gdp_active_bank_mask >> (uint32_t)gi) & 1u) != 0u);
+    return (live_b1 ? m->gdp_conv_state : m->gdp_conv_alt) + off;
+}
+
+/* Lazily allocate Bank 1 (30.19 MiB) + CDSP replay chunk (11.25 MiB for K<=5) on first speculative round. */
+static int n5_gdp_ensure_alt_bank(n5_model_t *m) {
+    if (!m) return -1;
+    if (m->gdp_alt_ok) return 0;
+    size_t gdp_s_bytes = (size_t)N5_N_GDP * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM * sizeof(float);
+    size_t gdp_c_bytes = (size_t)N5_N_GDP * 3u * N5_GDP_QKV_DIM * sizeof(float);
+#ifdef N5_HAS_NPU
+    size_t st_sz       = gdp_s_bytes + gdp_c_bytes;
+    if (m->gdp_ion_ok && m->npu.enabled) {
+        size_t rep_sz = (size_t)N5_N_GDP * 5u * N5_GDP_QKVG_DIM * sizeof(float); /* 11.25 MiB (128B aligned) */
+        if (n5_npu_map_chunk(&m->npu, st_sz, &m->gdp_alt_chunk) == 0) {
+            if (m->npu.n_chunks > 0) m->npu.chunk_used[m->npu.n_chunks - 1] = m->gdp_alt_chunk.size;
+            memset(m->gdp_alt_chunk.host, 0, st_sz);
+            m->gdp_S_alt       = (float *)(m->gdp_alt_chunk.host);
+            m->gdp_conv_alt    = (float *)(m->gdp_alt_chunk.host + gdp_s_bytes);
+            m->gdp_alt_S_va    = m->gdp_alt_chunk.dsp_va;
+            m->gdp_alt_conv_va = m->gdp_alt_chunk.dsp_va + (uint32_t)gdp_s_bytes;
+            if (n5_npu_map_chunk(&m->npu, rep_sz, &m->gdp_rep_chunk) == 0) {
+                if (m->npu.n_chunks > 0) m->npu.chunk_used[m->npu.n_chunks - 1] = m->gdp_rep_chunk.size;
+                m->gdp_rep_qkvg_va = m->gdp_rep_chunk.dsp_va;
+            }
+            q4_npu_cmd_t fcmd; memset(&fcmd, 0, sizeof(fcmd));
+            fcmd.hdr.op = Q4_OP_NOP;
+            struct q4_dq_buffer fb[2];
+            uint32_t nfb = 1u;
+            fb[0] = (struct q4_dq_buffer){ (uint32_t)m->gdp_alt_chunk.fd, (uint32_t)m->gdp_alt_chunk.size, 0u,
+                                           Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+            if (m->gdp_rep_qkvg_va) {
+                memset(m->gdp_rep_chunk.host, 0, (size_t)N5_GDP_QKVG_DIM * sizeof(float));
+                fb[1] = (struct q4_dq_buffer){ (uint32_t)m->gdp_rep_chunk.fd, (uint32_t)m->gdp_rep_chunk.size, 0u,
+                                               Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+                nfb = 2u;
+            }
+            (void)n5_npu_dq_call(&m->npu, &fcmd, fb, nfb);
+
+            /* Probe Phase-2 Op 31 REPLAY_ONLY support on loaded libqwen4_skel.so (detects stale skel cleanly!) */
+            m->gdp_cdsp_spec_ok = 0;
+            const n5_block_t *b0 = NULL;
+            for (int bi = 0; bi < N5_N_BLOCKS; bi++) {
+                if (m->blocks[bi].mkind == 'M' && m->blocks[bi].gdp_conv_va) { b0 = &m->blocks[bi]; break; }
+            }
+            if (b0 && m->gdp_rep_qkvg_va) {
+                uint32_t db_probe_sz = 384u; /* 1 * 96 * sizeof(float), 128B aligned */
+                memset(m->npu.io_buf + Q4_NPU_IO_X_OFF, 0, db_probe_sz);
+                q4_npu_cmd_t pcmd; memset(&pcmd, 0, sizeof(pcmd));
+                pcmd.n5_gdp.op          = Q4_OP_N5_GDP_BLOCK;
+                pcmd.n5_gdp.seq         = ++m->npu.seq;
+                pcmd.n5_gdp.batch       = 1u;
+                pcmd.n5_gdp.flags       = Q4_N5_GDP_F_REPLAY_ONLY | Q4_N5_GDP_F_FLUSH_STATE;
+                pcmd.n5_gdp.db_off      = Q4_NPU_IO_X_OFF;
+                pcmd.n5_gdp.qkvg_va     = 0u; /* Stale pre-Phase-2 Op 31 rejects qkvg_va==0; Phase-2 REPLAY_ONLY succeeds! */
+                pcmd.n5_gdp.wo_va       = 0u;
+                pcmd.n5_gdp.gdp_s_va    = m->gdp_alt_S_va;
+                pcmd.n5_gdp.conv_s_va   = m->gdp_alt_conv_va;
+                pcmd.n5_gdp.conv_w_va   = b0->gdp_conv_va;
+                pcmd.n5_gdp.alog_va     = b0->gdp_alog_va;
+                pcmd.n5_gdp.dtbias_va   = b0->gdp_dtbias_va;
+                pcmd.n5_gdp.norm_w_va   = b0->gdp_onorm_va;
+                pcmd.n5_gdp.rep_qkvg_va = m->gdp_rep_qkvg_va;
+                struct q4_dq_buffer ptx = { (uint32_t)m->npu.io_fd, db_probe_sz, Q4_NPU_IO_X_OFF,
+                                            Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+                int prc = n5_npu_dq_call(&m->npu, &pcmd, &ptx, 1);
+                memset(m->gdp_S_alt,    0, gdp_s_bytes / (size_t)N5_N_GDP);
+                memset(m->gdp_conv_alt, 0, gdp_c_bytes / (size_t)N5_N_GDP);
+                memset(&fcmd, 0, sizeof(fcmd));
+                fcmd.hdr.op = Q4_OP_NOP;
+                (void)n5_npu_dq_call(&m->npu, &fcmd, fb, 1u);
+                if (prc == 0) {
+                    m->gdp_cdsp_spec_ok = 1;
+                } else {
+                    m->gdp_rep_qkvg_va = 0u;
+                    fprintf(stderr, "[N5-GDP] WARN: Loaded libqwen4_skel.so lacks Phase-2 Op 31 REPLAY_ONLY (rc=%d); "
+                                    "routing spec draft/verify to bit-exact Host-CPU Dual-Bank GDP!\n", prc);
+                }
+            } else {
+                m->gdp_rep_qkvg_va = 0u;
+            }
+            m->gdp_alt_ok = 1;
+            m->gdp_bank1_cpu_dirty_mask = 0u;
+            return 0;
+        }
+        return -2;
+    }
+#endif
+    m->gdp_S_alt    = (float *)calloc(1, gdp_s_bytes);
+    m->gdp_conv_alt = (float *)calloc(1, gdp_c_bytes);
+    if (!m->gdp_S_alt || !m->gdp_conv_alt) {
+        free(m->gdp_S_alt); free(m->gdp_conv_alt);
+        m->gdp_S_alt = NULL; m->gdp_conv_alt = NULL;
+        return -3;
+    }
+    m->gdp_alt_ok = 1;
+    return 0;
+}
+
+/* Dalga 4 + Phase 2: Fused CDSP GDP (Op 31) Dual-Bank ION state coherency helpers (safe no-ops when !gdp_ion_ok) */
 static void n5_gdp_sync_to_cpu(n5_model_t *m) {
 #ifdef N5_HAS_NPU
     if (!m || !m->gdp_ion_ok || m->gdp_state_owner == 0 || !m->npu.enabled) return;
@@ -2515,62 +2743,116 @@ static void n5_gdp_sync_to_cpu(n5_model_t *m) {
     cmd.n5_gdp.state_fd_off = 0u;
     cmd.n5_gdp.state_fd_sz  = (uint32_t)m->gdp_state_chunk.size;
     (void)n5_npu_dq_call(&m->npu, &cmd, NULL, 0);
+    if (m->gdp_alt_ok && m->gdp_active_bank_mask != 0u && m->gdp_alt_chunk.dsp_va) {
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.n5_gdp.op           = Q4_OP_N5_GDP_BLOCK;
+        cmd.n5_gdp.batch        = 0u;
+        cmd.n5_gdp.flags        = Q4_N5_GDP_F_SYNC_ONLY;
+        cmd.n5_gdp.gdp_s_va     = m->gdp_alt_chunk.dsp_va;
+        cmd.n5_gdp.state_fd     = (uint32_t)m->gdp_alt_chunk.fd;
+        cmd.n5_gdp.state_fd_off = 0u;
+        cmd.n5_gdp.state_fd_sz  = (uint32_t)m->gdp_alt_chunk.size;
+        (void)n5_npu_dq_call(&m->npu, &cmd, NULL, 0);
+    }
     m->gdp_state_owner = 0;
 #else
     (void)m;
 #endif
 }
 
+static const float *n5_gdp_sync_rep_to_cpu(n5_model_t *m) {
+#ifdef N5_HAS_NPU
+    if (!m || !m->gdp_ion_ok || !m->gdp_rep_chunk.host || !m->gdp_rep_chunk.dsp_va || !m->npu.enabled)
+        return NULL;
+    q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.n5_gdp.op           = Q4_OP_N5_GDP_BLOCK;
+    cmd.n5_gdp.batch        = 0u;
+    cmd.n5_gdp.flags        = Q4_N5_GDP_F_SYNC_ONLY;
+    cmd.n5_gdp.gdp_s_va     = m->gdp_rep_chunk.dsp_va;
+    cmd.n5_gdp.state_fd     = (uint32_t)m->gdp_rep_chunk.fd;
+    cmd.n5_gdp.state_fd_off = 0u;
+    cmd.n5_gdp.state_fd_sz  = (uint32_t)m->gdp_rep_chunk.size;
+    (void)n5_npu_dq_call(&m->npu, &cmd, NULL, 0);
+    return (const float *)m->gdp_rep_chunk.host;
+#else
+    (void)m;
+    return NULL;
+#endif
+}
+
 static inline void n5_gdp_mark_cpu_dirty(n5_model_t *m) {
     if (!m) return;
     m->gdp_state_owner = 0;
-    if (m->gdp_ion_ok) m->gdp_cpu_dirty_mask = 0xFFFFFFFFu;
+    if (m->gdp_ion_ok) {
+        m->gdp_cpu_dirty_mask       = 0xFFFFFFFFu;
+        m->gdp_bank1_cpu_dirty_mask = 0xFFFFFFFFu;
+    }
 }
 
 #ifdef N5_HAS_NPU
-static int n5_npu_gdp_start(n5_model_t *m, const n5_block_t *b, const float *x_att,
-                            const float *gdp_db, int flush_state_back) {
+/* Generalized Fused CDSP GDP Op 31 launcher (B=1..8, dual-bank aware, supports SNAP_B0 / STATE_OUT_ALT / EXPORT_QKVG!) */
+static int n5_npu_gdp_batch_start(n5_model_t *m, const n5_block_t *b, int B,
+                                  const float *x_att, const float *gdp_db,
+                                  uint32_t extra_flags, int use_alt_as_in, uint32_t rep_va) {
     n5_npu_t *n = &m->npu;
     if (!n->enabled || !m->gdp_ion_ok || !b->gdp_qkvg.tile32_va || !b->gdp_wo.tile32_va || !b->gdp_conv_va)
         return -1;
+    if (B < 1 || B > 8) return -2;
     int gi = b->gdp_idx;
     if (gi < 0 || gi >= N5_N_GDP) return -2;
 
     uint32_t x_off    = Q4_NPU_IO_X_OFF;
-    uint32_t x_sz     = (uint32_t)(N5_DIM * sizeof(float)); /* 12,288 B (128B-aligned) */
-    uint32_t db_off   = x_off + x_sz;                       /* 12,288 B */
-    uint32_t db_sz    = (uint32_t)(96u * sizeof(float));    /* 384 B */
-    uint32_t in_flush = (x_sz + db_sz + 127u) & ~127u;      /* 12,800 B */
+    uint32_t x_sz     = (uint32_t)((size_t)B * N5_DIM * sizeof(float));
+    uint32_t db_off   = x_off + x_sz;
+    uint32_t db_sz    = (uint32_t)((size_t)B * 96u * sizeof(float));
+    uint32_t in_flush = (x_sz + db_sz + 127u) & ~127u;
+    if (x_off + in_flush > Q4_NPU_IO_Y_OFF) return -3;
     memcpy(n->io_buf + x_off,  x_att,  x_sz);
     memcpy(n->io_buf + db_off, gdp_db, db_sz);
 
     uint32_t s_lsz = (uint32_t)((size_t)N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM * sizeof(float));
     uint32_t c_lsz = (uint32_t)(3u * N5_GDP_QKV_DIM * sizeof(float));
     uint32_t lbit  = 1u << (uint32_t)gi;
-    int layer_dirty = (m->gdp_cpu_dirty_mask & lbit) != 0u;
+    int live_b1 = (m->gdp_alt_ok && ((m->gdp_active_bank_mask >> (uint32_t)gi) & 1u) != 0u);
+    int in_b1   = use_alt_as_in ? (1 - live_b1) : live_b1;
+    int alt_b1  = 1 - in_b1;
+
+    uint32_t in_s_va  = (in_b1 ? m->gdp_alt_S_va    : m->gdp_S_va)    + (uint32_t)gi * s_lsz;
+    uint32_t in_c_va  = (in_b1 ? m->gdp_alt_conv_va : m->gdp_conv_va) + (uint32_t)gi * c_lsz;
+    int      in_fd    = in_b1  ? m->gdp_alt_chunk.fd : m->gdp_state_chunk.fd;
+    size_t   in_fsz   = in_b1  ? m->gdp_alt_chunk.size : m->gdp_state_chunk.size;
+    uint32_t *dirty_p = in_b1  ? &m->gdp_bank1_cpu_dirty_mask : &m->gdp_cpu_dirty_mask;
+    int layer_dirty   = ((*dirty_p) & lbit) != 0u;
+
+    int need_alt = (extra_flags & (Q4_N5_GDP_F_SNAP_B0 | Q4_N5_GDP_F_STATE_OUT_ALT)) != 0u;
+    if (need_alt && !m->gdp_alt_ok) return -4;
+    uint32_t alt_s_va = need_alt ? ((alt_b1 ? m->gdp_alt_S_va    : m->gdp_S_va)    + (uint32_t)gi * s_lsz) : 0u;
+    uint32_t alt_c_va = need_alt ? ((alt_b1 ? m->gdp_alt_conv_va : m->gdp_conv_va) + (uint32_t)gi * c_lsz) : 0u;
 
     q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
-    cmd.n5_gdp.op          = Q4_OP_N5_GDP_BLOCK;
-    cmd.n5_gdp.seq         = ++n->seq;
-    cmd.n5_gdp.batch       = 1u;
-    cmd.n5_gdp.flags       = (flush_state_back ? Q4_N5_GDP_F_FLUSH_STATE : 0u) |
-                             (layer_dirty ? Q4_N5_GDP_F_INVAL_STATE : 0u);
-    cmd.n5_gdp.x_off       = x_off;
-    cmd.n5_gdp.db_off      = db_off;
-    cmd.n5_gdp.y_off       = Q4_NPU_IO_Y_OFF;
-    cmd.n5_gdp.scratch_off = 0u;
-    cmd.n5_gdp.qkvg_va     = b->gdp_qkvg.tile32_va;
-    cmd.n5_gdp.wo_va       = b->gdp_wo.tile32_va;
-    cmd.n5_gdp.gdp_s_va    = m->gdp_S_va + (uint32_t)gi * s_lsz;
-    cmd.n5_gdp.conv_s_va   = m->gdp_conv_va + (uint32_t)gi * c_lsz;
-    cmd.n5_gdp.conv_w_va   = b->gdp_conv_va;
-    cmd.n5_gdp.alog_va     = b->gdp_alog_va;
-    cmd.n5_gdp.dtbias_va   = b->gdp_dtbias_va;
-    cmd.n5_gdp.norm_w_va   = b->gdp_onorm_va;
-    if (flush_state_back) {
-        cmd.n5_gdp.state_fd     = (uint32_t)m->gdp_state_chunk.fd;
+    cmd.n5_gdp.op           = Q4_OP_N5_GDP_BLOCK;
+    cmd.n5_gdp.seq          = ++n->seq;
+    cmd.n5_gdp.batch        = (uint32_t)B;
+    cmd.n5_gdp.flags        = extra_flags | (layer_dirty ? Q4_N5_GDP_F_INVAL_STATE : 0u);
+    cmd.n5_gdp.x_off        = x_off;
+    cmd.n5_gdp.db_off       = db_off;
+    cmd.n5_gdp.y_off        = Q4_NPU_IO_Y_OFF;
+    cmd.n5_gdp.scratch_off  = 0u;
+    cmd.n5_gdp.qkvg_va      = b->gdp_qkvg.tile32_va;
+    cmd.n5_gdp.wo_va        = b->gdp_wo.tile32_va;
+    cmd.n5_gdp.gdp_s_va     = in_s_va;
+    cmd.n5_gdp.conv_s_va    = in_c_va;
+    cmd.n5_gdp.conv_w_va    = b->gdp_conv_va;
+    cmd.n5_gdp.alog_va      = b->gdp_alog_va;
+    cmd.n5_gdp.dtbias_va    = b->gdp_dtbias_va;
+    cmd.n5_gdp.norm_w_va    = b->gdp_onorm_va;
+    cmd.n5_gdp.snap_s_va    = alt_s_va;
+    cmd.n5_gdp.snap_conv_va = alt_c_va;
+    cmd.n5_gdp.rep_qkvg_va  = rep_va;
+    if (extra_flags & Q4_N5_GDP_F_FLUSH_STATE) {
+        cmd.n5_gdp.state_fd     = (uint32_t)in_fd;
         cmd.n5_gdp.state_fd_off = 0u;
-        cmd.n5_gdp.state_fd_sz  = (uint32_t)m->gdp_state_chunk.size;
+        cmd.n5_gdp.state_fd_sz  = (uint32_t)in_fsz;
     }
 
     struct q4_dq_buffer txb[3];
@@ -2581,11 +2863,11 @@ static int n5_npu_gdp_start(n5_model_t *m, const n5_block_t *b, const float *x_a
     txb[0].flags  = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
     uint32_t n_txb = 1u;
     if (layer_dirty) {
-        txb[1].fd     = (uint32_t)m->gdp_state_chunk.fd;
+        txb[1].fd     = (uint32_t)in_fd;
         txb[1].size   = s_lsz;
         txb[1].offset = (uint32_t)gi * s_lsz;
         txb[1].flags  = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
-        txb[2].fd     = (uint32_t)m->gdp_state_chunk.fd;
+        txb[2].fd     = (uint32_t)in_fd;
         txb[2].size   = c_lsz;
         txb[2].offset = (uint32_t)N5_N_GDP * s_lsz + (uint32_t)gi * c_lsz;
         txb[2].flags  = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
@@ -2594,10 +2876,62 @@ static int n5_npu_gdp_start(n5_model_t *m, const n5_block_t *b, const float *x_a
     int wrc = n->dq_write(n->dq, Q4_DQ_PKT_MESSAGE | Q4_DQ_PKT_BUFFERS, n_txb, txb,
                           sizeof(cmd), (const uint8_t *)&cmd, Q4_DQ_TIMEOUT_NONE);
     if (wrc == 0) {
-        if (layer_dirty) m->gdp_cpu_dirty_mask &= ~lbit;
-        m->gdp_state_owner = flush_state_back ? 0 : 1;
+        if (layer_dirty) *dirty_p &= ~lbit;
+        if (extra_flags & Q4_N5_GDP_F_STATE_OUT_ALT) {
+            uint32_t *alt_dp = alt_b1 ? &m->gdp_bank1_cpu_dirty_mask : &m->gdp_cpu_dirty_mask;
+            *alt_dp &= ~lbit; /* CDSP just overwrote alt bank cleanly */
+        }
+        if (!(extra_flags & Q4_N5_GDP_F_STATE_OUT_ALT) && !use_alt_as_in) {
+            m->gdp_state_owner = (extra_flags & Q4_N5_GDP_F_FLUSH_STATE) ? 0 : 1;
+        }
+        if (extra_flags & Q4_N5_GDP_F_SNAP_B0) {
+            uint32_t *alt_dp = alt_b1 ? &m->gdp_bank1_cpu_dirty_mask : &m->gdp_cpu_dirty_mask;
+            *alt_dp &= ~lbit;
+        }
     }
     return wrc;
+}
+
+static inline int n5_npu_gdp_start(n5_model_t *m, const n5_block_t *b, const float *x_att,
+                                   const float *gdp_db, int flush_state_back) {
+    return n5_npu_gdp_batch_start(m, b, 1, x_att, gdp_db,
+                                  flush_state_back ? Q4_N5_GDP_F_FLUSH_STATE : 0u, 0, 0u);
+}
+
+/* CDSP-local partial rollback replay (0 CPU sync, skips qkvg/wo GEMMs!) */
+static int n5_npu_gdp_replay(n5_model_t *m, const n5_block_t *b, int n_acc,
+                             const float *rep_db, uint32_t rep_va) {
+    n5_npu_t *n = &m->npu;
+    if (!n->enabled || !m->gdp_ion_ok || !m->gdp_alt_ok || !rep_va || n_acc < 1 || n_acc > 8) return -1;
+    int gi = b->gdp_idx;
+    if (gi < 0 || gi >= N5_N_GDP) return -2;
+    uint32_t db_sz    = (uint32_t)((size_t)n_acc * 96u * sizeof(float));
+    uint32_t in_flush = (db_sz + 127u) & ~127u;
+    memcpy(n->io_buf + Q4_NPU_IO_X_OFF, rep_db, db_sz);
+
+    uint32_t s_lsz = (uint32_t)((size_t)N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM * sizeof(float));
+    uint32_t c_lsz = (uint32_t)(3u * N5_GDP_QKV_DIM * sizeof(float));
+    int live_b1 = ((m->gdp_active_bank_mask >> (uint32_t)gi) & 1u) != 0u;
+
+    q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.n5_gdp.op          = Q4_OP_N5_GDP_BLOCK;
+    cmd.n5_gdp.seq         = ++n->seq;
+    cmd.n5_gdp.batch       = (uint32_t)n_acc;
+    cmd.n5_gdp.flags       = Q4_N5_GDP_F_REPLAY_ONLY;
+    cmd.n5_gdp.db_off      = Q4_NPU_IO_X_OFF;
+    cmd.n5_gdp.gdp_s_va    = (live_b1 ? m->gdp_alt_S_va    : m->gdp_S_va)    + (uint32_t)gi * s_lsz;
+    cmd.n5_gdp.conv_s_va   = (live_b1 ? m->gdp_alt_conv_va : m->gdp_conv_va) + (uint32_t)gi * c_lsz;
+    cmd.n5_gdp.conv_w_va   = b->gdp_conv_va;
+    cmd.n5_gdp.alog_va     = b->gdp_alog_va;
+    cmd.n5_gdp.dtbias_va   = b->gdp_dtbias_va;
+    cmd.n5_gdp.norm_w_va   = b->gdp_onorm_va;
+    cmd.n5_gdp.rep_qkvg_va = rep_va;
+
+    struct q4_dq_buffer txb = { (uint32_t)n->io_fd, in_flush, Q4_NPU_IO_X_OFF,
+                                Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+    int rc = n5_npu_dq_call(n, &cmd, &txb, 1);
+    if (rc == 0) m->gdp_state_owner = 1;
+    return rc;
 }
 
 static int n5_npu_gdp_poll(n5_npu_t *n, float *mix_out) {
@@ -2608,12 +2942,16 @@ static int n5_npu_gdp_poll(n5_npu_t *n, float *mix_out) {
     return 1;
 }
 
-static int n5_npu_gdp_finish(n5_npu_t *n, float *mix_out) {
+static int n5_npu_gdp_finish_batch(n5_npu_t *n, int B, float *mix_out) {
     q4_npu_resp_t resp;
     if (n5_npu_dq_read_fast(n, &resp) != 0) return -1;
     if (resp.status != 0) return resp.status;
-    if (mix_out) memcpy(mix_out, n->io_buf + Q4_NPU_IO_Y_OFF, N5_DIM * sizeof(float));
+    if (mix_out) memcpy(mix_out, n->io_buf + Q4_NPU_IO_Y_OFF, (size_t)B * N5_DIM * sizeof(float));
     return 0;
+}
+
+static inline int n5_npu_gdp_finish(n5_npu_t *n, float *mix_out) {
+    return n5_npu_gdp_finish_batch(n, 1, mix_out);
 }
 #endif
 
@@ -3077,6 +3415,7 @@ static void n5_state_reset(n5_model_t *m) {
     m->kv_gen_id = n5_new_kv_gen_id(m->kv_gen_id);
     m->kv_synced_pos = 0;
     m->kv_synced_path[0] = 0;
+    m->gdp_active_bank_mask = 0u;
     if (m->gdp_conv_state) memset(m->gdp_conv_state, 0, (size_t)N5_N_GDP * 3u * N5_GDP_QKV_DIM * sizeof(float));
     if (m->gdp_S) memset(m->gdp_S, 0, (size_t)N5_N_GDP * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM * sizeof(float));
     n5_gdp_mark_cpu_dirty(m);
@@ -3195,8 +3534,12 @@ static int n5_state_save_ex(n5_model_t *m, const char *path, const int32_t *sam_
         (uint32_t)(m->kv_gen_id & 0xFFFFFFFFu), (uint32_t)(m->kv_gen_id >> 32)
     };
     fwrite(hdr, 4, use_v3 ? 10 : 8, f);
-    fwrite(m->gdp_S, sizeof(float), (size_t)N5_N_GDP * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM, f);
-    fwrite(m->gdp_conv_state, sizeof(float), (size_t)N5_N_GDP * 3u * N5_GDP_QKV_DIM, f);
+    for (int g = 0; g < N5_N_GDP; g++) {
+        fwrite(n5_gdp_layer_s_host(m, g), sizeof(float), (size_t)N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM, f);
+    }
+    for (int g = 0; g < N5_N_GDP; g++) {
+        fwrite(n5_gdp_layer_conv_host(m, g), sizeof(float), (size_t)3u * N5_GDP_QKV_DIM, f);
+    }
     if (!use_v3 && m->pos > 0) {
         int n_pages = (m->pos + N5K_KV_PAGE_TOKS - 1) >> N5K_KV_PAGE_SHIFT;
         for (int d = 0; d < N5_N_DSA; d++) {
@@ -3249,6 +3592,7 @@ static int n5_state_load_ex(n5_model_t *m, const char *path, int32_t *sam_out, i
     int sam_len = (int)hdr[4];
     size_t s_cnt = (size_t)N5_N_GDP * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM;
     size_t c_cnt = (size_t)N5_N_GDP * 3u * N5_GDP_QKV_DIM;
+    m->gdp_active_bank_mask = 0u;
     if (fread(m->gdp_S, sizeof(float), s_cnt, f) != s_cnt ||
         fread(m->gdp_conv_state, sizeof(float), c_cnt, f) != c_cnt) {
         n5_state_reset(m);
@@ -3459,6 +3803,7 @@ static void n5_model_free(n5_model_t *m) {
     free(m->logits);
     if (!m->gdp_ion_ok) {
         free(m->gdp_S); free(m->gdp_conv_state);
+        free(m->gdp_S_alt); free(m->gdp_conv_alt);
     }
     free(m->dents);
     free(m->sparse_dents);
@@ -3537,16 +3882,20 @@ static int n5_lm_cs_load(n5_lm_cs_t *cs, const char *path) {
 static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_override,
                          int nthreads, int cache_mb, int max_seq, int use_npu, const char *skel_dir) {
     n5_init_lut5();
-    int keep_no_sp  = m->disable_sparse_w2;
-    int keep_no_cs  = m->disable_lm_cs;
-    int keep_no_gdp = m->disable_fused_gdp;
+    int keep_no_sp   = m->disable_sparse_w2;
+    int keep_no_cs   = m->disable_lm_cs;
+    int keep_no_gdp  = m->disable_fused_gdp;
+    int keep_no_self = m->disable_self_spec;
     memset(m, 0, sizeof(*m));
     m->disable_sparse_w2 = keep_no_sp;
     m->disable_lm_cs     = keep_no_cs;
     m->disable_fused_gdp = keep_no_gdp;
+    m->disable_self_spec = keep_no_self;
     {
         const char *env_nogdp = getenv("N5_NO_FUSED_GDP");
         if (env_nogdp && atoi(env_nogdp) != 0) m->disable_fused_gdp = 1;
+        const char *env_noself = getenv("N5_NO_SELF_SPEC");
+        if (env_noself && atoi(env_noself) != 0) m->disable_self_spec = 1;
         const char *env_pchk = getenv("N5_PARITY_CHK");
         if (env_pchk && atoi(env_pchk) != 0) m->gdp_parity_chk = 1;
         const char *env_nomoe = getenv("N5_NO_NPU_MOE");
@@ -4019,11 +4368,11 @@ static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_overrid
         }
     }
 
-    /* Self-calibrating MagicOS LMK safety guard (+48 MiB lazy n5_spec_bufs + 8 MiB 4-thr O_DIRECT bounce) */
+    /* Self-calibrating MagicOS LMK safety guard (+56 MiB lazy B=6 Dual-Bank n5_spec_bufs + 8 MiB O_DIRECT bounce) */
     int avail_mb = n5_mem_available_mb();
     int eff_cache_mb = cache_mb;
     if (avail_mb > 0) {
-        int safe_max = avail_mb - (1100 + 56);
+        int safe_max = avail_mb - (1100 + 64);
         if (safe_max < 512) safe_max = 512;
         if (eff_cache_mb <= 0 || eff_cache_mb > safe_max) {
             fprintf(stderr, "[N5] MemAvailable=%d MiB -> elastic expert cache capped to %d MiB (asked %d)\n",
@@ -4244,8 +4593,8 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
                 float *c_ref = (float *)malloc(c_cnt * sizeof(float));
                 float  mix_ref[N5_DIM];
                 if (s_ref && c_ref) {
-                    memcpy(s_ref, m->gdp_S + (size_t)gi * s_cnt, s_cnt * sizeof(float));
-                    memcpy(c_ref, m->gdp_conv_state + (size_t)gi * c_cnt, c_cnt * sizeof(float));
+                    memcpy(s_ref, n5_gdp_layer_s_host(m, gi), s_cnt * sizeof(float));
+                    memcpy(c_ref, n5_gdp_layer_conv_host(m, gi), c_cnt * sizeof(float));
                 }
                 if (n5_npu_gdp_start(m, b, sc->x_att, sc->gdp_db, 1) == 0 &&
                     n5_npu_gdp_finish(&m->npu, sc->mix_out) == 0) {
@@ -4266,8 +4615,8 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
                             dot_o += a * r; na_o += a * a; nb_o += r * r;
                         }
                         double cos_o = (na_o > 0.0 && nb_o > 0.0) ? (dot_o / sqrt(na_o * nb_o)) : 1.0;
-                        const float *s_dsp = m->gdp_S + (size_t)gi * s_cnt;
-                        const float *c_dsp = m->gdp_conv_state + (size_t)gi * c_cnt;
+                        const float *s_dsp = n5_gdp_layer_s_host(m, gi);
+                        const float *c_dsp = n5_gdp_layer_conv_host(m, gi);
                         double me_s = 0.0, dot_s = 0.0, na_s = 0.0, nb_s = 0.0, me_c = 0.0;
                         for (size_t i = 0; i < s_cnt; i++) {
                             double a = s_dsp[i], r = s_ref[i], e = fabs(a - r);
@@ -4558,8 +4907,8 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
                 int gi = b->gdp_idx;
                 n5_gdp_batch_job_t gj = {
                     sc->qkvg, sc->gdp_db, b->gdp_conv, b->gdp_alog, b->gdp_dtbias, b->gdp_onorm,
-                    m->gdp_conv_state + (size_t)gi * 3u * N5_GDP_QKV_DIM,
-                    m->gdp_S + (size_t)gi * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM,
+                    n5_gdp_layer_conv_host(m, gi),
+                    n5_gdp_layer_s_host(m, gi),
                     sc->gdp_y, NULL, NULL, 1, 0
                 };
                 n5_pool_run(&m->pool, n5_gdp_fused_worker, &gj);
@@ -5291,8 +5640,8 @@ static int n5_prefill_layer_outer_vis(n5_model_t *m, const int32_t *toks, int n_
                     int gi = b->gdp_idx;
                     n5_gdp_batch_job_t gj = {
                         B_qkvg, B_db, b->gdp_conv, b->gdp_alog, b->gdp_dtbias, b->gdp_onorm,
-                        m->gdp_conv_state + (size_t)gi * 3u * N5_GDP_QKV_DIM,
-                        m->gdp_S + (size_t)gi * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM,
+                        n5_gdp_layer_conv_host(m, gi),
+                        n5_gdp_layer_s_host(m, gi),
                         B_mid, NULL, NULL, B, 0
                     };
                     n5_pool_run(&m->pool, n5_gdp_fused_worker, &gj);
@@ -5962,8 +6311,8 @@ static int n5_prefill_batch_vis(n5_model_t *m, const int32_t *toks, int n_toks,
                 int gi = b->gdp_idx;
                 n5_gdp_batch_job_t gj = {
                     B_qkvg, B_db, b->gdp_conv, b->gdp_alog, b->gdp_dtbias, b->gdp_onorm,
-                    m->gdp_conv_state + (size_t)gi * 3u * N5_GDP_QKV_DIM,
-                    m->gdp_S + (size_t)gi * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM,
+                    n5_gdp_layer_conv_host(m, gi),
+                    n5_gdp_layer_s_host(m, gi),
                     B_mid, NULL, NULL, B, 0
                 };
                 n5_pool_run(&m->pool, n5_gdp_fused_worker, &gj);
@@ -7211,8 +7560,226 @@ static int n5_run_self_test(void) {
         free(w12); free(qn_w); free(qn_b); free(X12); free(Q12); free(Y_b); free(Y_r); free(xb12);
     }
 
+    /* Test 13: Phase 2 Dual-Bank GDP accessors + temp_spec victim-first admission + draft dist Leviathan sampling */
+    int ok13 = 0;
+    {
+        n5_model_t *dm = (n5_model_t *)calloc(1, sizeof(n5_model_t));
+        int inv = 1;
+        if (dm) {
+            dm->rng = 0x123456789ABCDEFULL;
+            dm->gdp_S          = (float *)calloc(1, (size_t)N5_N_GDP * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM * sizeof(float));
+            dm->gdp_conv_state = (float *)calloc(1, (size_t)N5_N_GDP * 3u * N5_GDP_QKV_DIM * sizeof(float));
+            if (n5_gdp_ensure_alt_bank(dm) != 0 || !dm->gdp_alt_ok) inv = 0;
+            if (inv) {
+                /* Bank flip invariance: layer 3 flips to Bank 1, layer 4 stays Bank 0 */
+                n5_gdp_layer_s_host(dm, 3)[0] = 1.25f;
+                n5_gdp_layer_alt_s_host(dm, 3)[0] = 7.50f;
+                n5_gdp_layer_s_host(dm, 4)[0] = 2.50f;
+                dm->gdp_active_bank_mask ^= (1u << 3u);
+                if (n5_gdp_layer_s_host(dm, 3)[0] != 7.50f || n5_gdp_layer_alt_s_host(dm, 3)[0] != 1.25f ||
+                    n5_gdp_layer_s_host(dm, 4)[0] != 2.50f) inv = 0;
+            }
+            /* temp_spec zero-pollution admission test */
+            n5_ecache_t *ec = &dm->ecache;
+            ec->exp_stride = 4096u; ec->n_slots = 16; ec->n_t1 = 0; ec->t2_used = 16; ec->used_slots = 16;
+            ec->temp_spec_last = -1;
+            for (int i = 0; i < N5_TOTAL_EXPERTS; i++) ec->exp_to_slot[i] = -1;
+            for (int i = 0; i < 16; i++) {
+                ec->slot_ptrs[i] = (uint8_t *)n5_aligned_alloc(4096, 4096);
+                ec->slot_exp[i] = 100 + i; ec->exp_to_slot[100 + i] = (int16_t)i;
+                ec->freq[100 + i] = (i < 14) ? 10 : 2; /* 14 hot (freq=10), 2 cold (freq=2) */
+                ec->last_use[i] = (uint32_t)(10 + i);
+            }
+            uint8_t *tmp_b = (uint8_t *)n5_aligned_alloc(4096, 4096);
+            ec->freq[500] = 1; /* freq=1 prefetch must enter one of the 2 cold slots, NEVER evict freq=10! */
+            int sl_t = n5_ecache_admit_spec_temp_ion(ec, 500, &tmp_b, NULL, NULL, NULL, NULL);
+            if (sl_t < 14 || sl_t >= 16 || ec->temp_spec[sl_t] != 1 || ec->exp_to_slot[500] != sl_t) inv = 0;
+            /* Next normal freq=5 admission MUST reclaim temp_spec slot first and clear temp_spec! */
+            ec->freq[501] = 5;
+            n5_ecache_maybe_admit_swap(ec, 501, &tmp_b);
+            if (ec->exp_to_slot[501] != sl_t || ec->temp_spec[sl_t] != 0) inv = 0;
+            n5_aligned_free(tmp_b);
+            n5_ecache_free(ec);
+            /* Draft top-64 distribution normalization check */
+            float *lg13 = (float *)malloc((size_t)N5_VOCAB * sizeof(float));
+            if (lg13) {
+                for (int i = 0; i < N5_VOCAB; i++) lg13[i] = -10.0f;
+                lg13[42] = 5.0f; lg13[100000] = 5.0f; lg13[200000] = 3.0f;
+                n5_draft_dist_t dd; float top2 = 0.0f, cp = 0.0f;
+                int32_t st = n5_build_draft_dist_and_sample(dm, lg13, 1.0f, 0.005f, &dd, &top2, &cp);
+                float p42 = n5_draft_dist_prob(&dd, 42), p100k = n5_draft_dist_prob(&dd, 100000);
+                if (dd.n != 3 || fabsf(p42 - p100k) > 1e-5f || top2 < 0.80f ||
+                    (st != 42 && st != 100000 && st != 200000)) inv = 0;
+                free(lg13);
+            } else inv = 0;
+            free(dm->gdp_S); free(dm->gdp_conv_state);
+            free(dm->gdp_S_alt); free(dm->gdp_conv_alt);
+            free(dm);
+            ok13 = inv;
+        }
+        printf("[SELF-TEST 13] Phase 2 Dual-Bank GDP + temp_spec ecache + top-64 draft dist: %s\n",
+               ok13 ? "PASS" : "FAIL");
+    }
+
+    /* Test 14: Multi-round Partial-Acceptance (B=4, n_acc=1,0,2,3) Dual-Bank GDP Snapshot + Bank Flip + Replay Parity */
+    int ok14 = 0;
+    {
+        const size_t s_one = (size_t)N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM;
+        const size_t c_one = 3u * (size_t)N5_GDP_QKV_DIM;
+        float *cw14   = (float *)malloc((size_t)N5_GDP_QKV_DIM * 4u * sizeof(float));
+        float *al14   = (float *)malloc((size_t)N5_GDP_HEADS * sizeof(float));
+        float *dtb14  = (float *)malloc((size_t)N5_GDP_HEADS * sizeof(float));
+        float *onw14  = (float *)malloc((size_t)N5_GDP_OUT_DIM * sizeof(float));
+        float *bqkvg  = (float *)malloc(4u * (size_t)N5_GDP_QKVG_DIM * sizeof(float));
+        float *bdb    = (float *)malloc(4u * 96u * sizeof(float));
+        float *rqkvg  = (float *)malloc(3u * (size_t)N5_GDP_QKVG_DIM * sizeof(float));
+        float *rdb    = (float *)malloc(3u * 96u * sizeof(float));
+        float *ymid   = (float *)malloc(4u * (size_t)N5_GDP_OUT_DIM * sizeof(float));
+        float *yref   = (float *)malloc((size_t)N5_GDP_OUT_DIM * sizeof(float));
+        float *yspec  = (float *)malloc((size_t)N5_GDP_OUT_DIM * sizeof(float));
+        n5_model_t *ref_m  = (n5_model_t *)calloc(1, sizeof(n5_model_t));
+        n5_model_t *spec_m = (n5_model_t *)calloc(1, sizeof(n5_model_t));
+        n5_model_t *bad_m  = (n5_model_t *)calloc(1, sizeof(n5_model_t));
+        if (cw14 && al14 && dtb14 && onw14 && bqkvg && bdb && rqkvg && rdb && ymid && yref && yspec &&
+            ref_m && spec_m && bad_m) {
+            ref_m->gdp_S           = (float *)calloc(s_one, sizeof(float));
+            ref_m->gdp_conv_state  = (float *)calloc(c_one, sizeof(float));
+            spec_m->gdp_S          = (float *)calloc(s_one, sizeof(float));
+            spec_m->gdp_conv_state = (float *)calloc(c_one, sizeof(float));
+            spec_m->gdp_S_alt      = (float *)calloc(s_one, sizeof(float));
+            spec_m->gdp_conv_alt   = (float *)calloc(c_one, sizeof(float));
+            spec_m->gdp_alt_ok     = 1;
+            bad_m->gdp_S           = (float *)calloc(s_one, sizeof(float));
+            bad_m->gdp_conv_state  = (float *)calloc(c_one, sizeof(float));
+            bad_m->gdp_S_alt       = (float *)calloc(s_one, sizeof(float));
+            bad_m->gdp_conv_alt    = (float *)calloc(c_one, sizeof(float));
+            bad_m->gdp_alt_ok      = 1;
+            if (ref_m->gdp_S && ref_m->gdp_conv_state && spec_m->gdp_S && spec_m->gdp_conv_state &&
+                spec_m->gdp_S_alt && spec_m->gdp_conv_alt && bad_m->gdp_S && bad_m->gdp_conv_state &&
+                bad_m->gdp_S_alt && bad_m->gdp_conv_alt) {
+                uint32_t r14 = 0x5A17C0DEu;
+                for (size_t i = 0; i < (size_t)N5_GDP_QKV_DIM * 4u; i++) {
+                    r14 = r14 * 1664525u + 1013904223u;
+                    cw14[i] = (((float)(r14 & 1023u) / 512.0f) - 1.0f) * 0.35f;
+                }
+                for (int h = 0; h < N5_GDP_HEADS; h++) {
+                    r14 = r14 * 1664525u + 1013904223u;
+                    al14[h] = -1.5f + ((float)(r14 & 255u) / 256.0f);
+                    dtb14[h] = -0.5f + ((float)((r14 >> 8) & 255u) / 256.0f);
+                }
+                for (int i = 0; i < N5_GDP_OUT_DIM; i++) {
+                    r14 = r14 * 1664525u + 1013904223u;
+                    onw14[i] = 0.75f + ((float)(r14 & 255u) / 512.0f);
+                }
+                const int n_acc_sched[4] = { 1, 0, 2, 3 };
+                float bad_s_err = 0.0f;
+                for (int rd = 0; rd < 4; rd++) {
+                    const int B14 = 4;
+                    const int n_acc = n_acc_sched[rd];
+                    for (size_t i = 0; i < 4u * (size_t)N5_GDP_QKVG_DIM; i++) {
+                        r14 = r14 * 1664525u + 1013904223u;
+                        bqkvg[i] = (((float)(r14 & 1023u) / 512.0f) - 1.0f) * 0.8f;
+                    }
+                    for (size_t i = 0; i < 4u * 96u; i++) {
+                        r14 = r14 * 1664525u + 1013904223u;
+                        bdb[i] = (((float)(r14 & 1023u) / 512.0f) - 1.0f) * 0.6f;
+                    }
+                    memcpy(rqkvg, bqkvg + N5_GDP_QKVG_DIM, 3u * (size_t)N5_GDP_QKVG_DIM * sizeof(float));
+                    memcpy(rdb,   bdb   + 96u,             3u * 96u * sizeof(float));
+
+                    /* Speculative B=4 verify batch with post-b=0 snapshot into alt bank */
+                    n5_gdp_batch_job_t j_spec = {
+                        bqkvg, bdb, cw14, al14, dtb14, onw14,
+                        n5_gdp_layer_conv_host(spec_m, 0), n5_gdp_layer_s_host(spec_m, 0),
+                        ymid,
+                        n5_gdp_layer_alt_s_host(spec_m, 0), n5_gdp_layer_alt_conv_host(spec_m, 0),
+                        B14, 0
+                    };
+                    n5_pool_run(&pool, n5_gdp_fused_worker, &j_spec);
+                    if (B14 - 1 > n_acc) {
+                        spec_m->gdp_active_bank_mask ^= 1u;
+                        if (n_acc > 0) {
+                            n5_gdp_batch_job_t j_rep = {
+                                rqkvg, rdb, cw14, al14, dtb14, onw14,
+                                n5_gdp_layer_conv_host(spec_m, 0), n5_gdp_layer_s_host(spec_m, 0),
+                                ymid, NULL, NULL, n_acc, 0
+                            };
+                            n5_pool_run(&pool, n5_gdp_fused_worker, &j_rep);
+                        }
+                    }
+
+                    /* Reference sequential B=1 ground truth over accepted tokens 0..n_acc */
+                    for (int t = 0; t <= n_acc; t++) {
+                        n5_gdp_batch_job_t j_ref = {
+                            bqkvg + (size_t)t * N5_GDP_QKVG_DIM, bdb + (size_t)t * 96u,
+                            cw14, al14, dtb14, onw14,
+                            ref_m->gdp_conv_state, ref_m->gdp_S,
+                            yref, NULL, NULL, 1, 0
+                        };
+                        n5_pool_run(&pool, n5_gdp_fused_worker, &j_ref);
+                    }
+
+                    /* Negative control on rd==0 (n_acc=1): skipping replay MUST diverge significantly */
+                    if (rd == 0) {
+                        n5_gdp_batch_job_t j_bad = {
+                            bqkvg, bdb, cw14, al14, dtb14, onw14,
+                            n5_gdp_layer_conv_host(bad_m, 0), n5_gdp_layer_s_host(bad_m, 0),
+                            ymid,
+                            n5_gdp_layer_alt_s_host(bad_m, 0), n5_gdp_layer_alt_conv_host(bad_m, 0),
+                            B14, 0
+                        };
+                        n5_pool_run(&pool, n5_gdp_fused_worker, &j_bad);
+                        bad_m->gdp_active_bank_mask ^= 1u; /* flip WITHOUT replay (simulates P0-A bug) */
+                        const float *bs = n5_gdp_layer_s_host(bad_m, 0);
+                        for (size_t i = 0; i < s_one; i++) {
+                            float e = fabsf(bs[i] - ref_m->gdp_S[i]);
+                            if (e > bad_s_err) bad_s_err = e;
+                        }
+                    }
+                }
+                /* Final post-rollback probe token (B=1) comparing S, conv_state, and mixer output y */
+                for (size_t i = 0; i < (size_t)N5_GDP_QKVG_DIM; i++) {
+                    r14 = r14 * 1664525u + 1013904223u;
+                    bqkvg[i] = (((float)(r14 & 1023u) / 512.0f) - 1.0f) * 0.8f;
+                }
+                for (size_t i = 0; i < 96u; i++) {
+                    r14 = r14 * 1664525u + 1013904223u;
+                    bdb[i] = (((float)(r14 & 1023u) / 512.0f) - 1.0f) * 0.6f;
+                }
+                n5_gdp_batch_job_t jf_spec = {
+                    bqkvg, bdb, cw14, al14, dtb14, onw14,
+                    n5_gdp_layer_conv_host(spec_m, 0), n5_gdp_layer_s_host(spec_m, 0),
+                    yspec, NULL, NULL, 1, 0
+                };
+                n5_gdp_batch_job_t jf_ref = {
+                    bqkvg, bdb, cw14, al14, dtb14, onw14,
+                    ref_m->gdp_conv_state, ref_m->gdp_S,
+                    yref, NULL, NULL, 1, 0
+                };
+                n5_pool_run(&pool, n5_gdp_fused_worker, &jf_spec);
+                n5_pool_run(&pool, n5_gdp_fused_worker, &jf_ref);
+
+                float max_s_e = 0.0f, max_c_e = 0.0f, max_y_e = 0.0f;
+                const float *ss = n5_gdp_layer_s_host(spec_m, 0);
+                const float *sc = n5_gdp_layer_conv_host(spec_m, 0);
+                for (size_t i = 0; i < s_one; i++) { float e = fabsf(ss[i] - ref_m->gdp_S[i]); if (e > max_s_e) max_s_e = e; }
+                for (size_t i = 0; i < c_one; i++) { float e = fabsf(sc[i] - ref_m->gdp_conv_state[i]); if (e > max_c_e) max_c_e = e; }
+                for (int i = 0; i < N5_GDP_OUT_DIM; i++) { float e = fabsf(yspec[i] - yref[i]); if (e > max_y_e) max_y_e = e; }
+                ok14 = (max_s_e < 1e-5f && max_c_e < 1e-5f && max_y_e < 1e-5f && bad_s_err > 1e-2f);
+                printf("[SELF-TEST 14] Partial-accept GDP rollback+replay (S=%.2e conv=%.2e y=%.2e, no_rep_div=%.2e): %s\n",
+                       max_s_e, max_c_e, max_y_e, bad_s_err, ok14 ? "PASS" : "FAIL");
+            }
+            free(ref_m->gdp_S); free(ref_m->gdp_conv_state);
+            free(spec_m->gdp_S); free(spec_m->gdp_conv_state); free(spec_m->gdp_S_alt); free(spec_m->gdp_conv_alt);
+            free(bad_m->gdp_S); free(bad_m->gdp_conv_state); free(bad_m->gdp_S_alt); free(bad_m->gdp_conv_alt);
+        }
+        free(cw14); free(al14); free(dtb14); free(onw14);
+        free(bqkvg); free(bdb); free(rqkvg); free(rdb); free(ymid); free(yref); free(yspec);
+        free(ref_m); free(spec_m); free(bad_m);
+    }
+
     n5_pool_destroy(&pool);
-    return (ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12) ? 0 : 4;
+    return (ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 && ok14) ? 0 : 4;
 }
 
 /* Minimal binary P6 PPM image loader for zero-dependency CLI Dalga 1C Pixtral Vision testing */
@@ -7244,9 +7811,9 @@ int main(int argc, char **argv) {
     const char *save_state = NULL, *load_state = NULL, *save_cart = NULL, *mount_cart = NULL;
     const char *prompt = "Merhaba! Kendini tek cumlede tanit.";
     const char *effort = "low";
-    const char *skel_dir = "/data/local/tmp/v15";
+    const char *skel_dir = NULL;
     const char *raw_tokens = NULL, *dump_parity = NULL, *image_ppm = NULL;
-    const char *spec_mode = "off"; /* off | sam | mtp */
+    const char *spec_mode = "off"; /* off | sam | mtp | mtp-zero | self | auto */
     int nthreads = 6, cache_mb = 2500, max_seq = 4096, gen_tokens = 64, use_npu = 1;
     int prefill_chunk = 96, batch_prefill = 1, mtp_k = 2, trunc_budget = -1, mtp_pin = 1, raw_prompt = 0;
     int no_sparse = 0, no_cs = 0, no_fused_gdp = 0;
@@ -7287,12 +7854,16 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--no-fused-gdp") == 0) no_fused_gdp = 1;
     }
     if (!dir) {
-        fprintf(stderr, "Usage: %s --dir <packed-nemo5> [--experts <path>] [--spec off|sam|mtp] [--mtp-k 2] [--trunc-budget 55|85] [--hot <m5hot>] [--prompt ...] [--effort low|high|max|none] [--gen 64] [--greedy] [--no-npu] [--self-test]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --dir <packed-nemo5> [--experts <path>] [--spec off|sam|mtp|mtp-zero|self|auto] [--mtp-k 2] [--trunc-budget 55|85] [--hot <m5hot>] [--prompt ...] [--effort low|high|max|none] [--gen 64] [--greedy] [--no-npu] [--self-test]\n", argv[0]);
         return 1;
     }
 
-    int use_sam = (strcmp(spec_mode, "sam") == 0 || strcmp(spec_mode, "mtp") == 0 || strcmp(spec_mode, "mtp-zero") == 0);
-    int use_mtp = (strcmp(spec_mode, "mtp") == 0 || strcmp(spec_mode, "mtp-zero") == 0);
+    int use_sam = (strcmp(spec_mode, "sam") == 0 || strcmp(spec_mode, "mtp") == 0 ||
+                   strcmp(spec_mode, "mtp-zero") == 0 || strcmp(spec_mode, "self") == 0 ||
+                   strcmp(spec_mode, "auto") == 0);
+    int use_mtp = (strcmp(spec_mode, "mtp") == 0 || strcmp(spec_mode, "mtp-zero") == 0 ||
+                   strcmp(spec_mode, "auto") == 0);
+    int use_self_spec = (strcmp(spec_mode, "self") == 0) ? 2 : ((strcmp(spec_mode, "auto") == 0) ? 1 : 0);
     if (strcmp(spec_mode, "mtp-zero") == 0) mtp_pin = 2;
 
     /* If MTP pinned RAM is requested on Android, reserve 1.1 GiB so elastic cache + MTP both fit cleanly! */
@@ -7338,7 +7909,7 @@ int main(int argc, char **argv) {
     n5_sam_t sam; memset(&sam, 0, sizeof(sam));
     n5_mtp_t mtp; memset(&mtp, 0, sizeof(mtp));
     n5_spec_bufs_t sbuf; memset(&sbuf, 0, sizeof(sbuf));
-    if (use_sam) n5_sam_init(&sam, 3);
+    if (use_sam) n5_sam_init(&sam, N5_SAM_MAX_DRAFT);
     if (use_mtp) {
         if (n5_mtp_load(&model, &mtp, n5_resolve_asset_dir(dir, "nemo5_mtp_dense_q4.bin"), mtp_pin) != 0) {
             fprintf(stderr, "[N5] MTP load failed, continuing with SAM only\n");
@@ -7478,20 +8049,18 @@ int main(int argc, char **argv) {
         generated++;
         if (generated >= gen_tokens) break;
 
-        int32_t drafts[3];
-        int nd = 0, from_sam = 0, mtp_saved_pos = mtp.pos;
+        int32_t drafts[N5_SPEC_MAX_DRAFT];
+        n5_draft_dist_t draft_q[N5_SPEC_MAX_DRAFT];
+        int nd = 0, has_q = 0, draft_src = N5_DRAFT_SRC_NONE, mtp_saved_pos = mtp.pos;
         int rem_gen = gen_tokens - generated;
         int avail_ctx = model.max_seq - model.pos - 1;
-        int want_k = (rem_gen < 3) ? rem_gen : 3;
+        int want_k = (rem_gen < N5_SPEC_MAX_DRAFT) ? rem_gen : N5_SPEC_MAX_DRAFT;
         if (want_k > avail_ctx) want_k = avail_ctx;
-        if (use_sam && want_k >= 1) {
-            nd = n5_sam_draft(&sam, drafts, want_k);
-            if (nd > 0) from_sam = 1;
-        }
-        if (nd == 0 && use_mtp && mtp.loaded && want_k >= 1) {
-            int mk = (mtp_k < want_k) ? mtp_k : want_k;
-            nd = n5_mtp_draft_k(&model, &mtp, cur, model.last_h_trunk, mk, drafts, &mtp_saved_pos);
-            if (nd == 0) mtp.pos = mtp_saved_pos; /* rollback if k=0 predicted EOS! */
+        if ((use_sam || (use_mtp && mtp.loaded) || use_self_spec) && want_k >= 1) {
+            nd = n5_spec_draft_cascade(&model, &sbuf, &sam, &mtp,
+                                       use_sam, use_mtp && mtp.loaded, mtp_k, use_self_spec,
+                                       cur, want_k, temp, min_p,
+                                       drafts, draft_q, &has_q, &draft_src, &mtp_saved_pos);
         }
 
         if (nd > 0 && model.pos + 1 + nd <= model.max_seq) {
@@ -7500,10 +8069,10 @@ int main(int argc, char **argv) {
             float next_h[N5_DIM];
             float prev_h[N5_DIM];
             memcpy(prev_h, model.last_h_trunk, sizeof(prev_h));
-            if (n5_verify_batch(&model, &sbuf, cur, drafts, nd, temp, min_p, trunc_budget,
-                                &n_acc, &bonus, next_h) != 0) break;
+            if (n5_verify_batch_ex(&model, &sbuf, cur, drafts, nd, has_q ? draft_q : NULL,
+                                   temp, min_p, trunc_budget, &n_acc, &bonus, next_h) != 0) break;
             memcpy(model.last_h_trunk, next_h, sizeof(next_h));
-            if (from_sam) {
+            if (draft_src == N5_DRAFT_SRC_SAM) {
                 sam.rounds++; sam.drafts += (uint64_t)nd; sam.accepted += (uint64_t)n_acc;
                 if (n_acc == 0) { sam.streak = 0; sam.cooldown = 4; }
                 else sam.streak++;
@@ -7515,7 +8084,16 @@ int main(int argc, char **argv) {
                         n5_mtp_step(&model, &mtp, drafts[k], sbuf.b_h_trunk + (size_t)k * N5_DIM, h_tmp, 0);
                     }
                 }
-            } else if (use_mtp && mtp.loaded) {
+            } else if (draft_src == N5_DRAFT_SRC_SELF) {
+                /* sbuf.self_rounds/drafts/accepted are updated automatically inside n5_verify_batch_ex! */
+                if (use_mtp && mtp.loaded) {
+                    float h_tmp[N5_DIM];
+                    n5_mtp_step(&model, &mtp, cur, prev_h, h_tmp, 0);
+                    for (int k = 0; k < n_acc; k++) {
+                        n5_mtp_step(&model, &mtp, drafts[k], sbuf.b_h_trunk + (size_t)k * N5_DIM, h_tmp, 0);
+                    }
+                }
+            } else if (draft_src == N5_DRAFT_SRC_MTP && use_mtp && mtp.loaded) {
                 mtp.rounds++; mtp.drafts += (uint64_t)nd; mtp.accepted += (uint64_t)n_acc;
                 /* Exact MTP KV sync: steps 0..min(n_acc, nd-1) already written during draft;
                  * if ALL nd drafts accepted, also feed the final accepted draft[nd-1] with true h_trunk! */
@@ -7573,13 +8151,15 @@ gen_done: ;
     if (sbuf.total_verify_rounds > 0) {
         double acc_pct = sbuf.total_draft_verified ? (100.0 * sbuf.total_draft_accepted / (double)sbuf.total_draft_verified) : 0.0;
         fprintf(stderr,
-            "[N5-SPEC] rounds=%llu verified=%llu accepted=%llu (%.1f%%) trunc=%llu | SAM=%llu/%llu | MTP=%llu/%llu (draft=%.2fs)\n",
+            "[N5-SPEC] rounds=%llu verified=%llu accepted=%llu (%.1f%%) trunc=%llu | SAM=%llu/%llu | MTP=%llu/%llu (draft=%.2fs) | SELF=%llu/%llu (draft=%.2fs, pref=%llu/%llu)\n",
             (unsigned long long)sbuf.total_verify_rounds,
             (unsigned long long)sbuf.total_draft_verified,
             (unsigned long long)sbuf.total_draft_accepted, acc_pct,
             (unsigned long long)sbuf.truncations,
             (unsigned long long)sam.accepted, (unsigned long long)sam.drafts,
-            (unsigned long long)mtp.accepted, (unsigned long long)mtp.drafts, mtp.t_draft);
+            (unsigned long long)mtp.accepted, (unsigned long long)mtp.drafts, mtp.t_draft,
+            (unsigned long long)sbuf.self_accepted, (unsigned long long)sbuf.self_drafts, sbuf.t_self_draft,
+            (unsigned long long)sbuf.pref_hits, (unsigned long long)sbuf.pref_enqueued);
     }
 
     if (hot_path) n5_ec_save_hot(&model.ecache, hot_path);
