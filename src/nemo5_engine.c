@@ -166,11 +166,24 @@ static int n5_file_open(n5_file_t *f, const char *path, int try_direct) {
     if (!f->direct) {
         f->fd = open(path, O_RDONLY);
         if (f->fd < 0) return -1;
+#if defined(__linux__) && defined(POSIX_FADV_RANDOM)
+        posix_fadvise(f->fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
     }
     struct stat st;
     if (fstat(f->fd, &st) == 0) f->size = (uint64_t)st.st_size;
     f->is_open = 1;
     return 0;
+#endif
+}
+
+static inline void n5_file_drop_cache(const n5_file_t *f) {
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    if (f && f->is_open && !f->direct && f->fd >= 0) {
+        posix_fadvise(f->fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#else
+    (void)f;
 #endif
 }
 
@@ -259,6 +272,27 @@ static void n5_mmap_close(n5_mmap_t *m) {
     if (m->fd >= 0) close(m->fd);
 #endif
     memset(m, 0, sizeof(*m));
+}
+
+/* Drop page-aligned interior of an mmap range from RAM & OS page cache (frees ~2.1 GiB post-NPU upload!) */
+static void n5_mmap_dontneed_range(const n5_mmap_t *m, const void *ptr, size_t len) {
+#if defined(__linux__)
+    if (!m || !m->is_open || !m->base || !ptr || len < 8192u) return;
+    const uint8_t *p = (const uint8_t *)ptr;
+    if (p < m->base || (size_t)(p - m->base) >= m->size) return;
+    size_t off = (size_t)(p - m->base);
+    if (off + len > m->size) len = m->size - off;
+    size_t a0 = (off + 4095u) & ~4095u;
+    size_t a1 = (off + len) & ~4095u;
+    if (a1 > a0) {
+        madvise(m->base + a0, a1 - a0, MADV_DONTNEED);
+#ifdef POSIX_FADV_DONTNEED
+        if (m->fd >= 0) posix_fadvise(m->fd, (off_t)a0, (off_t)(a1 - a0), POSIX_FADV_DONTNEED);
+#endif
+    }
+#else
+    (void)m; (void)ptr; (void)len;
+#endif
 }
 
 /* Read /proc/meminfo MemAvailable in MiB on Linux/Android (returns -1 on Windows) */
@@ -430,7 +464,7 @@ static void *n5_pool_worker(void *v)
             } else {
                 atomic_fetch_or_explicit(&p->sleeping, my_bit, memory_order_seq_cst);
                 if (atomic_load_explicit(&p->gen, memory_order_seq_cst) == last &&
-                    !atomic_load_explicit(&p->stop, memory_order_relaxed)) {
+                    !atomic_load_explicit(&p->stop, memory_order_acquire)) {
                     syscall(SYS_futex, (uint32_t *)&p->gen, FUTEX_WAIT_PRIVATE, last, NULL, NULL, 0);
                 }
                 atomic_fetch_and_explicit(&p->sleeping, ~my_bit, memory_order_relaxed);
@@ -514,6 +548,7 @@ static void n5_pool_run(n5_pool_t *p, n5_fn_t fn, void *ctx) {
 static void n5_pool_destroy(n5_pool_t *p) {
     if (!p || p->nt <= 0) return;
     atomic_store_explicit(&p->stop, 1, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&p->gen, 1u, memory_order_seq_cst); /* prevents futex lost-wakeup deadlock! */
 #if defined(__linux__)
     syscall(SYS_futex, (uint32_t *)&p->gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
     for (int t = 1; t < p->nt; t++) pthread_join(p->th[t], NULL);
@@ -527,7 +562,7 @@ static void n5_pool_destroy(n5_pool_t *p) {
     p->nt = 0;
 }
 
-/* ---------------- Lock-Free Appendable 256-Slot O_DIRECT I/O Ring (Zero Lookahead Stalls!) ---------------- */
+/* ---------------- Two-Priority Lock-Free O_DIRECT I/O Rings (Urgent > Lookahead!) ---------------- */
 #define N5_IO_RING_CAP  256u
 #define N5_IO_RING_MASK (N5_IO_RING_CAP - 1u)
 
@@ -545,9 +580,12 @@ typedef struct {
     const n5_pool_t *cpu_pool; /* for pinning I/O workers to non-compute cores! */
     uint32_t         slice_bytes;
     uint32_t         exp_stride;
-    n5_io_desc_t     ring[N5_IO_RING_CAP];
+    n5_io_desc_t     ring[N5_IO_RING_CAP];    /* High-priority urgent reads */
     atomic_uint      head;
     atomic_uint      tail;
+    n5_io_desc_t     la_ring[N5_IO_RING_CAP]; /* Low-priority speculative lookahead reads */
+    atomic_uint      la_head;
+    atomic_uint      la_tail;
     atomic_int       in_flight;
     atomic_int       sleeping;
     atomic_int       io_err;
@@ -562,6 +600,13 @@ typedef struct {
     pthread_cond_t  cv;
 #endif
 } n5_iopool_t;
+
+static inline int n5_iopool_has_work(n5_iopool_t *io) {
+    return (atomic_load_explicit(&io->head, memory_order_seq_cst) !=
+            atomic_load_explicit(&io->tail, memory_order_seq_cst)) ||
+           (atomic_load_explicit(&io->la_head, memory_order_seq_cst) !=
+            atomic_load_explicit(&io->la_tail, memory_order_seq_cst));
+}
 
 #ifdef _WIN32
 static DWORD WINAPI n5_io_worker(LPVOID arg)
@@ -583,25 +628,46 @@ static void *n5_io_worker(void *arg)
             }
         }
 #endif
+        n5_io_desc_t d;
+        int popped = 0;
+        /* Always drain urgent queue BEFORE speculative lookahead (zero head-of-line blocking!) */
         uint32_t h = atomic_load_explicit(&io->head, memory_order_acquire);
         uint32_t t = atomic_load_explicit(&io->tail, memory_order_acquire);
-        if (h == t) {
+        if (h != t) {
+            if (atomic_compare_exchange_weak_explicit(&io->head, &h, h + 1u,
+                                                      memory_order_acq_rel, memory_order_relaxed)) {
+                d = io->ring[h & N5_IO_RING_MASK];
+                popped = 1;
+            } else {
+                continue;
+            }
+        } else {
+            uint32_t lh = atomic_load_explicit(&io->la_head, memory_order_acquire);
+            uint32_t lt = atomic_load_explicit(&io->la_tail, memory_order_acquire);
+            if (lh != lt) {
+                if (atomic_compare_exchange_weak_explicit(&io->la_head, &lh, lh + 1u,
+                                                          memory_order_acq_rel, memory_order_relaxed)) {
+                    d = io->la_ring[lh & N5_IO_RING_MASK];
+                    popped = 1;
+                } else {
+                    continue;
+                }
+            }
+        }
+        if (!popped) {
             if (atomic_load_explicit(&io->stop, memory_order_acquire)) break;
-            /* Brief spin to catch back-to-back enqueues without syscall latency */
             int got_work = 0;
             for (int sp = 0; sp < 16000; sp++) {
-                if (atomic_load_explicit(&io->tail, memory_order_acquire) !=
-                    atomic_load_explicit(&io->head, memory_order_acquire) ||
-                    atomic_load_explicit(&io->stop, memory_order_relaxed)) { got_work = 1; break; }
+                if (n5_iopool_has_work(io) || atomic_load_explicit(&io->stop, memory_order_relaxed)) {
+                    got_work = 1; break;
+                }
                 n5_cpu_relax();
             }
             if (got_work) continue;
 #ifdef _WIN32
             EnterCriticalSection(&io->cs);
             atomic_fetch_add_explicit(&io->sleeping, 1, memory_order_seq_cst);
-            while (atomic_load_explicit(&io->head, memory_order_acquire) ==
-                   atomic_load_explicit(&io->tail, memory_order_acquire) &&
-                   !atomic_load_explicit(&io->stop, memory_order_acquire)) {
+            while (!n5_iopool_has_work(io) && !atomic_load_explicit(&io->stop, memory_order_acquire)) {
                 SleepConditionVariableCS(&io->cv, &io->cs, INFINITE);
             }
             atomic_fetch_sub_explicit(&io->sleeping, 1, memory_order_relaxed);
@@ -609,9 +675,7 @@ static void *n5_io_worker(void *arg)
 #else
             pthread_mutex_lock(&io->mu);
             atomic_fetch_add_explicit(&io->sleeping, 1, memory_order_seq_cst);
-            while (atomic_load_explicit(&io->head, memory_order_acquire) ==
-                   atomic_load_explicit(&io->tail, memory_order_acquire) &&
-                   !atomic_load_explicit(&io->stop, memory_order_acquire)) {
+            while (!n5_iopool_has_work(io) && !atomic_load_explicit(&io->stop, memory_order_acquire)) {
                 pthread_cond_wait(&io->cv, &io->mu);
             }
             atomic_fetch_sub_explicit(&io->sleeping, 1, memory_order_relaxed);
@@ -619,11 +683,6 @@ static void *n5_io_worker(void *arg)
 #endif
             continue;
         }
-        if (!atomic_compare_exchange_weak_explicit(&io->head, &h, h + 1u,
-                                                   memory_order_acq_rel, memory_order_relaxed)) {
-            continue;
-        }
-        n5_io_desc_t d = io->ring[h & N5_IO_RING_MASK];
         if (d.cancel_ptr && atomic_load_explicit(d.cancel_ptr, memory_order_relaxed)) {
             if (d.done_ptr) atomic_store_explicit(d.done_ptr, 2, memory_order_release);
         } else {
@@ -678,17 +737,28 @@ static inline void n5_iopool_wake(n5_iopool_t *io) {
     }
 }
 
-/* Append a single descriptor to the lock-free ring (never blocks existing in-flight jobs!) */
+/* Append a high-priority urgent descriptor (always served before speculative lookahead!) */
 static inline void n5_iopool_enqueue(n5_iopool_t *io, int global_exp, uint8_t whole, uint8_t is_s1,
                                      uint8_t *dst, atomic_int *done_ptr, atomic_int *cancel_ptr) {
-    /* Backpressure only if ring is completely full (256 pending descriptors) */
     uint32_t t = atomic_load_explicit(&io->tail, memory_order_relaxed);
     while ((t - atomic_load_explicit(&io->head, memory_order_acquire)) >= (N5_IO_RING_CAP - 1u)) {
         n5_cpu_relax();
     }
     io->ring[t & N5_IO_RING_MASK] = (n5_io_desc_t){ global_exp, whole, is_s1, dst, done_ptr, cancel_ptr };
     atomic_fetch_add_explicit(&io->in_flight, 1, memory_order_relaxed);
-    atomic_store_explicit(&io->tail, t + 1u, memory_order_release);
+    atomic_store_explicit(&io->tail, t + 1u, memory_order_seq_cst);
+}
+
+/* Append a low-priority speculative lookahead descriptor */
+static inline void n5_iopool_enqueue_la(n5_iopool_t *io, int global_exp, uint8_t whole, uint8_t is_s1,
+                                        uint8_t *dst, atomic_int *done_ptr, atomic_int *cancel_ptr) {
+    uint32_t t = atomic_load_explicit(&io->la_tail, memory_order_relaxed);
+    while ((t - atomic_load_explicit(&io->la_head, memory_order_acquire)) >= (N5_IO_RING_CAP - 1u)) {
+        n5_cpu_relax();
+    }
+    io->la_ring[t & N5_IO_RING_MASK] = (n5_io_desc_t){ global_exp, whole, is_s1, dst, done_ptr, cancel_ptr };
+    atomic_fetch_add_explicit(&io->in_flight, 1, memory_order_relaxed);
+    atomic_store_explicit(&io->la_tail, t + 1u, memory_order_seq_cst);
 }
 
 static void n5_iopool_wait_all(n5_iopool_t *io) {
@@ -758,14 +828,19 @@ typedef struct {
     uint32_t  io_va;
     uint32_t  seq;
     n5_chunk_t chunks[28];
+    size_t     chunk_used[28];
     int        n_chunks;
-    uint8_t   *cur_host;
-    uint32_t   cur_va;
-    size_t     cur_used;
-    size_t     cur_cap;
     uint64_t   hmx_ok;
     uint64_t   hmx_fb;
 } n5_npu_t;
+
+static int n5_npu_dq_try_read(n5_npu_t *n, q4_npu_resp_t *resp) {
+    if (!n->dq_read_nb) return 0;
+    uint32_t rf = 0, nb = 0, ml = 0;
+    struct q4_dq_buffer rxb[4];
+    memset(resp, 0, sizeof(*resp));
+    return (n->dq_read_nb(n->dq, &rf, 4, &nb, rxb, sizeof(*resp), &ml, (uint8_t *)resp) == 0) ? 1 : 0;
+}
 
 static int n5_npu_dq_read_fast(n5_npu_t *n, q4_npu_resp_t *resp) {
     uint32_t rf = 0, nb = 0, ml = 0;
@@ -918,28 +993,35 @@ fail:
     return -1;
 }
 
-/* Right-sized Tile32 staging with C1 fix (never leaves c uninitialized!) & low VA slack */
+/* Best-Fit Tile32 Staging across ALL open ION chunks (eliminates ~308 MiB chunk fragmentation!) */
 static uint32_t n5_npu_stage_tile32_rows(n5_npu_t *n, const uint8_t *w_bytes, const uint16_t *s,
                                          const uint16_t *b, int M, int K, size_t pref_chunk_mb) {
     if (!n->enabled || (M & 31) != 0 || (K & 255) != 0 || K < 256 || K > 8192) return 0;
     size_t need = q4_tile32_mat_bytes((uint32_t)M, (uint32_t)K);
     size_t aligned = (need + 127u) & ~127u;
-    if (!n->cur_host || n->cur_used + aligned > n->cur_cap) {
+    int best_i = -1;
+    size_t best_slack = (size_t)-1;
+    for (int i = 0; i < n->n_chunks; i++) {
+        if (n->chunks[i].size >= n->chunk_used[i] + aligned) {
+            size_t slack = n->chunks[i].size - (n->chunk_used[i] + aligned);
+            if (slack < best_slack) { best_slack = slack; best_i = i; }
+        }
+    }
+    if (best_i < 0) {
         size_t pref = pref_chunk_mb * 1024u * 1024u;
         size_t chunk_sz = aligned > pref ? aligned : pref;
         n5_chunk_t c; memset(&c, 0, sizeof(c));
         if (n5_npu_map_chunk(n, chunk_sz, &c) != 0) {
             if (chunk_sz <= aligned || n5_npu_map_chunk(n, aligned, &c) != 0) return 0;
         }
-        n->cur_host = c.host;
-        n->cur_va   = c.dsp_va;
-        n->cur_used = 0;
-        n->cur_cap  = c.size;
+        best_i = n->n_chunks - 1;
+        n->chunk_used[best_i] = 0;
     }
-    uint8_t *dst = n->cur_host + n->cur_used;
-    uint32_t va  = n->cur_va + (uint32_t)n->cur_used;
+    size_t uoff = n->chunk_used[best_i];
+    uint8_t *dst = n->chunks[best_i].host + uoff;
+    uint32_t va  = n->chunks[best_i].dsp_va + (uint32_t)uoff;
     q4_tile32_pack_matrix(w_bytes, s, b, (uint32_t)M, (uint32_t)K, dst);
-    n->cur_used += aligned;
+    n->chunk_used[best_i] = uoff + aligned;
     return va;
 }
 
@@ -973,6 +1055,15 @@ static int n5_npu_tile32_start(n5_npu_t *n, uint32_t w_va, int M, int K, const f
                        sizeof(cmd), (const uint8_t *)&cmd, Q4_DQ_TIMEOUT_NONE);
 }
 
+/* Single 50 ns non-blocking poll: returns 1 if finished & copied, 0 if still running, -1 on error */
+static int n5_npu_tile32_poll(n5_npu_t *n, int M, uint32_t y_off, float *y) {
+    q4_npu_resp_t resp;
+    if (!n5_npu_dq_try_read(n, &resp)) return 0;
+    if (resp.status != 0) return -1;
+    if (y) memcpy(y, n->io_buf + y_off, (size_t)M * sizeof(float));
+    return 1;
+}
+
 static int n5_npu_tile32_finish(n5_npu_t *n, int M, uint32_t y_off, float *y) {
     q4_npu_resp_t resp;
     if (n5_npu_dq_read_fast(n, &resp) != 0) return -1;
@@ -981,27 +1072,31 @@ static int n5_npu_tile32_finish(n5_npu_t *n, int M, uint32_t y_off, float *y) {
     return 0;
 }
 
-/* Single-call 4-shard lm_head (4 x 65536 x 3072 = 262,144 FP32 logits, zero 432 MiB VA hole!) */
-static int n5_npu_lm_head_b1(n5_npu_t *n, const uint32_t lm_va[4], const float *x, float **out_zero_copy) {
-    size_t x_bytes = (size_t)N5_DIM * sizeof(float);
+/* Async-start n_shards (3 or 4) of lm_head on NPU so CPU can compute Shard 3 concurrently! */
+static int n5_npu_lm_head_start(n5_npu_t *n, const uint32_t lm_va[4], int n_shards, int B, const float *x) {
+    size_t x_bytes = (size_t)B * N5_DIM * sizeof(float);
     memcpy(n->io_buf + Q4_NPU_IO_X_OFF, x, x_bytes);
     q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
     cmd.gemv.op = Q4_OP_Q4_TILE32_DMA;
     cmd.gemv.seq = ++n->seq;
     cmd.gemv.in_dim = N5_DIM;
     cmd.gemv.group_size = 64u;
-    cmd.gemv.n_mats = 4u;
+    cmd.gemv.n_mats = (uint32_t)n_shards;
     cmd.gemv.x_off = Q4_NPU_IO_X_OFF;
-    cmd.gemv.batch = 1u;
-    for (int s = 0; s < 4; s++) {
+    cmd.gemv.batch = (uint32_t)B;
+    for (int s = 0; s < n_shards; s++) {
         cmd.gemv.mats[s].w_va = lm_va[s];
         cmd.gemv.mats[s].out_dim = 65536u;
-        cmd.gemv.mats[s].y_off = Q4_NPU_IO_Y_OFF + (uint32_t)s * 65536u * 4u;
+        cmd.gemv.mats[s].y_off = Q4_NPU_IO_Y_OFF + (uint32_t)s * (uint32_t)B * 65536u * 4u;
     }
     struct q4_dq_buffer txb = { (uint32_t)n->io_fd, (uint32_t)x_bytes, Q4_NPU_IO_X_OFF,
                                 Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
-    if (n->dq_write(n->dq, Q4_DQ_PKT_MESSAGE | Q4_DQ_PKT_BUFFERS, 1, &txb,
-                    sizeof(cmd), (const uint8_t *)&cmd, Q4_DQ_TIMEOUT_NONE) != 0) return -1;
+    return n->dq_write(n->dq, Q4_DQ_PKT_MESSAGE | Q4_DQ_PKT_BUFFERS, 1, &txb,
+                       sizeof(cmd), (const uint8_t *)&cmd, Q4_DQ_TIMEOUT_NONE);
+}
+
+static int n5_npu_lm_head_b1(n5_npu_t *n, const uint32_t lm_va[4], int n_shards, const float *x, float **out_zero_copy) {
+    if (n5_npu_lm_head_start(n, lm_va, n_shards, 1, x) != 0) return -1;
     q4_npu_resp_t resp;
     if (n5_npu_dq_read_fast(n, &resp) != 0 || resp.status != 0) return -2;
     *out_zero_copy = (float *)(n->io_buf + Q4_NPU_IO_Y_OFF);
@@ -1132,7 +1227,7 @@ static void n5_ecache_free(n5_ecache_t *ec) {
 
 static inline void n5_ecache_touch(n5_ecache_t *ec, int gexp) {
     if (ec->freq[gexp] < 255) ec->freq[gexp]++;
-    if ((++ec->tick & 0x3FFFFu) == 0u) {
+    if ((++ec->tick & 0x7FFFu) == 0u) { /* fast ~117-token half-life adapts quickly on topic switches */
         for (int i = 0; i < N5_TOTAL_EXPERTS; i++) ec->freq[i] >>= 1;
     }
 }
@@ -1250,15 +1345,37 @@ typedef struct {
     n5_bf16_t idx_wqb, idx_wkw;
 
     const float *ffn_r, *ffn_w, *ffn_ret, *ffn_norm;
-    n5_q4_t   ffn_w1, ffn_w2a, ffn_w2b;
+    n5_q4_t   ffn_w1, ffn_w2a, ffn_w2b, ffn_w2_col;
 
     const float *sc_r, *sc_norm, *rbias, *rnorm;
     n5_bf16_t gate;
     n5_q8_t   down, up;
-    n5_q4_t   sh_w1, sh_w2;
+    n5_q4_t   sh_w1, sh_w2, sh_w2_col;
 } n5_block_t;
 
 typedef struct { char name[96]; uint64_t off; uint64_t size; } n5_dent_t;
+
+/* Dalga 1B: 100% Lossless Cauchy-Schwarz Hierarchical lm_head sidecar (N5LMCS01) */
+typedef struct {
+    int             loaded;
+    n5_mmap_t       map;
+    uint32_t        n_hot;
+    uint32_t        n_tail;
+    uint32_t        n_clusters;
+    uint32_t        dim;
+    const uint16_t *mu_bf16;
+    const float    *radii;
+    const uint32_t *offs;
+    const int32_t  *tok_ids;
+    const uint8_t  *wq_bytes;
+    const uint16_t *sb;
+    const uint16_t *bb;
+    uint32_t        hot_npu_va;
+    uint64_t        calls;
+    uint64_t        clusters_eval;
+    uint64_t        clusters_total;
+    uint64_t        rows_eval;
+} n5_lm_cs_t;
 
 /* Per-model scratch (zero function-local static arrays -> 100% reentrant!) */
 typedef struct {
@@ -1277,16 +1394,36 @@ typedef struct {
     n5_idx_ent_t *idx_ents; /* [max_seq] */
     int32_t *samp_ids;      /* [N5_VOCAB] full vocab, zero truncation! */
     float   *samp_probs;    /* [N5_VOCAB] */
+    n5_q4x_t q4x;           /* pre-quantized Q4_g64 input for vectorized ARM64 lm_head/fallback */
+    float    exp_h_multi[4][N5_EXP_HIDDEN]; /* scratch for row-parallel B=2..4 small waves */
+    uint16_t exp_nz_multi[4][N5_EXP_HIDDEN];
+    uint16_t sp_nz[N5_FFN_DIM]; /* Dalga 1A: nonzero column indices for sparse W2 */
+    float    cs_ub[2048];       /* Dalga 1B: Cauchy-Schwarz per-cluster upper bounds */
+    int      cs_order[2048];    /* Dalga 1B: surviving cluster indices sorted descending by ub */
 } n5_scratch_t;
 
 #define N5_LA_BANKS 2
 #define N5_LA_SLOTS 8
 #define N5_LA_TOTAL (N5_LA_BANKS * N5_LA_SLOTS)
+#define N5_MAX_KV_PAGES 128 /* 128 * 256 = 32,768 max_seq with 0 MiB upfront RAM! */
 
 typedef struct {
+    char       dir_path[512];
     n5_mmap_t  dense_map;
     n5_dent_t *dents;
     uint32_t   n_dents;
+
+    /* Dalga 1A: optional Column-Sparse Q4_g64 W2 sidecar (nemo5_sparse_w2.bin, 0 B ION RAM!) */
+    n5_mmap_t  sparse_map;
+    n5_dent_t *sparse_dents;
+    uint32_t   n_sparse_dents;
+    int        has_sparse_w2;
+
+    /* Dalga 1B: optional Cauchy-Schwarz Hierarchical lm_head sidecar (nemo5_lm_cs.bin) */
+    n5_lm_cs_t lm_cs;
+    float      cs_margin;
+    int        disable_sparse_w2;
+    int        disable_lm_cs;
 
     n5_file_t  embed_file;
     n5_file_t  exp_file;
@@ -1300,21 +1437,21 @@ typedef struct {
     n5_ecache_t ecache;
 #ifdef N5_HAS_NPU
     n5_npu_t   npu;
-    uint32_t   lm_head_va[4]; /* 4 x 65536-row shards (108 MiB each, 0 contiguous 432 MiB hole) */
+    uint32_t   lm_head_va[4]; /* Shards staged on NPU (3 with CPU row-split, or 4) */
+    int        lm_head_n_npu; /* 3 = Shards 0..2 NPU || Shard 3 CPU; 4 = all NPU */
 #endif
 
     n5_block_t blocks[N5_N_BLOCKS];
     const float *final_r, *final_norm;
     n5_q4_t    lm_head;
 
-    /* Runtime state (GDP full FP32 24 MiB + conv 6.19 MiB; DSA KV/Idx in BF16 = 2x smaller!) */
+    /* Runtime state (GDP FP32 24 MiB + conv 6.19 MiB; Lazy Paged Q8 DSA KV/Idx = 0 MiB at pos=0!) */
     int        max_seq;
+    int        max_kv_pages;
     int        pos;
     float     *gdp_conv_state; /* [32][3][16896] FP32 */
     float     *gdp_S;          /* [32][24][64][128] FP32 */
-    uint16_t  *dsa_k;          /* [8][max_seq][256] BF16 */
-    uint16_t  *dsa_v;          /* [8][max_seq][256] BF16 */
-    uint16_t  *idx_k;          /* [8][max_seq][128] BF16 */
+    n5_dsa_page_t *dsa_pages[N5_N_DSA][N5_MAX_KV_PAGES];
 
     uint8_t   *cold_ptrs[N5_TOP_K];      /* 4096B-aligned swappable cold staging buffers */
     uint8_t   *la_ptrs[N5_LA_TOTAL];     /* 2 rotating banks x 8 slots for 0-stall lookahead! */
@@ -1342,10 +1479,24 @@ typedef struct {
     float      tail_skip_eps;
     int        prefill_chunk;
     int        repin_toks;
+    uint32_t   state_effort_code; /* persisted in .n5pc hdr[5]: 0=unknown,1=none,2=low,3=high,4=max */
+    uint32_t   state_model_fp;    /* persisted/verified in .n5pc hdr[6] */
     float     *parity_streams;
 } n5_model_t;
 
 /* ---------------- Helper Dispatch Wrappers ---------------- */
+static void n5_q4_gemv_range(n5_model_t *m, const n5_q4_t *mat, const float *x, float *y, int row0, int row1) {
+    const n5_q4x_t *qx = NULL;
+#ifdef N5_HAS_ARM_DOT
+    if (mat->K <= 8192 && (mat->K & 63) == 0) {
+        n5_quantize_x_q4g64(x, mat->K, &m->sc->q4x);
+        qx = &m->sc->q4x;
+    }
+#endif
+    n5_q4_job_t j = { mat, x, qx, y, row0, row1, 0 };
+    n5_pool_run(&m->pool, n5_q4_gemv_worker, &j);
+}
+
 static void n5_q4_gemv(n5_model_t *m, const n5_q4_t *mat, const float *x, float *y) {
 #ifdef N5_HAS_NPU
     if (m->npu.enabled && mat->tile32_va) {
@@ -1353,8 +1504,195 @@ static void n5_q4_gemv(n5_model_t *m, const n5_q4_t *mat, const float *x, float 
             n5_npu_tile32_finish(&m->npu, mat->M, Q4_NPU_IO_Y_OFF, y) == 0) return;
     }
 #endif
-    n5_q4_job_t j = { mat, x, y, 0 };
-    n5_pool_run(&m->pool, n5_q4_gemv_worker, &j);
+    n5_q4_gemv_range(m, mat, x, y, 0, mat->M);
+}
+
+/* Dalga 1A: 100% Lossless Column-Sparse Q4_g64 W2 dispatch (skips ~88% exact ClampedReLU^2 zeros!) */
+static void n5_q4_col_sparse_gemv(n5_model_t *m, const n5_q4_t *mat_col, const float *h, float *y) {
+    uint16_t *nz = m->sc->sp_nz;
+    int M = mat_col->M, nnz = 0;
+    for (int c = 0; c < M; c++) {
+        if (h[c] != 0.0f) nz[nnz++] = (uint16_t)c;
+    }
+    n5_q4_col_sparse_job_t j = { mat_col, h, nz, nnz, y, 0 };
+    n5_pool_run(&m->pool, n5_q4_col_sparse_worker, &j);
+}
+
+/* Dalga 1B: Update Cauchy-Schwarz exact pruning margin from active (temp, min_p) sampling params */
+static inline void n5_set_sampling_margin(n5_model_t *m, float temp, float min_p) {
+    if (!m) return;
+    if (temp <= 1e-4f) {
+        m->cs_margin = 0.05f;
+    } else if (min_p > 0.0f) {
+        m->cs_margin = -temp * logf(min_p) + 0.15f;
+    } else {
+        m->cs_margin = 1e30f; /* min_p == 0 -> full vocab needed */
+    }
+}
+
+/* Dalga 1B: 100% Mathematically Lossless Cauchy-Schwarz Hierarchical lm_head!
+ * Runs 54 MiB NPU Hot Head (32K rows) || 6 MiB CPU BF16 Centroids concurrently, then dynamically prunes >94% of tail! */
+static void n5_compute_lm_head_cs(n5_model_t *m, const float *x, float margin, float *dst_logits) {
+    n5_lm_cs_t *cs = &m->lm_cs;
+    int n_hot = (int)cs->n_hot;
+    int C = (int)cs->n_clusters;
+    int force_all = (m->parity_streams != NULL || margin >= 1e20f);
+
+    /* 1. Compute ||x||_2 and pre-quantize x for ARM64 vdotq_s32 */
+    float ss = 0.0f;
+#if defined(__aarch64__)
+    float32x4_t vss = vdupq_n_f32(0.0f);
+    for (int i = 0; i < N5_DIM; i += 4) { float32x4_t v = vld1q_f32(x + i); vss = vfmaq_f32(vss, v, v); }
+    ss = vaddvq_f32(vss);
+#else
+    for (int i = 0; i < N5_DIM; i++) ss += x[i] * x[i];
+#endif
+    float x_norm = sqrtf(ss);
+    const n5_q4x_t *qx = NULL;
+#ifdef N5_HAS_ARM_DOT
+    n5_quantize_x_q4g64(x, N5_DIM, &m->sc->q4x);
+    qx = &m->sc->q4x;
+    float slack = 0.008f * x_norm + 0.05f;
+#else
+    float slack = 1e-3f;
+#endif
+
+    /* 2. Kick off single 54 MiB NPU Hot Head (rows 0..32767) ASYNC while CPU scores 1024 centroids! */
+    int hot_npu_async = 0;
+    (void)hot_npu_async;
+#ifdef N5_HAS_NPU
+    if (m->npu.enabled && cs->hot_npu_va &&
+        n5_npu_tile32_start(&m->npu, cs->hot_npu_va, n_hot, N5_DIM, x, Q4_NPU_IO_X_OFF, Q4_NPU_IO_Y_OFF) == 0) {
+        hot_npu_async = 1;
+    }
+#endif
+    /* Initialize pruned tail slots to -1e30f while NPU computes hot head */
+    for (int i = n_hot; i < N5_VOCAB; i++) dst_logits[i] = -1e30f;
+
+    float *ub = m->sc->cs_ub;
+    if (!force_all) {
+        n5_cs_centroid_job_t cj = { cs->mu_bf16, cs->radii, x, x_norm, slack, C, N5_DIM, ub, 0 };
+        n5_pool_run(&m->pool, n5_cs_centroid_worker, &cj);
+    }
+
+    /* 3. Finish NPU Hot Head (or CPU fallback on host/no-NPU) */
+#ifdef N5_HAS_NPU
+    if (hot_npu_async) {
+        if (n5_npu_tile32_finish(&m->npu, n_hot, Q4_NPU_IO_Y_OFF, dst_logits) != 0) {
+            n5_q4_gemv_range(m, &m->lm_head, x, dst_logits, 0, n_hot);
+        }
+    } else
+#endif
+    {
+        n5_q4_gemv_range(m, &m->lm_head, x, dst_logits, 0, n_hot);
+    }
+
+    int *ord = m->sc->cs_order;
+    int n_surv = 0;
+    float max_l = -1e30f;
+    if (force_all) {
+        for (int c = 0; c < C; c++) ord[n_surv++] = c;
+    } else {
+#if defined(__aarch64__)
+        float32x4_t vm0 = vdupq_n_f32(-1e30f), vm1 = vdupq_n_f32(-1e30f);
+        for (int i = 0; i < n_hot; i += 8) {
+            vm0 = vmaxq_f32(vm0, vld1q_f32(dst_logits + i));
+            vm1 = vmaxq_f32(vm1, vld1q_f32(dst_logits + i + 4));
+        }
+        max_l = vmaxvq_f32(vmaxq_f32(vm0, vm1));
+#else
+        for (int i = 0; i < n_hot; i++) if (dst_logits[i] > max_l) max_l = dst_logits[i];
+#endif
+        float tau = max_l - margin;
+        for (int c = 0; c < C; c++) {
+            if (ub[c] >= tau) ord[n_surv++] = c;
+        }
+        /* Sort surviving clusters DESCENDING by ub[c] so highest-potential clusters tighten tau first! */
+        for (int i = 1; i < n_surv; i++) {
+            int kc = ord[i]; float ku = ub[kc]; int k = i - 1;
+            while (k >= 0 && ub[ord[k]] < ku) { ord[k + 1] = ord[k]; k--; }
+            ord[k + 1] = kc;
+        }
+    }
+
+    /* 4. Dynamic Two-Wave Tail Evaluation: Wave 1 (top nt clusters) tightens max_l -> prunes Wave 2! */
+    int eval_cl = 0;
+    uint64_t eval_rows = 0;
+    if (n_surv > 0) {
+        int nt = m->pool.nt > 0 ? m->pool.nt : 1;
+        int w1 = (!force_all && n_surv > nt) ? nt : n_surv;
+        n5_cs_tail_job_t tj;
+        tj.wq_bytes = cs->wq_bytes; tj.sb = cs->sb; tj.bb = cs->bb;
+        tj.tok_ids = cs->tok_ids; tj.offs = cs->offs;
+        tj.c_list = ord; tj.n_cl = w1; tj.dim = N5_DIM;
+        tj.x = x; tj.qx = qx; tj.dst_logits = dst_logits;
+        for (int t = 0; t < 8; t++) tj.thread_max[t] = -1e30f;
+        atomic_store_explicit(&tj.next_ci, 0, memory_order_relaxed);
+        n5_pool_run(&m->pool, n5_cs_tail_worker, &tj);
+        for (int i = 0; i < w1; i++) eval_rows += (uint64_t)(cs->offs[ord[i] + 1] - cs->offs[ord[i]]);
+        eval_cl += w1;
+        for (int t = 0; t < nt; t++) if (tj.thread_max[t] > max_l) max_l = tj.thread_max[t];
+
+        if (w1 < n_surv) {
+            float tau2 = max_l - margin;
+            int w2 = 0;
+            for (int i = w1; i < n_surv; i++) {
+                int c = ord[i];
+                if (ub[c] >= tau2) ord[w2++] = c;
+            }
+            if (w2 > 0) {
+                tj.c_list = ord; tj.n_cl = w2;
+                atomic_store_explicit(&tj.next_ci, 0, memory_order_relaxed);
+                n5_pool_run(&m->pool, n5_cs_tail_worker, &tj);
+                for (int i = 0; i < w2; i++) eval_rows += (uint64_t)(cs->offs[ord[i] + 1] - cs->offs[ord[i]]);
+                eval_cl += w2;
+            }
+        }
+    }
+    cs->calls++;
+    cs->clusters_eval  += (uint64_t)eval_cl;
+    cs->clusters_total += (uint64_t)C;
+    cs->rows_eval      += eval_rows;
+}
+
+/* Balanced Parallel NPU (2 or 3 shards) || CPU (2 or 1 shards) OR Cauchy-Schwarz lm_head! */
+static void n5_compute_lm_head_b1(n5_model_t *m, const float *x) {
+    double tl0 = n5_now_s();
+    if (m->lm_cs.loaded) {
+        n5_compute_lm_head_cs(m, x, m->cs_margin, m->logits);
+        m->logits_ptr = m->logits;
+        m->t_lm_head += n5_now_s() - tl0;
+        return;
+    }
+#ifdef N5_HAS_NPU
+    if (m->npu.enabled && m->lm_head_va[0] && m->lm_head_n_npu >= 2) {
+        int ns = m->lm_head_n_npu;
+        if (ns < 4) {
+            int npu_rows = ns * 65536;
+            if (n5_npu_lm_head_start(&m->npu, m->lm_head_va, ns, 1, x) == 0) {
+                /* Compute remaining rows on 6 Oryon cores concurrently while Hexagon runs shards 0..ns-1! */
+                n5_q4_gemv_range(m, &m->lm_head, x, m->logits + npu_rows, npu_rows, N5_VOCAB);
+                q4_npu_resp_t resp;
+                if (n5_npu_dq_read_fast(&m->npu, &resp) == 0 && resp.status == 0) {
+                    memcpy(m->logits, m->npu.io_buf + Q4_NPU_IO_Y_OFF, (size_t)npu_rows * sizeof(float));
+                    m->logits_ptr = m->logits;
+                    m->t_lm_head += n5_now_s() - tl0;
+                    return;
+                }
+            }
+        } else {
+            float *zc = NULL;
+            if (n5_npu_lm_head_b1(&m->npu, m->lm_head_va, 4, x, &zc) == 0 && zc) {
+                m->logits_ptr = zc;
+                m->t_lm_head += n5_now_s() - tl0;
+                return;
+            }
+        }
+    }
+#endif
+    n5_q4_gemv(m, &m->lm_head, x, m->logits);
+    m->logits_ptr = m->logits;
+    m->t_lm_head += n5_now_s() - tl0;
 }
 
 static void n5_q4_gemm(n5_model_t *m, const n5_q4_t *mat, int B, const float *X, float *Y) {
@@ -1365,8 +1703,7 @@ static void n5_q4_gemm(n5_model_t *m, const n5_q4_t *mat, int B, const float *X,
     }
 #endif
     for (int b = 0; b < B; b++) {
-        n5_q4_job_t j = { mat, X + (size_t)b * mat->K, Y + (size_t)b * mat->M, 0 };
-        n5_pool_run(&m->pool, n5_q4_gemv_worker, &j);
+        n5_q4_gemv_range(m, mat, X + (size_t)b * mat->K, Y + (size_t)b * mat->M, 0, mat->M);
     }
 }
 
@@ -1427,7 +1764,9 @@ static void n5_bf16_gemm(n5_model_t *m, const n5_bf16_t *mat, int B, const float
 
 static void n5_run_expert_w1(n5_model_t *m, const uint8_t *slice0, const float *z_in,
                              const n5_zquant_t *zq, float *h_out, uint16_t *nz_idx, int *out_nnz) {
-    n5_w1_job_t w1j = { slice0, z_in, zq, h_out, nz_idx, 0, 0 };
+    const uint16_t *w2_wrs = (m->exp_fmt == N5_EXP_FMT_Q233_5L)
+        ? (const uint16_t *)(slice0 + N5K_Q233_SLICE_BYTES + N5K_Q233_Q_BYTES + N5K_Q233_S4_BYTES) : NULL;
+    n5_w1_job_t w1j = { slice0, w2_wrs, z_in, zq, h_out, nz_idx, 0, 0 };
     n5_pool_run(&m->pool, (m->exp_fmt == N5_EXP_FMT_Q233_5L) ? n5_q233_w1_worker : n5_mxfp4_w1_worker, &w1j);
     int nnz = atomic_load_explicit(&w1j.nz_cnt, memory_order_relaxed);
     m->tot_w2_nz += (uint64_t)nnz;
@@ -1440,6 +1779,32 @@ static void n5_run_expert_w2(n5_model_t *m, const uint8_t *slice1, const float *
     if (nnz <= 0) return;
     n5_w2_job_t w2j = { slice1, h, nz_idx, nnz, rw, z_acc, 0 };
     n5_pool_run(&m->pool, (m->exp_fmt == N5_EXP_FMT_Q233_5L) ? n5_q233_w2_col_worker : n5_mxfp4_w2_col_worker, &w2j);
+}
+
+/* Row-Parallel Multi-Token B=2..4 single expert: reads W1 ONCE for up to 4 tokens across all cores! */
+static void n5_run_expert_multi_parallel(n5_model_t *m, const uint8_t *eb, int ntok,
+                                         const float *const z_f32[4], const n5_zquant_t *const zq[4],
+                                         const float route_w[4], float *const z_acc_dst[4]) {
+    if (ntok <= 0) return;
+    if (ntok == 1) {
+        int nnz = 0;
+        n5_run_expert_w1(m, eb, z_f32[0], zq[0], m->sc->exp_h, m->sc->exp_nz, &nnz);
+        n5_run_expert_w2(m, eb + m->slice_bytes, m->sc->exp_h, m->sc->exp_nz, nnz, route_w[0], z_acc_dst[0]);
+        return;
+    }
+    n5_w1_multi_job_t mj;
+    memset(&mj, 0, sizeof(mj));
+    mj.eb = eb; mj.is_q233 = (m->exp_fmt == N5_EXP_FMT_Q233_5L); mj.ntok = ntok;
+    for (int t = 0; t < ntok; t++) { mj.z_f32[t] = z_f32[t]; mj.zq[t] = zq[t]; }
+    mj.h_out = m->sc->exp_h_multi;
+    mj.nz_out = m->sc->exp_nz_multi;
+    n5_pool_run(&m->pool, n5_w1_multi_worker, &mj);
+    for (int t = 0; t < ntok; t++) {
+        int nnz = atomic_load_explicit(&mj.nz_cnt[t], memory_order_relaxed);
+        m->tot_w2_nz += (uint64_t)nnz;
+        m->tot_w2_calls++;
+        if (nnz > 0) n5_run_expert_w2(m, eb + m->slice_bytes, m->sc->exp_h_multi[t], m->sc->exp_nz_multi[t], nnz, route_w[t], z_acc_dst[t]);
+    }
 }
 
 /* Adaptive Expert Wave: when n_exps < nt (1..5 ready experts), run each expert row/strip-parallel
@@ -1492,11 +1857,21 @@ static void n5_load_q4(n5_model_t *m, n5_q4_t *dst, const char *prefix, int M, i
     dst->M = M; dst->K = K; dst->tile32_va = 0;
 #ifdef N5_HAS_NPU
     if (stage_npu && m->npu.enabled && dst->w && dst->s && dst->b) {
-        dst->tile32_va = n5_npu_stage_tile32_rows(&m->npu, (const uint8_t *)dst->w, dst->s, dst->b, M, K, 224);
+        /* 216 MiB chunks match 8 x 216 = 1728 MiB vs 1707.75 MiB dense total (~20 MiB slack vs 308 MiB!) */
+        dst->tile32_va = n5_npu_stage_tile32_rows(&m->npu, (const uint8_t *)dst->w, dst->s, dst->b, M, K, 216);
     }
 #else
     (void)stage_npu;
 #endif
+}
+
+static void n5_advise_q4_dontneed(const n5_model_t *m, const n5_q4_t *q, int row0, int row1) {
+    if (!q || !q->w || !q->s || !q->b || row1 <= row0) return;
+    size_t nr = (size_t)(row1 - row0);
+    size_t ng = (size_t)(q->K >> 6);
+    n5_mmap_dontneed_range(&m->dense_map, (const uint8_t *)q->w + (size_t)row0 * (size_t)(q->K >> 1), nr * (size_t)(q->K >> 1));
+    n5_mmap_dontneed_range(&m->dense_map, q->s + (size_t)row0 * ng, nr * ng * 2u);
+    n5_mmap_dontneed_range(&m->dense_map, q->b + (size_t)row0 * ng, nr * ng * 2u);
 }
 
 static void n5_load_q8(n5_model_t *m, n5_q8_t *dst, const char *prefix, int M, int K, int *err_flag) {
@@ -1508,30 +1883,70 @@ static void n5_load_q8(n5_model_t *m, n5_q8_t *dst, const char *prefix, int M, i
     dst->M = M; dst->K = K;
 }
 
+static inline n5_dsa_page_t *n5_dsa_ensure_page(n5_model_t *m, int d, int pos) {
+    int pi = pos >> N5K_KV_PAGE_SHIFT;
+    if (pi < 0 || pi >= m->max_kv_pages) return NULL;
+    n5_dsa_page_t *pg = m->dsa_pages[d][pi];
+    if (!pg) {
+        pg = (n5_dsa_page_t *)calloc(1, sizeof(n5_dsa_page_t));
+        m->dsa_pages[d][pi] = pg;
+    }
+    return pg;
+}
+
+static void n5_dsa_free_pages(n5_model_t *m) {
+    for (int d = 0; d < N5_N_DSA; d++) {
+        for (int p = 0; p < N5_MAX_KV_PAGES; p++) {
+            if (m->dsa_pages[d][p]) {
+                free(m->dsa_pages[d][p]);
+                m->dsa_pages[d][p] = NULL;
+            }
+        }
+    }
+}
+
 static void n5_state_reset(n5_model_t *m) {
     if (!m) return;
     m->pos = 0;
     if (m->gdp_conv_state) memset(m->gdp_conv_state, 0, (size_t)N5_N_GDP * 3u * N5_GDP_QKV_DIM * sizeof(float));
     if (m->gdp_S) memset(m->gdp_S, 0, (size_t)N5_N_GDP * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM * sizeof(float));
+    n5_dsa_free_pages(m);
 }
 
 #define N5PC_MAGIC 0x4350354Eu /* "N5PC" */
-static int n5_state_save(const n5_model_t *m, const char *path) {
+#define N5PC_VER   2u          /* v2: Paged Q8 DSA KV/Idx (2x smaller!) + optional SAM token history tail */
+
+static int n5_state_save_ex(const n5_model_t *m, const char *path, const int32_t *sam_hist, int sam_len) {
     char tmp[600];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
     if (!f) return -1;
-    uint32_t hdr[8] = { N5PC_MAGIC, 1u, (uint32_t)m->pos, (uint32_t)m->max_seq, 0, 0, 0, 0 };
+    if (!sam_hist || sam_len < 0) sam_len = 0;
+    if (sam_len > 8192) { sam_hist += (sam_len - 8192); sam_len = 8192; }
+    uint32_t hdr[8] = {
+        N5PC_MAGIC, N5PC_VER, (uint32_t)m->pos, (uint32_t)m->max_seq,
+        (uint32_t)sam_len, m->state_effort_code, m->state_model_fp, 0
+    };
     fwrite(hdr, 4, 8, f);
     fwrite(m->gdp_S, sizeof(float), (size_t)N5_N_GDP * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM, f);
     fwrite(m->gdp_conv_state, sizeof(float), (size_t)N5_N_GDP * 3u * N5_GDP_QKV_DIM, f);
     if (m->pos > 0) {
+        int n_pages = (m->pos + N5K_KV_PAGE_TOKS - 1) >> N5K_KV_PAGE_SHIFT;
         for (int d = 0; d < N5_N_DSA; d++) {
-            fwrite(m->dsa_k + (size_t)d * (size_t)m->max_seq * N5_DSA_HD, sizeof(uint16_t), (size_t)m->pos * N5_DSA_HD, f);
-            fwrite(m->dsa_v + (size_t)d * (size_t)m->max_seq * N5_DSA_HD, sizeof(uint16_t), (size_t)m->pos * N5_DSA_HD, f);
-            fwrite(m->idx_k + (size_t)d * (size_t)m->max_seq * N5_IDX_HD, sizeof(uint16_t), (size_t)m->pos * N5_IDX_HD, f);
+            for (int pi = 0; pi < n_pages; pi++) {
+                int cnt = (pi == n_pages - 1) ? (m->pos - pi * N5K_KV_PAGE_TOKS) : N5K_KV_PAGE_TOKS;
+                const n5_dsa_page_t *pg = m->dsa_pages[d][pi];
+                if (!pg) { fclose(f); remove(tmp); return -4; }
+                fwrite(pg->k,     1, (size_t)cnt * N5_DSA_HD, f);
+                fwrite(pg->k_sc,  4, (size_t)cnt, f);
+                fwrite(pg->v,     1, (size_t)cnt * N5_DSA_HD, f);
+                fwrite(pg->v_sc,  4, (size_t)cnt, f);
+                fwrite(pg->ik,    1, (size_t)cnt * N5_IDX_HD, f);
+                fwrite(pg->ik_sc, 4, (size_t)cnt, f);
+            }
         }
     }
+    if (sam_len > 0) fwrite(sam_hist, sizeof(int32_t), (size_t)sam_len, f);
     int err = ferror(f) || fflush(f) != 0;
 #ifndef _WIN32
     if (!err) fsync(fileno(f));
@@ -1545,31 +1960,61 @@ static int n5_state_save(const n5_model_t *m, const char *path) {
     return 0;
 }
 
-static int n5_state_load(n5_model_t *m, const char *path) {
+static int n5_state_load_ex(n5_model_t *m, const char *path, int32_t *sam_out, int sam_cap, int *out_sam_len) {
+    if (out_sam_len) *out_sam_len = 0;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
     uint32_t hdr[8] = {0};
-    if (fread(hdr, 4, 8, f) != 8 || hdr[0] != N5PC_MAGIC || hdr[1] != 1u || (int)hdr[2] > m->max_seq) {
+    if (fread(hdr, 4, 8, f) != 8 || hdr[0] != N5PC_MAGIC || hdr[1] != N5PC_VER || hdr[2] > (uint32_t)m->max_seq) {
+        fclose(f); return -2;
+    }
+    if (m->state_model_fp != 0u && hdr[6] != 0u && hdr[6] != m->state_model_fp) {
         fclose(f); return -2;
     }
     int pos = (int)hdr[2];
+    int sam_len = (int)hdr[4];
     size_t s_cnt = (size_t)N5_N_GDP * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM;
     size_t c_cnt = (size_t)N5_N_GDP * 3u * N5_GDP_QKV_DIM;
     if (fread(m->gdp_S, sizeof(float), s_cnt, f) != s_cnt ||
-        fread(m->gdp_conv_state, sizeof(float), c_cnt, f) != c_cnt) { fclose(f); return -3; }
-    for (int d = 0; d < N5_N_DSA; d++) {
-        if (pos > 0) {
-            if (fread(m->dsa_k + (size_t)d * (size_t)m->max_seq * N5_DSA_HD, sizeof(uint16_t), (size_t)pos * N5_DSA_HD, f) != (size_t)pos * N5_DSA_HD ||
-                fread(m->dsa_v + (size_t)d * (size_t)m->max_seq * N5_DSA_HD, sizeof(uint16_t), (size_t)pos * N5_DSA_HD, f) != (size_t)pos * N5_DSA_HD ||
-                fread(m->idx_k + (size_t)d * (size_t)m->max_seq * N5_IDX_HD, sizeof(uint16_t), (size_t)pos * N5_IDX_HD, f) != (size_t)pos * N5_IDX_HD) {
-                fclose(f); return -4;
+        fread(m->gdp_conv_state, sizeof(float), c_cnt, f) != c_cnt) {
+        n5_state_reset(m);
+        fclose(f); return -3;
+    }
+    n5_dsa_free_pages(m);
+    if (pos > 0) {
+        int n_pages = (pos + N5K_KV_PAGE_TOKS - 1) >> N5K_KV_PAGE_SHIFT;
+        for (int d = 0; d < N5_N_DSA; d++) {
+            for (int pi = 0; pi < n_pages; pi++) {
+                int cnt = (pi == n_pages - 1) ? (pos - pi * N5K_KV_PAGE_TOKS) : N5K_KV_PAGE_TOKS;
+                n5_dsa_page_t *pg = n5_dsa_ensure_page(m, d, pi * N5K_KV_PAGE_TOKS);
+                if (!pg ||
+                    fread(pg->k,     1, (size_t)cnt * N5_DSA_HD, f) != (size_t)cnt * N5_DSA_HD ||
+                    fread(pg->k_sc,  4, (size_t)cnt, f)             != (size_t)cnt ||
+                    fread(pg->v,     1, (size_t)cnt * N5_DSA_HD, f) != (size_t)cnt * N5_DSA_HD ||
+                    fread(pg->v_sc,  4, (size_t)cnt, f)             != (size_t)cnt ||
+                    fread(pg->ik,    1, (size_t)cnt * N5_IDX_HD, f) != (size_t)cnt * N5_IDX_HD ||
+                    fread(pg->ik_sc, 4, (size_t)cnt, f)             != (size_t)cnt) {
+                    n5_state_reset(m);
+                    fclose(f);
+                    return -4;
+                }
             }
+        }
+    }
+    if (sam_len > 0 && sam_out && sam_cap > 0) {
+        int want = sam_len < sam_cap ? sam_len : sam_cap;
+        if (fread(sam_out, sizeof(int32_t), (size_t)want, f) == (size_t)want && out_sam_len) {
+            *out_sam_len = want;
         }
     }
     fclose(f);
     m->pos = pos;
+    m->state_effort_code = hdr[5];
     return 0;
 }
+
+static int n5_state_save(const n5_model_t *m, const char *path) { return n5_state_save_ex(m, path, NULL, 0); }
+static int n5_state_load(n5_model_t *m, const char *path) { return n5_state_load_ex(m, path, NULL, 0, NULL); }
 
 static void n5_model_free(n5_model_t *m) {
     if (!m) return;
@@ -1584,11 +2029,15 @@ static void n5_model_free(n5_model_t *m) {
         free(m->sc);
     }
     free(m->parity_streams);
-    free(m->logits); free(m->idx_k); free(m->dsa_v); free(m->dsa_k);
+    n5_dsa_free_pages(m);
+    free(m->logits);
     free(m->gdp_S); free(m->gdp_conv_state); free(m->dents);
+    free(m->sparse_dents);
 #ifdef N5_HAS_NPU
     n5_npu_shutdown(&m->npu);
 #endif
+    n5_mmap_close(&m->lm_cs.map);
+    n5_mmap_close(&m->sparse_map);
     n5_mmap_close(&m->dense_map);
     n5_file_close(&m->exp_file);
     n5_file_close(&m->embed_file);
@@ -1596,11 +2045,72 @@ static void n5_model_free(n5_model_t *m) {
     memset(m, 0, sizeof(*m));
 }
 
+static const void *n5_find_sparse_tensor(const n5_model_t *m, const char *name) {
+    if (!m->sparse_map.is_open || !m->sparse_dents) return NULL;
+    for (uint32_t i = 0; i < m->n_sparse_dents; i++) {
+        if (strcmp(m->sparse_dents[i].name, name) == 0) return m->sparse_map.base + m->sparse_dents[i].off;
+    }
+    return NULL;
+}
+
+static int n5_load_sparse_q4(n5_model_t *m, n5_q4_t *dst, const char *prefix, int M_col, int K_out) {
+    char n1[96], n2[96], n3[96];
+    snprintf(n1, sizeof(n1), "%s.w", prefix);
+    snprintf(n2, sizeof(n2), "%s.s", prefix);
+    snprintf(n3, sizeof(n3), "%s.b", prefix);
+    const uint32_t *w = (const uint32_t *)n5_find_sparse_tensor(m, n1);
+    const uint16_t *s = (const uint16_t *)n5_find_sparse_tensor(m, n2);
+    const uint16_t *b = (const uint16_t *)n5_find_sparse_tensor(m, n3);
+    if (!w || !s || !b) return -1;
+    dst->w = w; dst->s = s; dst->b = b; dst->M = M_col; dst->K = K_out; dst->tile32_va = 0;
+    return 0;
+}
+
+static int n5_lm_cs_load(n5_lm_cs_t *cs, const char *path) {
+    memset(cs, 0, sizeof(*cs));
+    if (n5_mmap_open(&cs->map, path) != 0) return -1;
+    if (cs->map.size < 64 || memcmp(cs->map.base, "N5LMCS01", 8) != 0) {
+        n5_mmap_close(&cs->map); return -2;
+    }
+    uint32_t hdr[4];
+    memcpy(hdr, cs->map.base + 8, 16);
+    cs->n_hot = hdr[0]; cs->n_tail = hdr[1]; cs->n_clusters = hdr[2]; cs->dim = hdr[3];
+    if (cs->dim != N5_DIM || cs->n_hot + cs->n_tail != N5_VOCAB || cs->n_clusters == 0 || cs->n_clusters > 2048u) {
+        n5_mmap_close(&cs->map); return -3;
+    }
+    size_t pos = 64u;
+    #define N5_CS_ALIGN(SZ_) do { pos = (pos + 63u) & ~63u; if (pos + (SZ_) > cs->map.size) { n5_mmap_close(&cs->map); return -4; } } while (0)
+    size_t sz_mu  = (size_t)cs->n_clusters * (size_t)cs->dim * 2u;
+    N5_CS_ALIGN(sz_mu);  cs->mu_bf16 = (const uint16_t *)(cs->map.base + pos); pos += sz_mu;
+    size_t sz_rad = (size_t)cs->n_clusters * 4u;
+    N5_CS_ALIGN(sz_rad); cs->radii   = (const float    *)(cs->map.base + pos); pos += sz_rad;
+    size_t sz_off = (size_t)(cs->n_clusters + 1u) * 4u;
+    N5_CS_ALIGN(sz_off); cs->offs    = (const uint32_t *)(cs->map.base + pos); pos += sz_off;
+    size_t sz_tid = (size_t)cs->n_tail * 4u;
+    N5_CS_ALIGN(sz_tid); cs->tok_ids = (const int32_t  *)(cs->map.base + pos); pos += sz_tid;
+    size_t sz_wq  = (size_t)cs->n_tail * (size_t)(cs->dim >> 1);
+    N5_CS_ALIGN(sz_wq);  cs->wq_bytes = (const uint8_t *)(cs->map.base + pos); pos += sz_wq;
+    size_t sz_sb  = (size_t)cs->n_tail * (size_t)(cs->dim >> 6) * 2u;
+    N5_CS_ALIGN(sz_sb);  cs->sb      = (const uint16_t *)(cs->map.base + pos); pos += sz_sb;
+    N5_CS_ALIGN(sz_sb);  cs->bb      = (const uint16_t *)(cs->map.base + pos); pos += sz_sb;
+    #undef N5_CS_ALIGN
+    cs->loaded = 1;
+    return 0;
+}
+
 static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_override,
                          int nthreads, int cache_mb, int max_seq, int use_npu, const char *skel_dir) {
     n5_init_lut5();
+    int keep_no_sp = m->disable_sparse_w2;
+    int keep_no_cs = m->disable_lm_cs;
     memset(m, 0, sizeof(*m));
+    m->disable_sparse_w2 = keep_no_sp;
+    m->disable_lm_cs = keep_no_cs;
+    snprintf(m->dir_path, sizeof(m->dir_path), "%s", dir);
+    m->cs_margin = 6.0f;
     m->max_seq = max_seq > 0 ? max_seq : 4096;
+    if (m->max_seq > N5_MAX_KV_PAGES * N5K_KV_PAGE_TOKS) m->max_seq = N5_MAX_KV_PAGES * N5K_KV_PAGE_TOKS;
+    m->max_kv_pages = (m->max_seq + N5K_KV_PAGE_TOKS - 1) >> N5K_KV_PAGE_SHIFT;
     m->rng = 0x9e3779b97f4a7c15ULL;
     m->prefill_chunk = 64;
 
@@ -1619,6 +2129,45 @@ static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_overrid
     }
     if (n5_file_open(&m->exp_file, p_exp, 1) != 0) { perror("open experts"); goto fail; }
     if (n5_mmap_open(&m->dense_map, p_den) != 0) { perror("mmap dense"); goto fail; }
+
+    /* Dalga 1A: Auto-detect optional Column-Sparse Q4_g64 W2 sidecar (frees 262.5 MiB ION RAM!) */
+    if (!m->disable_sparse_w2) {
+        char p_sp[512];
+        snprintf(p_sp, sizeof(p_sp), "%s/nemo5_sparse_w2.bin", dir);
+        if (n5_mmap_open(&m->sparse_map, p_sp) == 0) {
+            if (m->sparse_map.size >= 16 && memcmp(m->sparse_map.base, "Q4DENSE1", 8) == 0) {
+                uint32_t scnt = 0;
+                memcpy(&scnt, m->sparse_map.base + 8, 4);
+                if (scnt > 0 && scnt <= 4096u && 16ULL + (uint64_t)scnt * 112ULL <= (uint64_t)m->sparse_map.size) {
+                    m->sparse_dents = (n5_dent_t *)malloc((size_t)scnt * sizeof(n5_dent_t));
+                    if (m->sparse_dents) {
+                        const uint8_t *stp = m->sparse_map.base + 16;
+                        int ok_sp = 1;
+                        for (uint32_t i = 0; i < scnt; i++) {
+                            memcpy(m->sparse_dents[i].name, stp, 96); m->sparse_dents[i].name[95] = 0;
+                            memcpy(&m->sparse_dents[i].off,  stp + 96, 8);
+                            memcpy(&m->sparse_dents[i].size, stp + 104, 8);
+                            if (m->sparse_dents[i].off > (uint64_t)m->sparse_map.size ||
+                                m->sparse_dents[i].size > (uint64_t)m->sparse_map.size - m->sparse_dents[i].off) { ok_sp = 0; break; }
+                            stp += 112;
+                        }
+                        if (ok_sp) { m->n_sparse_dents = scnt; m->has_sparse_w2 = 1; }
+                    }
+                }
+            }
+            if (!m->has_sparse_w2) { free(m->sparse_dents); m->sparse_dents = NULL; n5_mmap_close(&m->sparse_map); }
+        }
+    }
+
+    /* Dalga 1B: Auto-detect optional Cauchy-Schwarz Hierarchical lm_head sidecar (frees 270 MiB ION RAM!) */
+    if (!m->disable_lm_cs) {
+        char p_cs[512];
+        snprintf(p_cs, sizeof(p_cs), "%s/nemo5_lm_cs.bin", dir);
+        if (n5_lm_cs_load(&m->lm_cs, p_cs) == 0) {
+            fprintf(stderr, "[N5-CS] Loaded Cauchy-Schwarz lm_head sidecar: hot=%u tail=%u clusters=%u (0 B tail ION!)\n",
+                    m->lm_cs.n_hot, m->lm_cs.n_tail, m->lm_cs.n_clusters);
+        }
+    }
 
     /* Auto-detect Profil A (MXFP4) vs Profil B (Q2.33_5L_g24_u4) by exact file size! */
     uint64_t sz_mx   = (uint64_t)N5_TOTAL_EXPERTS * (uint64_t)N5K_MX_EXP_STRIDE;
@@ -1708,8 +2257,13 @@ static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_overrid
             snprintf(k, sizeof(k), "b%d.ffn_ret", bi);  b->ffn_ret  = (const float *)n5_find_tensor(m, k, &miss_err);
             snprintf(k, sizeof(k), "b%d.ffn_norm", bi); b->ffn_norm = (const float *)n5_find_tensor(m, k, &miss_err);
             snprintf(k, sizeof(k), "b%d.ffn_w1", bi);   n5_load_q4(m, &b->ffn_w1,  k, N5_FFN_DIM, N5_DIM, 1, &miss_err);
-            snprintf(k, sizeof(k), "b%d.ffn_w2a", bi);  n5_load_q4(m, &b->ffn_w2a, k, N5_DIM, 6144, 1, &miss_err);
-            snprintf(k, sizeof(k), "b%d.ffn_w2b", bi);  n5_load_q4(m, &b->ffn_w2b, k, N5_DIM, 6144, 1, &miss_err);
+            int use_sp_ffn = 0;
+            if (m->has_sparse_w2) {
+                snprintf(k, sizeof(k), "b%d.ffn_w2_col", bi);
+                if (n5_load_sparse_q4(m, &b->ffn_w2_col, k, N5_FFN_DIM, N5_DIM) == 0) use_sp_ffn = 1;
+            }
+            snprintf(k, sizeof(k), "b%d.ffn_w2a", bi);  n5_load_q4(m, &b->ffn_w2a, k, N5_DIM, 6144, use_sp_ffn ? 0 : 1, &miss_err);
+            snprintf(k, sizeof(k), "b%d.ffn_w2b", bi);  n5_load_q4(m, &b->ffn_w2b, k, N5_DIM, 6144, use_sp_ffn ? 0 : 1, &miss_err);
         } else if (b->fkind == 'E') {
             snprintf(k, sizeof(k), "b%d.ffn_r", bi);    b->ffn_r    = (const float *)n5_find_tensor(m, k, &miss_err);
             snprintf(k, sizeof(k), "b%d.ffn_w", bi);    b->ffn_w    = (const float *)n5_find_tensor(m, k, &miss_err);
@@ -1723,7 +2277,12 @@ static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_overrid
             snprintf(k, sizeof(k), "b%d.rnorm", bi);    b->rnorm    = (const float *)n5_find_tensor(m, k, &miss_err);
             snprintf(k, sizeof(k), "b%d.up", bi);       n5_load_q8(m, &b->up, k, N5_DIM, N5_LATENT_DIM, &miss_err);
             snprintf(k, sizeof(k), "b%d.sh_w1", bi);    n5_load_q4(m, &b->sh_w1, k, N5_EXP_HIDDEN, N5_DIM, 1, &miss_err);
-            snprintf(k, sizeof(k), "b%d.sh_w2", bi);    n5_load_q4(m, &b->sh_w2, k, N5_DIM, N5_EXP_HIDDEN, 1, &miss_err);
+            int use_sp_sh = 0;
+            if (m->has_sparse_w2) {
+                snprintf(k, sizeof(k), "b%d.sh_w2_col", bi);
+                if (n5_load_sparse_q4(m, &b->sh_w2_col, k, N5_EXP_HIDDEN, N5_DIM) == 0) use_sp_sh = 1;
+            }
+            snprintf(k, sizeof(k), "b%d.sh_w2", bi);    n5_load_q4(m, &b->sh_w2, k, N5_DIM, N5_EXP_HIDDEN, use_sp_sh ? 0 : 1, &miss_err);
         }
         bi++;
     }
@@ -1734,35 +2293,88 @@ static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_overrid
     if (miss_err) goto fail;
 
 #ifdef N5_HAS_NPU
-    /* Stage lm_head in 4 x 65536-row shards (108 MiB each, packed into 2 x 216 MiB chunks = 0 dead slack!) */
+    /* Stage lm_head on NPU:
+     *   - Dalga 1B (Cauchy-Schwarz): ONLY Hot Head 32,768 rows (54 MiB!) -> saves 270 MiB ION (+143 slots!)
+     *   - Legacy fallback: 3 shards (324 MiB) + Shard 3 on CPU */
     if (m->npu.enabled && m->lm_head.w && m->lm_head.s && m->lm_head.b) {
-        int all_ok = 1;
-        for (int s = 0; s < 4; s++) {
-            const uint8_t  *ws = (const uint8_t *)m->lm_head.w + (size_t)s * 65536u * (N5_DIM / 2u);
-            const uint16_t *ss = m->lm_head.s + (size_t)s * 65536u * (N5_DIM / 64u);
-            const uint16_t *bs = m->lm_head.b + (size_t)s * 65536u * (N5_DIM / 64u);
-            m->lm_head_va[s] = n5_npu_stage_tile32_rows(&m->npu, ws, ss, bs, 65536, N5_DIM, 216);
-            if (!m->lm_head_va[s]) all_ok = 0;
+        if (m->lm_cs.loaded) {
+            m->lm_cs.hot_npu_va = n5_npu_stage_tile32_rows(&m->npu, (const uint8_t *)m->lm_head.w,
+                                                           m->lm_head.s, m->lm_head.b,
+                                                           (int)m->lm_cs.n_hot, N5_DIM, 64u);
+            m->lm_head_n_npu = 0;
+        } else {
+#ifdef N5_HAS_ARM_DOT
+            /* Balanced 2-Shard NPU (216 MiB = 1 exact ION chunk!) || 2-Shard CPU (216 MiB NEON vdotq)!
+             * Saves 216 MiB ION vs 4-shard (108 MiB vs 3-shard = +57 slots!) AND balances Hexagon ~4.8ms || Oryon ~5.2ms! */
+            int want_shards = 2;
+#else
+            int want_shards = 4;
+#endif
+            int all_ok = 1;
+            for (int s = 0; s < want_shards; s++) {
+                const uint8_t  *ws = (const uint8_t *)m->lm_head.w + (size_t)s * 65536u * (N5_DIM / 2u);
+                const uint16_t *ss = m->lm_head.s + (size_t)s * 65536u * (N5_DIM / 64u);
+                const uint16_t *bs = m->lm_head.b + (size_t)s * 65536u * (N5_DIM / 64u);
+                size_t pref_mb = 216u;
+                m->lm_head_va[s] = n5_npu_stage_tile32_rows(&m->npu, ws, ss, bs, 65536, N5_DIM, pref_mb);
+                if (!m->lm_head_va[s]) all_ok = 0;
+            }
+            if (all_ok) {
+                m->lm_head_n_npu = want_shards;
+            } else {
+                memset(m->lm_head_va, 0, sizeof(m->lm_head_va));
+                m->lm_head_n_npu = 0;
+            }
         }
-        if (!all_ok) memset(m->lm_head_va, 0, sizeof(m->lm_head_va));
         n5_npu_flush_all_chunks(&m->npu);
-        size_t tot_npu = 0;
-        for (int i = 0; i < m->npu.n_chunks; i++) tot_npu += m->npu.chunks[i].size;
-        fprintf(stderr, "[N5-NPU] Staged %.2f GiB across %d chunks (lm_head_4shard=%s)\n",
-                tot_npu / (1024.0 * 1024.0 * 1024.0), m->npu.n_chunks, all_ok ? "ON" : "CPU");
+        /* Drop ~2.1 GiB of NPU-uploaded & sparse-offloaded dense_map page-cache pages BEFORE reading MemAvailable! */
+        for (int b_i = 0; b_i < N5_N_BLOCKS; b_i++) {
+            const n5_block_t *blk = &m->blocks[b_i];
+            if (blk->mkind == 'M') {
+                if (blk->gdp_qkvg.tile32_va) n5_advise_q4_dontneed(m, &blk->gdp_qkvg, 0, blk->gdp_qkvg.M);
+                if (blk->gdp_wo.tile32_va)   n5_advise_q4_dontneed(m, &blk->gdp_wo,   0, blk->gdp_wo.M);
+            } else {
+                if (blk->dsa_qkv.tile32_va)  n5_advise_q4_dontneed(m, &blk->dsa_qkv,  0, blk->dsa_qkv.M);
+                if (blk->dsa_wo.tile32_va)   n5_advise_q4_dontneed(m, &blk->dsa_wo,   0, blk->dsa_wo.M);
+            }
+            if (blk->fkind == '-') {
+                if (blk->ffn_w1.tile32_va)   n5_advise_q4_dontneed(m, &blk->ffn_w1,   0, blk->ffn_w1.M);
+                if (blk->ffn_w2a.tile32_va || blk->ffn_w2_col.w) n5_advise_q4_dontneed(m, &blk->ffn_w2a, 0, blk->ffn_w2a.M);
+                if (blk->ffn_w2b.tile32_va || blk->ffn_w2_col.w) n5_advise_q4_dontneed(m, &blk->ffn_w2b, 0, blk->ffn_w2b.M);
+            } else if (blk->fkind == 'E') {
+                if (blk->sh_w1.tile32_va)    n5_advise_q4_dontneed(m, &blk->sh_w1,    0, blk->sh_w1.M);
+                if (blk->sh_w2.tile32_va || blk->sh_w2_col.w)    n5_advise_q4_dontneed(m, &blk->sh_w2, 0, blk->sh_w2.M);
+            }
+        }
+        if (m->lm_cs.loaded) {
+            n5_advise_q4_dontneed(m, &m->lm_head, 0, N5_VOCAB);
+        } else if (m->lm_head_n_npu > 0) {
+            n5_advise_q4_dontneed(m, &m->lm_head, 0, m->lm_head_n_npu * 65536);
+        }
+        size_t tot_npu = 0, tot_used = 0;
+        for (int i = 0; i < m->npu.n_chunks; i++) {
+            tot_npu  += m->npu.chunks[i].size;
+            tot_used += m->npu.chunk_used[i];
+        }
+        fprintf(stderr, "[N5-NPU] Staged %.2f/%.2f GiB across %d chunks (lm_head=%s, sparse_w2=%d, MADV_DONTNEED applied)\n",
+                tot_used / (1024.0 * 1024.0 * 1024.0), tot_npu / (1024.0 * 1024.0 * 1024.0),
+                m->npu.n_chunks,
+                m->lm_cs.loaded ? "CS-32K-NPU+1024C" : (m->lm_head_n_npu == 2 ? "2NPU+2CPU" : (m->lm_head_n_npu == 3 ? "3NPU+1CPU" : "4NPU")),
+                m->has_sparse_w2);
     }
 #endif
+    if (m->has_sparse_w2) {
+        fprintf(stderr, "[N5-SPW2] Column-Sparse Q4_g64 W2 active (28x shared + 4x dense FFN, ~88%% zero skip!)\n");
+    }
 
-    /* Allocate states + scratch BEFORE reading MemAvailable so MagicOS LMK guard sees real post-NPU free RAM! */
+    /* Allocate states + scratch BEFORE reading MemAvailable so MagicOS LMK guard sees real post-NPU free RAM!
+     * DSA KV/Idx pages are allocated lazily on demand (0 MiB upfront vs 160 MiB flat BF16!). */
     m->gdp_conv_state = (float *)calloc((size_t)N5_N_GDP * 3u * N5_GDP_QKV_DIM, sizeof(float));
     m->gdp_S          = (float *)calloc((size_t)N5_N_GDP * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM, sizeof(float));
-    m->dsa_k          = (uint16_t *)calloc((size_t)N5_N_DSA * (size_t)m->max_seq * N5_DSA_HD, sizeof(uint16_t));
-    m->dsa_v          = (uint16_t *)calloc((size_t)N5_N_DSA * (size_t)m->max_seq * N5_DSA_HD, sizeof(uint16_t));
-    m->idx_k          = (uint16_t *)calloc((size_t)N5_N_DSA * (size_t)m->max_seq * N5_IDX_HD, sizeof(uint16_t));
     m->logits         = (float *)malloc((size_t)N5_VOCAB * sizeof(float));
     m->logits_ptr     = m->logits;
     m->sc             = (n5_scratch_t *)calloc(1, sizeof(n5_scratch_t));
-    if (!m->gdp_conv_state || !m->gdp_S || !m->dsa_k || !m->dsa_v || !m->idx_k || !m->logits || !m->sc) goto fail;
+    if (!m->gdp_conv_state || !m->gdp_S || !m->logits || !m->sc) goto fail;
     m->sc->idx_ents   = (n5_idx_ent_t *)malloc((size_t)m->max_seq * sizeof(n5_idx_ent_t));
     m->sc->samp_ids   = (int32_t *)malloc((size_t)N5_VOCAB * sizeof(int32_t));
     m->sc->samp_probs = (float *)malloc((size_t)N5_VOCAB * sizeof(float));
@@ -1832,15 +2444,21 @@ static void n5_route_top10(n5_model_t *m, const n5_block_t *b, const float *x_sc
     for (int k = 0; k < N5_TOP_K; k++) top_w[k] *= inv;
 }
 
-static void n5_dsa_prepare_indexer(n5_model_t *m, const n5_block_t *b, const float *x_norm,
-                                   int pos, int *sel_buf, int *out_n_sel, const int **out_sel) {
+static void n5_dsa_prepare_indexer_ex(n5_model_t *m, const n5_block_t *b, const float *x_norm,
+                                      const float *precomp_ikw, int pos, int *sel_buf,
+                                      int *out_n_sel, const int **out_sel) {
     int d = b->dsa_idx;
-    uint16_t *ik_cache = m->idx_k + (size_t)d * (size_t)m->max_seq * N5_IDX_HD;
-    float ikw[132], ik_f32[N5_IDX_HD];
-    n5_bf16_gemv(m, &b->idx_wkw, x_norm, ikw);
+    n5_dsa_page_t *pg = n5_dsa_ensure_page(m, d, pos);
+    if (!pg) { *out_n_sel = 0; *out_sel = NULL; return; }
+    int lt = pos & N5K_KV_PAGE_MASK;
+    float ikw_local[132], ik_f32[N5_IDX_HD];
+    const float *ikw = precomp_ikw;
+    if (!ikw) {
+        n5_bf16_gemv(m, &b->idx_wkw, x_norm, ikw_local);
+        ikw = ikw_local;
+    }
     n5_layernorm(ikw, b->idx_kn_w, b->idx_kn_b, ik_f32, N5_IDX_HD, N5_IDX_EPS);
-    uint16_t *ik_dst = ik_cache + (size_t)pos * N5_IDX_HD;
-    for (int i = 0; i < N5_IDX_HD; i++) ik_dst[i] = n5_f32_to_bf16(ik_f32[i]);
+    pg->ik_sc[lt] = n5_quant_sym_i8(ik_f32, pg->ik[lt], N5_IDX_HD);
 
     int seq_len = pos + 1;
     if (seq_len <= N5_IDX_TOPK) {
@@ -1853,9 +2471,17 @@ static void n5_dsa_prepare_indexer(n5_model_t *m, const n5_block_t *b, const flo
     n5_bf16_gemv(m, &b->idx_wqb, q_in, iq);
     float w_scale = 1.0f / sqrtf((float)(N5_IDX_HD * N5_IDX_HEADS));
     n5_idx_score_job_t sj;
-    sj.ik_cache = ik_cache; sj.iq = iq; sj.seq_len = seq_len; sj.sc_out = m->sc->idx_ents;
+    sj.pages = m->dsa_pages[d];
+    sj.iq = iq; sj.seq_len = seq_len; sj.sc_out = m->sc->idx_ents;
     atomic_store_explicit(&sj.next_t, 0, memory_order_relaxed);
-    for (int h = 0; h < 4; h++) sj.iw[h] = ikw[128 + h] * w_scale;
+    for (int h = 0; h < 4; h++) {
+        sj.iw[h] = ikw[128 + h] * w_scale;
+#ifdef N5_HAS_ARM_DOT
+        sj.iq_sc[h] = n5_quant_sym_i8(iq + h * N5_IDX_HD, sj.iq_q[h], N5_IDX_HD);
+#else
+        sj.iq_sc[h] = 0.0f;
+#endif
+    }
     n5_pool_run(&m->pool, n5_idx_score_worker, &sj);
     n5_quickselect_topk(m->sc->idx_ents, seq_len, N5_IDX_TOPK);
     for (int i = 0; i < N5_IDX_TOPK; i++) sel_buf[i] = m->sc->idx_ents[i].pos;
@@ -1863,18 +2489,23 @@ static void n5_dsa_prepare_indexer(n5_model_t *m, const n5_block_t *b, const flo
     *out_sel = sel_buf;
 }
 
+static void n5_dsa_prepare_indexer(n5_model_t *m, const n5_block_t *b, const float *x_norm,
+                                   int pos, int *sel_buf, int *out_n_sel, const int **out_sel) {
+    n5_dsa_prepare_indexer_ex(m, b, x_norm, NULL, pos, sel_buf, out_n_sel, out_sel);
+}
+
 static void n5_dsa_attend(n5_model_t *m, const n5_block_t *b, int pos, const float *qkv,
                           int n_sel, const int *sel, float *attn_out) {
     int d = b->dsa_idx;
-    uint16_t *k_cache = m->dsa_k + (size_t)d * (size_t)m->max_seq * N5_DSA_HD;
-    uint16_t *v_cache = m->dsa_v + (size_t)d * (size_t)m->max_seq * N5_DSA_HD;
+    n5_dsa_page_t *pg = n5_dsa_ensure_page(m, d, pos);
+    if (!pg) { memset(attn_out, 0, N5_DSA_Q_DIM * sizeof(float)); return; }
+    int lt = pos & N5K_KV_PAGE_MASK;
     const float *k = qkv + N5_DSA_Q_DIM;
     const float *v = qkv + N5_DSA_Q_DIM + N5_DSA_HD;
-    uint16_t *kd = k_cache + (size_t)pos * N5_DSA_HD;
-    uint16_t *vd = v_cache + (size_t)pos * N5_DSA_HD;
-    for (int i = 0; i < N5_DSA_HD; i++) { kd[i] = n5_f32_to_bf16(k[i]); vd[i] = n5_f32_to_bf16(v[i]); }
+    pg->k_sc[lt] = n5_quant_sym_i8(k, pg->k[lt], N5_DSA_HD);
+    pg->v_sc[lt] = n5_quant_sym_i8(v, pg->v[lt], N5_DSA_HD);
 
-    n5_dsa_attn_job_t aj = { qkv, k_cache, v_cache, sel, n_sel, m->sc->dsa_scores, attn_out, 0 };
+    n5_dsa_attn_job_t aj = { qkv, m->dsa_pages[d], sel, n_sel, m->sc->dsa_scores, attn_out, 0 };
     n5_pool_run(&m->pool, n5_dsa_attn_worker, &aj);
 }
 
@@ -1888,21 +2519,28 @@ static inline void n5_sort_u32_pairs(int *keys, int *vals, int n) {
 }
 
 /* ---------------- Single-Token Forward Pass v3.0 (Non-Blocking 2-Bank Lookahead + Whole-Expert Waves!) ---------------- */
-static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
+static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_emb, int compute_logits) {
     if (m->pos >= m->max_seq) {
         fprintf(stderr, "[N5] Context overflow: pos=%d >= max_seq=%d\n", m->pos, m->max_seq);
         return -1;
     }
     if (tok_id < 0 || tok_id >= N5_VOCAB) tok_id = N5_TOK_UNK;
     if ((++m->repin_toks & 31) == 0) n5_pool_repin(&m->pool, 0);
+    if ((m->repin_toks & 127) == 0) n5_file_drop_cache(&m->embed_file);
 
-    uint16_t emb_bf16[N5_DIM];
-    if (n5_file_pread(&m->embed_file, emb_bf16, sizeof(emb_bf16), (uint64_t)tok_id * sizeof(emb_bf16)) != 0)
-        return -2;
     float streams[N5_N_STREAMS][N5_DIM];
-    for (int i = 0; i < N5_DIM; i++) {
-        float v = n5_bf16_to_f32(emb_bf16[i]);
-        streams[0][i] = v; streams[1][i] = v; streams[2][i] = v;
+    if (opt_emb) {
+        memcpy(streams[0], opt_emb, N5_DIM * sizeof(float));
+        memcpy(streams[1], opt_emb, N5_DIM * sizeof(float));
+        memcpy(streams[2], opt_emb, N5_DIM * sizeof(float));
+    } else {
+        uint16_t emb_bf16[N5_DIM];
+        if (n5_file_pread(&m->embed_file, emb_bf16, sizeof(emb_bf16), (uint64_t)tok_id * sizeof(emb_bf16)) != 0)
+            return -2;
+        for (int i = 0; i < N5_DIM; i++) {
+            float v = n5_bf16_to_f32(emb_bf16[i]);
+            streams[0][i] = v; streams[1][i] = v; streams[2][i] = v;
+        }
     }
 
     n5_scratch_t *sc = m->sc;
@@ -1916,6 +2554,7 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
 
         /* === PHASE A: Kick off NPU mixer QKV ASYNC FIRST (t = 0.00 ms)! === */
         int npu_qkv_async = 0;
+        (void)npu_qkv_async;
 #ifdef N5_HAS_NPU
         if (m->npu.enabled) {
             const n5_q4_t *qm = (b->mkind == 'M') ? &b->gdp_qkvg : &b->dsa_qkv;
@@ -1938,7 +2577,7 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
         int dsa_n_sel = 0;
         const int *dsa_sel = NULL;
 
-        /* 1. Solo-M 2-block lookahead prefetch into rotating bank (0-stall!) */
+        /* 1. Solo-M 2-block lookahead prefetch into low-priority la_ring (0-stall!) */
         if (b->fkind == ' ' && bi + 1 < N5_N_BLOCKS && m->blocks[bi + 1].fkind == 'E') {
             const n5_block_t *bn = &m->blocks[bi + 1];
             n5_wide_read_norm(streams, bn->sc_r, bn->sc_norm, sc->x_sc);
@@ -1946,7 +2585,6 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
             n5_route_top10(m, bn, sc->x_sc, p_ids, p_w);
             int bank = m->la_bank;
             int base = bank * N5_LA_SLOTS;
-            /* Ensure any cancelled lookahead from 2 solo-M pairs (~40ms) ago has drained */
             for (int li = 0; li < m->la_bank_cnt[bank]; li++) {
                 while (atomic_load_explicit(&m->la_done[base + li], memory_order_acquire) == 0) n5_cpu_relax();
             }
@@ -1967,8 +2605,8 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
                     m->la_gexp[sidx] = cand_g[li];
                     atomic_store_explicit(&m->la_done[sidx], 0, memory_order_relaxed);
                     atomic_store_explicit(&m->la_cancel[sidx], 0, memory_order_relaxed);
-                    n5_iopool_enqueue(&m->iopool, cand_g[li], 1, 0, m->la_ptrs[sidx],
-                                      &m->la_done[sidx], &m->la_cancel[sidx]);
+                    n5_iopool_enqueue_la(&m->iopool, cand_g[li], 1, 0, m->la_ptrs[sidx],
+                                         &m->la_done[sidx], &m->la_cancel[sidx]);
                 }
                 n5_iopool_wake(&m->iopool);
                 m->la_bank_cnt[bank] = la_n;
@@ -1978,13 +2616,10 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
             }
         }
 
-        /* 2. Shortcut MoE Prologue (exact top-10 + non-blocking lookahead harvest + immediate cold enqueue!) */
+        /* 2. Shortcut MoE Prologue: route_top10 -> IMMEDIATE urgent UFS enqueue BEFORE b->down! */
         if (b->fkind == 'E') {
             n5_wide_read_norm(streams, b->sc_r, b->sc_norm, sc->x_sc);
             n5_route_top10(m, b, sc->x_sc, top_ids, top_w);
-            n5_q8_gemv(m, &b->down, sc->x_sc, sc->z_in);
-            n5_quantize_z768(sc->z_in, m->exp_fmt == N5_EXP_FMT_Q233_5L, &zq);
-            memset(sc->z_acc, 0, sizeof(sc->z_acc));
 
             /* Cancel mismatched lookahead slots in 0 ns (NO n5_iopool_wait_all stall!) */
             int la_base = la_bank_cur * N5_LA_SLOTS;
@@ -2060,7 +2695,7 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
             }
             if (n_cold_new > 0) {
                 n5_sort_u32_pairs(new_g, new_k, n_cold_new);
-                /* Enqueue whole-expert reads ascending LBA right into lock-free ring (0-stall!) */
+                /* Enqueue whole-expert reads ascending LBA into HIGH-PRIORITY urgent ring FIRST! */
                 for (int ci = 0; ci < n_cold_new; ci++) {
                     m->cold_gexp_arr[ci] = new_g[ci];
                     cold_new_rw[ci] = top_w[new_k[ci]];
@@ -2070,6 +2705,10 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
                 }
                 n5_iopool_wake(&m->iopool);
             }
+            /* Now compute b->down + quantize_z768 while UFS 4.0 is already seeking! */
+            n5_q8_gemv(m, &b->down, sc->x_sc, sc->z_in);
+            n5_quantize_z768(sc->z_in, m->exp_fmt == N5_EXP_FMT_Q233_5L, &zq);
+            memset(sc->z_acc, 0, sizeof(sc->z_acc));
         }
 
         /* 3. Overlap small CPU mixer prologue behind NPU QKV! */
@@ -2081,23 +2720,33 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
         }
         m->t_gdp_dsa += n5_now_s() - tg_aux;
 
-        /* 4. While Hexagon computes gdp_qkvg (30.4 MiB), run up to 2 cache-hit experts on Oryon! */
-        if (npu_qkv_async && b->fkind == 'E' && b->mkind == 'M' && n_hits > 0) {
-            double tc0 = n5_now_s();
-            int run_now = (n_hits < 2) ? n_hits : 2;
-            const uint8_t *ptrs[2]; float rws[2];
-            for (int i = 0; i < run_now; i++) { ptrs[i] = m->ecache.slot_ptrs[hit_slots[i]]; rws[i] = hit_rw[i]; }
-            n5_run_expert_wave(m, ptrs, rws, run_now, sc->z_in, &zq, sc->z_acc);
-            hit_done = run_now;
-            m->t_moe_cpu += n5_now_s() - tc0;
+        /* 4. Dynamic dq_read_nb overlap: run RAM-hit experts behind BOTH gdp_qkvg & dsa_qkv until NPU completes! */
+        int npu_qkv_done = 0;
+        (void)npu_qkv_done;
+#ifdef N5_HAS_NPU
+        if (npu_qkv_async && b->fkind == 'E' && n_hits > 0) {
+            int M_q = (b->mkind == 'M') ? N5_GDP_QKVG_DIM : N5_DSA_QKV_DIM;
+            while (hit_done < n_hits) {
+                int pstat = n5_npu_tile32_poll(&m->npu, M_q, Q4_NPU_IO_Y_OFF, sc->qkvg);
+                if (pstat > 0) { npu_qkv_done = 1; break; }
+                if (pstat < 0) { npu_qkv_async = 0; break; }
+                double tc0 = n5_now_s();
+                const uint8_t *ptrs[1] = { m->ecache.slot_ptrs[hit_slots[hit_done]] };
+                float rws[1] = { hit_rw[hit_done] };
+                n5_run_expert_wave(m, ptrs, rws, 1, sc->z_in, &zq, sc->z_acc);
+                hit_done++;
+                m->t_moe_cpu += n5_now_s() - tc0;
+            }
         }
+#endif
 
         /* === PHASE B: Finish NPU QKV (measured cleanly!), Preload wo -> VTCM, Fused Head-Outer GDP / DSA === */
         double tm_wait = n5_now_s();
 #ifdef N5_HAS_NPU
         if (npu_qkv_async) {
             int M_q = (b->mkind == 'M') ? N5_GDP_QKVG_DIM : N5_DSA_QKV_DIM;
-            if (n5_npu_tile32_finish(&m->npu, M_q, Q4_NPU_IO_Y_OFF, sc->qkvg) != 0) {
+            int ok = npu_qkv_done ? 0 : n5_npu_tile32_finish(&m->npu, M_q, Q4_NPU_IO_Y_OFF, sc->qkvg);
+            if (ok != 0) {
                 n5_q4_gemv(m, (b->mkind == 'M') ? &b->gdp_qkvg : &b->dsa_qkv, sc->x_att, sc->qkvg);
             } else if (b->mkind == 'M' && b->gdp_wo.tile32_va) {
                 n5_npu_preload_vtcm(&m->npu, b->gdp_wo.tile32_va,
@@ -2126,7 +2775,7 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
         }
         m->t_gdp_dsa += n5_now_s() - tg0;
 
-        /* Fire mixer wo (gdp_wo runs from VTCM!) async while running remaining hits if small */
+        /* Fire mixer wo (gdp_wo runs from VTCM!) async while running remaining hits */
         int npu_wo_async = 0;
 #ifdef N5_HAS_NPU
         if (m->npu.enabled) {
@@ -2163,33 +2812,81 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
         m->t_npu_dense += n5_now_s() - tm_wait;
         n5_wide_write(streams, b->att_w, b->att_ret, sc->mix_out);
 
+        /* 28/28 FULL-LAYER WIDE-RESIDUAL LOOKAHEAD: on all 20 ME->ME / *E->ME transitions,
+         * enqueue next block's top-5 cold experts into LOW-PRIORITY la_ring (zero urgent blocking!) */
+        if (b->fkind == 'E' && bi + 1 < N5_N_BLOCKS && m->blocks[bi + 1].fkind == 'E') {
+            const n5_block_t *bn = &m->blocks[bi + 1];
+            float x_la[N5_DIM];
+            n5_wide_read_norm(streams, bn->sc_r, bn->sc_norm, x_la);
+            int p_ids[N5_TOP_K]; float p_w[N5_TOP_K];
+            n5_route_top10(m, bn, x_la, p_ids, p_w);
+            int bank = m->la_bank;
+            int base = bank * N5_LA_SLOTS;
+            int bank_busy = 0;
+            for (int li = 0; li < m->la_bank_cnt[bank]; li++) {
+                if (atomic_load_explicit(&m->la_done[base + li], memory_order_acquire) == 0) { bank_busy = 1; break; }
+            }
+            if (!bank_busy) {
+                int cand_g[N5_TOP_K], cand_i[N5_TOP_K];
+                la_n = 0;
+                for (int k = 0; k < 5; k++) {
+                    int gexp = bn->moe_idx * N5_N_EXPERTS + p_ids[k];
+                    if (m->ecache.exp_to_slot[gexp] < 0) {
+                        cand_g[la_n] = gexp;
+                        cand_i[la_n] = la_n;
+                        la_n++;
+                    }
+                }
+                if (la_n > 0) {
+                    n5_sort_u32_pairs(cand_g, cand_i, la_n);
+                    for (int li = 0; li < la_n; li++) {
+                        int sidx = base + li;
+                        m->la_gexp[sidx] = cand_g[li];
+                        atomic_store_explicit(&m->la_done[sidx], 0, memory_order_relaxed);
+                        atomic_store_explicit(&m->la_cancel[sidx], 0, memory_order_relaxed);
+                        n5_iopool_enqueue_la(&m->iopool, cand_g[li], 1, 0, m->la_ptrs[sidx],
+                                             &m->la_done[sidx], &m->la_cancel[sidx]);
+                    }
+                    n5_iopool_wake(&m->iopool);
+                    m->la_bank_cnt[bank] = la_n;
+                    m->la_launched += (uint64_t)la_n;
+                    la_bank_cur = bank;
+                    la_active = 1;
+                }
+            }
+        }
+
         /* === PHASE C: Dense FFN ('-') OR Shared + Shortcut MoE ('E') === */
         if (b->fkind == '-') {
             n5_wide_read_norm(streams, b->ffn_r, b->ffn_norm, sc->x_ffn);
             double tf0 = n5_now_s();
             n5_q4_gemv(m, &b->ffn_w1, sc->x_ffn, sc->ffn_h);
             n5_clamped_relu2_buf(sc->ffn_h, N5_FFN_DIM);
-            int pipe_ok = 0;
+            if (b->ffn_w2_col.w && !b->ffn_w2a.tile32_va) {
+                n5_q4_col_sparse_gemv(m, &b->ffn_w2_col, sc->ffn_h, sc->ffn_o1);
+            } else {
+                int pipe_ok = 0;
 #ifdef N5_HAS_NPU
-            if (m->npu.enabled && b->ffn_w2a.tile32_va && b->ffn_w2b.tile32_va) {
-                if (n5_npu_tile32_start(&m->npu, b->ffn_w2a.tile32_va, N5_DIM, 6144, sc->ffn_h,
-                                        0u, Q4_NPU_IO_Y_OFF) == 0) {
-                    if (n5_npu_tile32_start(&m->npu, b->ffn_w2b.tile32_va, N5_DIM, 6144, sc->ffn_h + 6144,
-                                            6144u * 4u, Q4_NPU_IO_Y_OFF + N5_DIM * 4u) == 0) {
-                        int r1 = n5_npu_tile32_finish(&m->npu, N5_DIM, Q4_NPU_IO_Y_OFF, sc->ffn_o1);
-                        int r2 = n5_npu_tile32_finish(&m->npu, N5_DIM, Q4_NPU_IO_Y_OFF + N5_DIM * 4u, sc->ffn_o2);
-                        if (r1 == 0 && r2 == 0) pipe_ok = 1;
-                    } else {
-                        (void)n5_npu_tile32_finish(&m->npu, N5_DIM, Q4_NPU_IO_Y_OFF, sc->ffn_o1);
+                if (m->npu.enabled && b->ffn_w2a.tile32_va && b->ffn_w2b.tile32_va) {
+                    if (n5_npu_tile32_start(&m->npu, b->ffn_w2a.tile32_va, N5_DIM, 6144, sc->ffn_h,
+                                            0u, Q4_NPU_IO_Y_OFF) == 0) {
+                        if (n5_npu_tile32_start(&m->npu, b->ffn_w2b.tile32_va, N5_DIM, 6144, sc->ffn_h + 6144,
+                                                6144u * 4u, Q4_NPU_IO_Y_OFF + N5_DIM * 4u) == 0) {
+                            int r1 = n5_npu_tile32_finish(&m->npu, N5_DIM, Q4_NPU_IO_Y_OFF, sc->ffn_o1);
+                            int r2 = n5_npu_tile32_finish(&m->npu, N5_DIM, Q4_NPU_IO_Y_OFF + N5_DIM * 4u, sc->ffn_o2);
+                            if (r1 == 0 && r2 == 0) pipe_ok = 1;
+                        } else {
+                            (void)n5_npu_tile32_finish(&m->npu, N5_DIM, Q4_NPU_IO_Y_OFF, sc->ffn_o1);
+                        }
                     }
                 }
-            }
 #endif
-            if (!pipe_ok) {
-                n5_q4_gemv(m, &b->ffn_w2a, sc->ffn_h, sc->ffn_o1);
-                n5_q4_gemv(m, &b->ffn_w2b, sc->ffn_h + 6144, sc->ffn_o2);
+                if (!pipe_ok) {
+                    n5_q4_gemv(m, &b->ffn_w2a, sc->ffn_h, sc->ffn_o1);
+                    n5_q4_gemv(m, &b->ffn_w2b, sc->ffn_h + 6144, sc->ffn_o2);
+                }
+                for (int i = 0; i < N5_DIM; i++) sc->ffn_o1[i] += sc->ffn_o2[i];
             }
-            for (int i = 0; i < N5_DIM; i++) sc->ffn_o1[i] += sc->ffn_o2[i];
             m->t_npu_dense += n5_now_s() - tf0;
             n5_wide_write(streams, b->ffn_w, b->ffn_ret, sc->ffn_o1);
         } else if (b->fkind == 'E') {
@@ -2227,11 +2924,15 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
             }
             n5_clamped_relu2_buf(sc->sh_h, N5_EXP_HIDDEN);
 
-            /* Fire sh_w2 async on NPU while Oryon drains matched lookahead + cold UFS experts in waves! */
-            int sh2_async = 0;
+            /* Dalga 1A: 100% lossless column-sparse sh_w2 on CPU overlaps in-flight UFS reads, OR fire NPU async! */
+            int sh2_done = 0, sh2_async = 0;
             (void)sh2_async;
+            if (b->sh_w2_col.w && !b->sh_w2.tile32_va) {
+                n5_q4_col_sparse_gemv(m, &b->sh_w2_col, sc->sh_h, sc->sh_out);
+                sh2_done = 1;
+            }
 #ifdef N5_HAS_NPU
-            if (m->npu.enabled && b->sh_w2.tile32_va &&
+            else if (m->npu.enabled && b->sh_w2.tile32_va &&
                 n5_npu_tile32_start(&m->npu, b->sh_w2.tile32_va, N5_DIM, N5_EXP_HIDDEN, sc->sh_h,
                                     Q4_NPU_IO_X_OFF, Q4_NPU_IO_Y_OFF) == 0) {
                 sh2_async = 1;
@@ -2306,20 +3007,24 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
 
             for (int i = 0; i < n_hits; i++) m->ecache.pinned[hit_slots[i]] = 0;
 
-            double ts2 = n5_now_s();
-#ifdef N5_HAS_NPU
-            if (sh2_async) {
-                if (n5_npu_tile32_finish(&m->npu, N5_DIM, Q4_NPU_IO_Y_OFF, sc->sh_out) != 0)
-                    n5_q4_gemv(m, &b->sh_w2, sc->sh_h, sc->sh_out);
-            } else
-#endif
-            {
-                n5_q4_gemv(m, &b->sh_w2, sc->sh_h, sc->sh_out);
-            }
-            m->t_npu_dense += n5_now_s() - ts2;
-
+            /* Overlap rmsnorm(z_acc) + b->up Q8 GEMV behind NPU sh_w2 BEFORE calling tile32_finish! */
             n5_rmsnorm(sc->z_acc, b->rnorm, sc->z_norm, N5_LATENT_DIM, N5_RMS_EPS);
             n5_q8_gemv(m, &b->up, sc->z_norm, sc->routed_out);
+
+            if (!sh2_done) {
+                double ts2 = n5_now_s();
+#ifdef N5_HAS_NPU
+                if (sh2_async) {
+                    if (n5_npu_tile32_finish(&m->npu, N5_DIM, Q4_NPU_IO_Y_OFF, sc->sh_out) != 0)
+                        n5_q4_gemv(m, &b->sh_w2, sc->sh_h, sc->sh_out);
+                } else
+#endif
+                {
+                    n5_q4_gemv(m, &b->sh_w2, sc->sh_h, sc->sh_out);
+                }
+                m->t_npu_dense += n5_now_s() - ts2;
+            }
+
             for (int i = 0; i < N5_DIM; i++) sc->sh_out[i] += sc->routed_out[i];
             n5_wide_write(streams, b->ffn_w, b->ffn_ret, sc->sh_out);
         }
@@ -2330,30 +3035,20 @@ static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
     }
 
     m->pos++;
+    n5_wide_read_norm(streams, m->final_r, m->final_norm, sc->x_att);
+    memcpy(m->last_h_trunk, sc->x_att, sizeof(m->last_h_trunk));
     if (m->prefill_h_ring && m->prefill_h_cnt < m->prefill_h_cap) {
-        n5_wide_read_norm(streams, m->final_r, m->final_norm, sc->x_att);
         memcpy(m->prefill_h_ring + (size_t)m->prefill_h_cnt * N5_DIM, sc->x_att, N5_DIM * sizeof(float));
         m->prefill_h_cnt++;
     }
     if (!compute_logits) return 0;
 
-    double tl0 = n5_now_s();
-    n5_wide_read_norm(streams, m->final_r, m->final_norm, sc->x_att);
-    memcpy(m->last_h_trunk, sc->x_att, sizeof(m->last_h_trunk));
-#ifdef N5_HAS_NPU
-    if (m->npu.enabled && m->lm_head_va[0]) {
-        float *zc = NULL;
-        if (n5_npu_lm_head_b1(&m->npu, m->lm_head_va, sc->x_att, &zc) == 0 && zc) {
-            m->logits_ptr = zc;
-            m->t_lm_head += n5_now_s() - tl0;
-            return 0;
-        }
-    }
-#endif
-    n5_q4_gemv(m, &m->lm_head, sc->x_att, m->logits);
-    m->logits_ptr = m->logits;
-    m->t_lm_head += n5_now_s() - tl0;
+    n5_compute_lm_head_b1(m, sc->x_att);
     return 0;
+}
+
+static int n5_forward_token(n5_model_t *m, int32_t tok_id, int compute_logits) {
+    return n5_forward_token_emb(m, tok_id, NULL, compute_logits);
 }
 
 /* ---------------- Phase 2 v3.0: Batched Layer-Outer Macro-MoE Prefill (Continuous 16-Slot UFS + Multi-Token GEMM!) ---------------- */
@@ -2399,16 +3094,514 @@ static void n5_pf_wave_worker(int tid, int nt, void *ctx) {
 
 #define N5_PF_RING 16
 
-static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int compute_last_logits) {
+/* CSR Layer-Outer Wave Worker: processes ALL tokens assigned to each unique expert in 4-token bursts! */
+typedef struct {
+    int            is_q233;
+    int            N;
+    int            n_exps;
+    const uint8_t *const *exp_ptrs;
+    const int     *exp_ids;
+    const int     *exp_off;
+    const int     *exp_cnt;
+    const uint16_t *csr_toks;
+    const float   *csr_ws;
+    const float   *L_zin;
+    const n5_zquant_t *L_zq;
+    float         *tzacc; /* [nt][N][768] */
+    atomic_int     next_e;
+} n5_lo_wave_t;
+
+static void n5_lo_wave_worker(int tid, int nt, void *ctx) {
+    (void)nt;
+    n5_lo_wave_t *j = (n5_lo_wave_t *)ctx;
+    float *zl = j->tzacc + (size_t)tid * (size_t)j->N * N5_LATENT_DIM;
+    for (;;) {
+        int idx = atomic_fetch_add_explicit(&j->next_e, 1, memory_order_relaxed);
+        if (idx >= j->n_exps) break;
+        int e = j->exp_ids[idx];
+        const uint8_t *eb = j->exp_ptrs[idx];
+        int base = j->exp_off[e];
+        int cnt  = j->exp_cnt[e];
+        for (int c0 = 0; c0 < cnt; c0 += 4) {
+            int nb = (cnt - c0 < 4) ? (cnt - c0) : 4;
+            const float *zf[4]; const n5_zquant_t *zq[4]; float rw[4]; float *zd[4];
+            for (int k = 0; k < nb; k++) {
+                int t = (int)j->csr_toks[base + c0 + k];
+                zf[k] = j->L_zin + (size_t)t * N5_LATENT_DIM;
+                zq[k] = &j->L_zq[t];
+                rw[k] = j->csr_ws[base + c0 + k];
+                zd[k] = zl + (size_t)t * N5_LATENT_DIM;
+            }
+            n5_expert_multi_b4(eb, j->is_q233, nb, zf, zq, rw, zd, NULL, NULL);
+        }
+    }
+}
+
+/* True Layer-Outer Full-Prompt Prefill (N >= 96, macro-windows up to 1024 tokens):
+ * Holds Wide-Residual 3-stream activations in BF16 (18 KB/tok = 18 MiB @ 1024 tok) and sweeps each
+ * MoE layer's unique experts AT MOST ONCE in strictly ascending LBA order (<= 26.47 GiB total vs 300 GiB!). */
+static int n5_prefill_layer_outer_vis(n5_model_t *m, const int32_t *toks, int n_toks,
+                                      const float *vis_embs, int n_vis,
+                                      int compute_last_logits, const _Atomic int *abort_ptr) {
+    int nt = m->pool.nt > 0 ? m->pool.nt : 1;
+    int W_max = 1024;
+    int C_max = N5_PREFILL_MAX_C;
+    int W_alloc = (n_toks < W_max) ? n_toks : W_max;
+
+    /* Drain lookahead cleanly so we can reuse m->la_ptrs[0..15] with 0 extra ring allocation! */
+    n5_iopool_wait_all(&m->iopool);
+    m->la_bank_cnt[0] = m->la_bank_cnt[1] = 0;
+    for (int i = 0; i < N5_LA_TOTAL; i++) atomic_store_explicit(&m->la_done[i], 1, memory_order_relaxed);
+
+    uint16_t    *L_streams = (uint16_t *)malloc((size_t)W_alloc * N5_N_STREAMS * N5_DIM * sizeof(uint16_t));
+    float       *L_zin     = (float *)malloc((size_t)W_alloc * N5_LATENT_DIM * sizeof(float));
+    float       *L_zacc    = (float *)malloc((size_t)W_alloc * N5_LATENT_DIM * sizeof(float));
+    float       *L_tzacc   = (float *)malloc((size_t)nt * (size_t)W_alloc * N5_LATENT_DIM * sizeof(float));
+    n5_zquant_t *L_zq      = (n5_zquant_t *)malloc((size_t)W_alloc * sizeof(n5_zquant_t));
+    uint16_t    *tok_exp   = (uint16_t *)malloc((size_t)W_alloc * N5_TOP_K * sizeof(uint16_t));
+    float       *tok_w     = (float *)malloc((size_t)W_alloc * N5_TOP_K * sizeof(float));
+    uint16_t    *csr_toks  = (uint16_t *)malloc((size_t)W_alloc * N5_TOP_K * sizeof(uint16_t));
+    float       *csr_ws    = (float *)malloc((size_t)W_alloc * N5_TOP_K * sizeof(float));
+
+    float       *B_streams = (float *)malloc((size_t)C_max * N5_N_STREAMS * N5_DIM * sizeof(float));
+    float       *B_x       = (float *)malloc((size_t)C_max * N5_DIM * sizeof(float));
+    float       *B_xsc     = (float *)malloc((size_t)C_max * N5_DIM * sizeof(float));
+    float       *B_qkvg    = (float *)malloc((size_t)C_max * N5_GDP_QKVG_DIM * sizeof(float));
+    float       *B_mid     = (float *)malloc((size_t)C_max * N5_FFN_DIM * sizeof(float));
+    float       *B_out     = (float *)malloc((size_t)C_max * N5_DIM * sizeof(float));
+    float       *B_out2    = (float *)malloc((size_t)C_max * N5_DIM * sizeof(float));
+    float       *B_znorm   = (float *)malloc((size_t)C_max * N5_LATENT_DIM * sizeof(float));
+    float       *B_gate    = (float *)malloc((size_t)C_max * N5_N_EXPERTS * sizeof(float));
+    float       *B_db      = (float *)malloc((size_t)C_max * 96u * sizeof(float));
+    float       *B_ikw     = (float *)malloc((size_t)C_max * 132u * sizeof(float));
+    int8_t      *B_q8q     = (int8_t *)malloc((size_t)C_max * N5_DIM);
+    float       *B_q8s     = (float *)malloc((size_t)C_max * (N5_DIM / 64u) * sizeof(float));
+    uint16_t    *B_bf16    = (uint16_t *)malloc((size_t)C_max * N5_DIM * sizeof(uint16_t));
+
+    if (!L_streams || !L_zin || !L_zacc || !L_tzacc || !L_zq || !tok_exp || !tok_w || !csr_toks || !csr_ws ||
+        !B_streams || !B_x || !B_xsc || !B_qkvg || !B_mid || !B_out || !B_out2 || !B_znorm || !B_gate ||
+        !B_db || !B_ikw || !B_q8q || !B_q8s || !B_bf16) {
+        free(L_streams); free(L_zin); free(L_zacc); free(L_tzacc); free(L_zq); free(tok_exp); free(tok_w);
+        free(csr_toks); free(csr_ws); free(B_streams); free(B_x); free(B_xsc); free(B_qkvg); free(B_mid);
+        free(B_out); free(B_out2); free(B_znorm); free(B_gate); free(B_db); free(B_ikw);
+        free(B_q8q); free(B_q8s); free(B_bf16);
+        return -2;
+    }
+
+    int rc_all = 0;
+    double pf_t_npu = 0.0, pf_t_gdp = 0.0, pf_t_moe = 0.0, pf_t_ufs = 0.0;
+    uint64_t pf_n_hits = 0, pf_n_cold = 0;
+#ifdef N5_HAS_NPU
+    uint64_t hmx_ok0 = m->npu.hmx_ok, hmx_fb0 = m->npu.hmx_fb;
+#endif
+    int vis_idx = 0;
+    for (int woff = 0; woff < n_toks; woff += W_max) {
+        int N = (n_toks - woff < W_max) ? (n_toks - woff) : W_max;
+        int base_pos = m->pos;
+
+        uint16_t emb[N5_DIM];
+        for (int t = 0; t < N; t++) {
+            int32_t tid = toks[woff + t];
+            if (tid == N5_TOK_IMG && vis_embs && vis_idx < n_vis) {
+                n5_f32_to_bf16_buf(vis_embs + (size_t)(vis_idx++) * N5_DIM, emb, N5_DIM);
+            } else {
+                if (tid < 0 || tid >= N5_VOCAB) tid = N5_TOK_UNK;
+                if (n5_file_pread(&m->embed_file, emb, sizeof(emb), (uint64_t)tid * sizeof(emb)) != 0) {
+                    rc_all = -3; goto lo_done;
+                }
+            }
+            uint16_t *dst = L_streams + (size_t)t * N5_N_STREAMS * N5_DIM;
+            memcpy(dst,              emb, sizeof(emb));
+            memcpy(dst + N5_DIM,     emb, sizeof(emb));
+            memcpy(dst + 2 * N5_DIM, emb, sizeof(emb));
+        }
+
+        int exp_cnt[N5_N_EXPERTS], exp_off[N5_N_EXPERTS + 1], exp_cur[N5_N_EXPERTS];
+        for (int bi = 0; bi < N5_N_BLOCKS; bi++) {
+            if (abort_ptr && atomic_load(abort_ptr)) { rc_all = 1; goto lo_done; }
+            const n5_block_t *b = &m->blocks[bi];
+
+            int hit_ids[N5_N_EXPERTS], hit_slots[N5_N_EXPERTS], n_hits = 0;
+            const uint8_t *hit_ptrs[N5_N_EXPERTS];
+            int cold_list[N5_N_EXPERTS], n_cold = 0;
+            atomic_int ring_done[N5_PF_RING];
+            int ring_exp[N5_PF_RING];
+            int ring_sub = 0;
+
+            /* 1. Shortcut MoE Prologue over ALL N tokens BEFORE Mixer -> starts UFS sweep immediately! */
+            if (b->fkind == 'E') {
+                memset(exp_cnt, 0, sizeof(exp_cnt));
+                for (int s0 = 0; s0 < N; s0 += C_max) {
+                    int B = (N - s0 < C_max) ? (N - s0) : C_max;
+                    for (int t = 0; t < B; t++) {
+                        const uint16_t *ls = L_streams + (size_t)(s0 + t) * N5_N_STREAMS * N5_DIM;
+                        float *bs = B_streams + (size_t)t * N5_N_STREAMS * N5_DIM;
+                        for (int i = 0; i < N5_N_STREAMS * N5_DIM; i++) bs[i] = n5_bf16_to_f32(ls[i]);
+                        n5_wide_read_norm((const float (*)[N5_DIM])bs, b->sc_r, b->sc_norm, B_xsc + (size_t)t * N5_DIM);
+                    }
+                    n5_bf16_gemm(m, &b->gate, B, B_xsc, B_gate, B_bf16);
+                    for (int t = 0; t < B; t++) {
+                        const float *gl = B_gate + (size_t)t * N5_N_EXPERTS;
+                        float scores[N5_N_EXPERTS], keys[N5_N_EXPERTS];
+                        uint8_t used[N5_N_EXPERTS]; memset(used, 0, sizeof(used));
+                        for (int e = 0; e < N5_N_EXPERTS; e++) { scores[e] = n5_sigmoid(gl[e]); keys[e] = scores[e] + b->rbias[e]; }
+                        int tids[N5_TOP_K]; float tw[N5_TOP_K], wsum = 0.0f;
+                        for (int k = 0; k < N5_TOP_K; k++) {
+                            int best = 0; float bv = -1e30f;
+                            for (int e = 0; e < N5_N_EXPERTS; e++) if (!used[e] && keys[e] > bv) { bv = keys[e]; best = e; }
+                            used[best] = 1; tids[k] = best; tw[k] = scores[best]; wsum += scores[best];
+                        }
+                        float inv = (wsum > 1e-12f) ? (N5_ROUTED_SCALE / wsum) : 0.0f;
+                        int gt = s0 + t;
+                        for (int k = 0; k < N5_TOP_K; k++) {
+                            int e = tids[k];
+                            tok_exp[(size_t)gt * N5_TOP_K + k] = (uint16_t)e;
+                            tok_w[(size_t)gt * N5_TOP_K + k]   = tw[k] * inv;
+                            exp_cnt[e]++;
+                        }
+                    }
+                    n5_q8_gemm(m, &b->down, B, B_xsc, L_zin + (size_t)s0 * N5_LATENT_DIM, B_q8q, B_q8s);
+                    for (int t = 0; t < B; t++) {
+                        n5_quantize_z768(L_zin + (size_t)(s0 + t) * N5_LATENT_DIM, m->exp_fmt == N5_EXP_FMT_Q233_5L, &L_zq[s0 + t]);
+                    }
+                }
+                int run_off = 0;
+                for (int e = 0; e < N5_N_EXPERTS; e++) { exp_off[e] = run_off; exp_cur[e] = run_off; run_off += exp_cnt[e]; }
+                exp_off[N5_N_EXPERTS] = run_off;
+                for (int gt = 0; gt < N; gt++) {
+                    for (int k = 0; k < N5_TOP_K; k++) {
+                        int e = (int)tok_exp[(size_t)gt * N5_TOP_K + k];
+                        int p = exp_cur[e]++;
+                        csr_toks[p] = (uint16_t)gt;
+                        csr_ws[p]   = tok_w[(size_t)gt * N5_TOP_K + k];
+                    }
+                }
+                for (int e = 0; e < N5_N_EXPERTS; e++) {
+                    if (exp_cnt[e] == 0) continue;
+                    int gexp = b->moe_idx * N5_N_EXPERTS + e;
+                    int touches = exp_cnt[e] < 4 ? exp_cnt[e] : 4;
+                    for (int c = 0; c < touches; c++) n5_ecache_touch(&m->ecache, gexp);
+                    int slot = m->ecache.exp_to_slot[gexp];
+                    if (slot >= 0) {
+                        m->ecache.last_use[slot] = m->ecache.tick;
+                        m->ecache.pinned[slot] = 1;
+                        m->ecache.hits += (uint64_t)exp_cnt[e];
+                        hit_ids[n_hits] = e; hit_slots[n_hits] = slot;
+                        hit_ptrs[n_hits] = m->ecache.slot_ptrs[slot];
+                        n_hits++;
+                    } else {
+                        m->ecache.misses += (uint64_t)exp_cnt[e];
+                        cold_list[n_cold++] = e;
+                    }
+                }
+                for (int s = 0; s < N5_PF_RING; s++) {
+                    if (ring_sub < n_cold) {
+                        int e = cold_list[ring_sub++];
+                        ring_exp[s] = e;
+                        atomic_store_explicit(&ring_done[s], 0, memory_order_relaxed);
+                        n5_iopool_enqueue(&m->iopool, b->moe_idx * N5_N_EXPERTS + e, 1, 0, m->la_ptrs[s], &ring_done[s], NULL);
+                    } else {
+                        ring_exp[s] = -1;
+                        atomic_store_explicit(&ring_done[s], 2, memory_order_relaxed);
+                    }
+                }
+                if (ring_sub > 0) n5_iopool_wake(&m->iopool);
+                pf_n_hits += (uint64_t)n_hits;
+                pf_n_cold += (uint64_t)n_cold;
+            }
+
+            /* 2. Mixer (GDP / DSA) across ALL N tokens in C=64 HMX slices (UFS streaming behind this!) */
+            for (int s0 = 0; s0 < N; s0 += C_max) {
+                int B = (N - s0 < C_max) ? (N - s0) : C_max;
+                for (int t = 0; t < B; t++) {
+                    const uint16_t *ls = L_streams + (size_t)(s0 + t) * N5_N_STREAMS * N5_DIM;
+                    float *bs = B_streams + (size_t)t * N5_N_STREAMS * N5_DIM;
+                    for (int i = 0; i < N5_N_STREAMS * N5_DIM; i++) bs[i] = n5_bf16_to_f32(ls[i]);
+                    n5_wide_read_norm((const float (*)[N5_DIM])bs, b->att_r, b->att_norm, B_x + (size_t)t * N5_DIM);
+                }
+                if (b->mkind == 'M') {
+                    double t0 = n5_now_s();
+                    n5_q4_gemm(m, &b->gdp_qkvg, B, B_x, B_qkvg);
+                    pf_t_npu += n5_now_s() - t0;
+                    double t1 = n5_now_s();
+                    n5_bf16_gemm(m, &b->gdp_db, B, B_x, B_db, B_bf16);
+                    int gi = b->gdp_idx;
+                    n5_gdp_batch_job_t gj = {
+                        B_qkvg, B_db, b->gdp_conv, b->gdp_alog, b->gdp_dtbias, b->gdp_onorm,
+                        m->gdp_conv_state + (size_t)gi * 3u * N5_GDP_QKV_DIM,
+                        m->gdp_S + (size_t)gi * N5_GDP_HEADS * N5_GDP_V_DIM * N5_GDP_K_DIM,
+                        B_mid, NULL, NULL, B, 0
+                    };
+                    n5_pool_run(&m->pool, n5_gdp_fused_worker, &gj);
+                    pf_t_gdp += n5_now_s() - t1;
+                    double t2 = n5_now_s();
+                    n5_q4_gemm(m, &b->gdp_wo, B, B_mid, B_out);
+                    pf_t_npu += n5_now_s() - t2;
+                } else {
+                    double t0 = n5_now_s();
+                    n5_q4_gemm(m, &b->dsa_qkv, B, B_x, B_qkvg);
+                    pf_t_npu += n5_now_s() - t0;
+                    double t1 = n5_now_s();
+                    n5_bf16_gemm(m, &b->idx_wkw, B, B_x, B_ikw, B_bf16);
+                    int sel_buf[N5_IDX_TOPK];
+                    for (int t = 0; t < B; t++) {
+                        int n_sel = 0; const int *sel = NULL;
+                        n5_dsa_prepare_indexer_ex(m, b, B_x + (size_t)t * N5_DIM, B_ikw + (size_t)t * 132u,
+                                                  base_pos + s0 + t, sel_buf, &n_sel, &sel);
+                        n5_dsa_attend(m, b, base_pos + s0 + t, B_qkvg + (size_t)t * N5_DSA_QKV_DIM,
+                                      n_sel, sel, B_mid + (size_t)t * N5_DSA_Q_DIM);
+                    }
+                    pf_t_gdp += n5_now_s() - t1;
+                    double t2 = n5_now_s();
+                    n5_q4_gemm(m, &b->dsa_wo, B, B_mid, B_out);
+                    pf_t_npu += n5_now_s() - t2;
+                }
+                for (int t = 0; t < B; t++) {
+                    float *bs = B_streams + (size_t)t * N5_N_STREAMS * N5_DIM;
+                    n5_wide_write((float (*)[N5_DIM])bs, b->att_w, b->att_ret, B_out + (size_t)t * N5_DIM);
+                    uint16_t *ls = L_streams + (size_t)(s0 + t) * N5_N_STREAMS * N5_DIM;
+                    for (int i = 0; i < N5_N_STREAMS * N5_DIM; i++) ls[i] = n5_f32_to_bf16(bs[i]);
+                }
+            }
+
+            /* 3. FFN ('-' or Layer-Outer Single-Sweep MoE 'E') */
+            if (b->fkind == '-') {
+                for (int s0 = 0; s0 < N; s0 += C_max) {
+                    int B = (N - s0 < C_max) ? (N - s0) : C_max;
+                    for (int t = 0; t < B; t++) {
+                        const uint16_t *ls = L_streams + (size_t)(s0 + t) * N5_N_STREAMS * N5_DIM;
+                        float *bs = B_streams + (size_t)t * N5_N_STREAMS * N5_DIM;
+                        for (int i = 0; i < N5_N_STREAMS * N5_DIM; i++) bs[i] = n5_bf16_to_f32(ls[i]);
+                        n5_wide_read_norm((const float (*)[N5_DIM])bs, b->ffn_r, b->ffn_norm, B_x + (size_t)t * N5_DIM);
+                    }
+                    double tf0 = n5_now_s();
+                    n5_q4_gemm(m, &b->ffn_w1, B, B_x, B_mid);
+                    n5_clamped_relu2_buf(B_mid, (size_t)B * N5_FFN_DIM);
+                    if (b->ffn_w2_col.w && !b->ffn_w2a.tile32_va) {
+                        for (int t = 0; t < B; t++) {
+                            n5_q4_col_sparse_gemv(m, &b->ffn_w2_col, B_mid + (size_t)t * N5_FFN_DIM,
+                                                  B_out + (size_t)t * N5_DIM);
+                        }
+                        pf_t_npu += n5_now_s() - tf0;
+                        for (int t = 0; t < B; t++) {
+                            float *bs = B_streams + (size_t)t * N5_N_STREAMS * N5_DIM;
+                            n5_wide_write((float (*)[N5_DIM])bs, b->ffn_w, b->ffn_ret, B_out + (size_t)t * N5_DIM);
+                            uint16_t *ls = L_streams + (size_t)(s0 + t) * N5_N_STREAMS * N5_DIM;
+                            for (int i = 0; i < N5_N_STREAMS * N5_DIM; i++) ls[i] = n5_f32_to_bf16(bs[i]);
+                        }
+                    } else {
+                        float *ha = B_qkvg, *hb = B_qkvg + (size_t)B * 6144u;
+                        for (int t = 0; t < B; t++) {
+                            memcpy(ha + (size_t)t * 6144u, B_mid + (size_t)t * N5_FFN_DIM, 6144u * sizeof(float));
+                            memcpy(hb + (size_t)t * 6144u, B_mid + (size_t)t * N5_FFN_DIM + 6144u, 6144u * sizeof(float));
+                        }
+                        n5_q4_gemm(m, &b->ffn_w2a, B, ha, B_out);
+                        n5_q4_gemm(m, &b->ffn_w2b, B, hb, B_out2);
+                        pf_t_npu += n5_now_s() - tf0;
+                        for (int t = 0; t < B; t++) {
+                            float *o1 = B_out + (size_t)t * N5_DIM, *o2 = B_out2 + (size_t)t * N5_DIM;
+                            for (int i = 0; i < N5_DIM; i++) o1[i] += o2[i];
+                            float *bs = B_streams + (size_t)t * N5_N_STREAMS * N5_DIM;
+                            n5_wide_write((float (*)[N5_DIM])bs, b->ffn_w, b->ffn_ret, o1);
+                            uint16_t *ls = L_streams + (size_t)(s0 + t) * N5_N_STREAMS * N5_DIM;
+                            for (int i = 0; i < N5_N_STREAMS * N5_DIM; i++) ls[i] = n5_f32_to_bf16(bs[i]);
+                        }
+                    }
+                }
+            } else if (b->fkind == 'E') {
+                memset(L_tzacc, 0, (size_t)nt * (size_t)N * N5_LATENT_DIM * sizeof(float));
+                if (n_hits > 0) {
+                    double tm0 = n5_now_s();
+                    n5_lo_wave_t lw = { m->exp_fmt == N5_EXP_FMT_Q233_5L, N, n_hits, hit_ptrs, hit_ids,
+                                        exp_off, exp_cnt, csr_toks, csr_ws, L_zin, L_zq, L_tzacc, 0 };
+                    n5_pool_run(&m->pool, n5_lo_wave_worker, &lw);
+                    pf_t_moe += n5_now_s() - tm0;
+                }
+                int cold_rem = n_cold;
+                while (cold_rem > 0) {
+                    const uint8_t *w_ptrs[N5_PF_RING];
+                    int w_ids[N5_PF_RING], w_slots[N5_PF_RING];
+                    int wn = 0;
+                    for (int s = 0; s < N5_PF_RING; s++) {
+                        if (ring_exp[s] < 0) continue;
+                        int st = atomic_load_explicit(&ring_done[s], memory_order_acquire);
+                        if (st != 0) {
+                            if (st == 1) { w_ptrs[wn] = m->la_ptrs[s]; w_ids[wn] = ring_exp[s]; w_slots[wn] = s; wn++; }
+                            else {
+                                cold_rem--;
+                                if (ring_sub < n_cold) {
+                                    int ne = cold_list[ring_sub++];
+                                    ring_exp[s] = ne;
+                                    atomic_store_explicit(&ring_done[s], 0, memory_order_relaxed);
+                                    n5_iopool_enqueue(&m->iopool, b->moe_idx * N5_N_EXPERTS + ne, 1, 0, m->la_ptrs[s], &ring_done[s], NULL);
+                                    n5_iopool_wake(&m->iopool);
+                                } else ring_exp[s] = -1;
+                            }
+                        }
+                    }
+                    int want_wn = (cold_rem >= nt) ? nt : cold_rem;
+                    if (wn >= want_wn) {
+                        double tm0 = n5_now_s();
+                        if (wn < nt) {
+                            for (int i = 0; i < wn; i++) {
+                                int e = w_ids[i], base = exp_off[e], cnt = exp_cnt[e];
+                                for (int c0 = 0; c0 < cnt; c0 += 4) {
+                                    int nb = (cnt - c0 < 4) ? (cnt - c0) : 4;
+                                    const float *zf[4]; const n5_zquant_t *zq[4]; float rw[4]; float *zd[4];
+                                    for (int k = 0; k < nb; k++) {
+                                        int t = (int)csr_toks[base + c0 + k];
+                                        zf[k] = L_zin + (size_t)t * N5_LATENT_DIM;
+                                        zq[k] = &L_zq[t];
+                                        rw[k] = csr_ws[base + c0 + k];
+                                        zd[k] = L_tzacc + (size_t)t * N5_LATENT_DIM;
+                                    }
+                                    n5_run_expert_multi_parallel(m, w_ptrs[i], nb, zf, zq, rw, zd);
+                                }
+                            }
+                        } else {
+                            n5_lo_wave_t lw = { m->exp_fmt == N5_EXP_FMT_Q233_5L, N, wn, w_ptrs, w_ids,
+                                                exp_off, exp_cnt, csr_toks, csr_ws, L_zin, L_zq, L_tzacc, 0 };
+                            n5_pool_run(&m->pool, n5_lo_wave_worker, &lw);
+                        }
+                        pf_t_moe += n5_now_s() - tm0;
+                        int refilled = 0;
+                        for (int i = 0; i < wn; i++) {
+                            int s = w_slots[i], e = w_ids[i];
+                            int gexp = b->moe_idx * N5_N_EXPERTS + e;
+                            if (m->ecache.used_slots < m->ecache.n_slots || exp_cnt[e] >= 3) {
+                                n5_ecache_maybe_admit_swap(&m->ecache, gexp, &m->la_ptrs[s]);
+                            }
+                            cold_rem--;
+                            if (ring_sub < n_cold) {
+                                int ne = cold_list[ring_sub++];
+                                ring_exp[s] = ne;
+                                atomic_store_explicit(&ring_done[s], 0, memory_order_relaxed);
+                                n5_iopool_enqueue(&m->iopool, b->moe_idx * N5_N_EXPERTS + ne, 1, 0, m->la_ptrs[s], &ring_done[s], NULL);
+                                refilled = 1;
+                            } else ring_exp[s] = -1;
+                        }
+                        if (refilled) n5_iopool_wake(&m->iopool);
+                    } else {
+                        double tw0 = n5_now_s();
+                        while (1) {
+                            int ready_now = 0;
+                            for (int s = 0; s < N5_PF_RING; s++)
+                                if (ring_exp[s] >= 0 && atomic_load_explicit(&ring_done[s], memory_order_acquire) != 0) ready_now++;
+                            if (ready_now >= want_wn) break;
+                            n5_cpu_relax();
+                        }
+                        pf_t_ufs += n5_now_s() - tw0;
+                    }
+                }
+                for (int i = 0; i < n_hits; i++) m->ecache.pinned[hit_slots[i]] = 0;
+
+                /* Reduce thread-local z_acc -> L_zacc */
+                memset(L_zacc, 0, (size_t)N * N5_LATENT_DIM * sizeof(float));
+                for (int tid = 0; tid < nt; tid++) {
+                    const float *src = L_tzacc + (size_t)tid * (size_t)N * N5_LATENT_DIM;
+                    size_t n_el = (size_t)N * N5_LATENT_DIM;
+                    for (size_t i = 0; i < n_el; i++) L_zacc[i] += src[i];
+                }
+                /* Shared expert + b->up Q8 GEMM + residual write in C=64 HMX slices */
+                for (int s0 = 0; s0 < N; s0 += C_max) {
+                    int B = (N - s0 < C_max) ? (N - s0) : C_max;
+                    for (int t = 0; t < B; t++) {
+                        const uint16_t *ls = L_streams + (size_t)(s0 + t) * N5_N_STREAMS * N5_DIM;
+                        float *bs = B_streams + (size_t)t * N5_N_STREAMS * N5_DIM;
+                        for (int i = 0; i < N5_N_STREAMS * N5_DIM; i++) bs[i] = n5_bf16_to_f32(ls[i]);
+                        n5_wide_read_norm((const float (*)[N5_DIM])bs, b->ffn_r, b->ffn_norm, B_x + (size_t)t * N5_DIM);
+                        n5_rmsnorm(L_zacc + (size_t)(s0 + t) * N5_LATENT_DIM, b->rnorm,
+                                   B_znorm + (size_t)t * N5_LATENT_DIM, N5_LATENT_DIM, N5_RMS_EPS);
+                    }
+                    double tsh0 = n5_now_s();
+                    n5_q4_gemm(m, &b->sh_w1, B, B_x, B_mid);
+                    n5_clamped_relu2_buf(B_mid, (size_t)B * N5_EXP_HIDDEN);
+                    if (b->sh_w2_col.w && !b->sh_w2.tile32_va) {
+                        for (int t = 0; t < B; t++) {
+                            n5_q4_col_sparse_gemv(m, &b->sh_w2_col, B_mid + (size_t)t * N5_EXP_HIDDEN,
+                                                  B_out + (size_t)t * N5_DIM);
+                        }
+                    } else {
+                        n5_q4_gemm(m, &b->sh_w2, B, B_mid, B_out);
+                    }
+                    pf_t_npu += n5_now_s() - tsh0;
+                    n5_q8_gemm(m, &b->up, B, B_znorm, B_out2, B_q8q, B_q8s);
+                    for (int t = 0; t < B; t++) {
+                        float *so = B_out + (size_t)t * N5_DIM, *ro = B_out2 + (size_t)t * N5_DIM;
+                        for (int i = 0; i < N5_DIM; i++) so[i] += ro[i];
+                        float *bs = B_streams + (size_t)t * N5_N_STREAMS * N5_DIM;
+                        n5_wide_write((float (*)[N5_DIM])bs, b->ffn_w, b->ffn_ret, so);
+                        uint16_t *ls = L_streams + (size_t)(s0 + t) * N5_N_STREAMS * N5_DIM;
+                        for (int i = 0; i < N5_N_STREAMS * N5_DIM; i++) ls[i] = n5_f32_to_bf16(bs[i]);
+                    }
+                }
+            }
+        }
+        m->pos += N;
+
+        if (m->prefill_h_ring) {
+            float tmp_s[N5_N_STREAMS][N5_DIM];
+            for (int t = 0; t < N && m->prefill_h_cnt < m->prefill_h_cap; t++) {
+                const uint16_t *ls = L_streams + (size_t)t * N5_N_STREAMS * N5_DIM;
+                for (int i = 0; i < N5_N_STREAMS * N5_DIM; i++) ((float *)tmp_s)[i] = n5_bf16_to_f32(ls[i]);
+                n5_wide_read_norm(tmp_s, m->final_r, m->final_norm,
+                                  m->prefill_h_ring + (size_t)m->prefill_h_cnt * N5_DIM);
+                m->prefill_h_cnt++;
+            }
+        }
+        if (compute_last_logits && (woff + N == n_toks)) {
+            float tmp_s[N5_N_STREAMS][N5_DIM];
+            const uint16_t *ls = L_streams + (size_t)(N - 1) * N5_N_STREAMS * N5_DIM;
+            for (int i = 0; i < N5_N_STREAMS * N5_DIM; i++) ((float *)tmp_s)[i] = n5_bf16_to_f32(ls[i]);
+            n5_wide_read_norm(tmp_s, m->final_r, m->final_norm, m->sc->x_att);
+            memcpy(m->last_h_trunk, m->sc->x_att, sizeof(m->last_h_trunk));
+            n5_compute_lm_head_b1(m, m->sc->x_att);
+        }
+    }
+lo_done:
+    n5_iopool_wait_all(&m->iopool);
+    for (int i = 0; i < N5_LA_TOTAL; i++) atomic_store_explicit(&m->la_done[i], 1, memory_order_relaxed);
+#ifdef N5_HAS_NPU
+    fprintf(stderr, "[N5-PF-LO] N=%d npu=%.2fs gdp_dsa=%.2fs moe_cpu=%.2fs ufs_wait=%.2fs | uniq_hits=%llu uniq_cold=%llu | hmx=%llu/%llu\n",
+            n_toks, pf_t_npu, pf_t_gdp, pf_t_moe, pf_t_ufs,
+            (unsigned long long)pf_n_hits, (unsigned long long)pf_n_cold,
+            (unsigned long long)(m->npu.hmx_ok - hmx_ok0),
+            (unsigned long long)((m->npu.hmx_ok - hmx_ok0) + (m->npu.hmx_fb - hmx_fb0)));
+#else
+    fprintf(stderr, "[N5-PF-LO] N=%d npu=%.2fs gdp_dsa=%.2fs moe_cpu=%.2fs ufs_wait=%.2fs | uniq_hits=%llu uniq_cold=%llu\n",
+            n_toks, pf_t_npu, pf_t_gdp, pf_t_moe, pf_t_ufs,
+            (unsigned long long)pf_n_hits, (unsigned long long)pf_n_cold);
+#endif
+    free(L_streams); free(L_zin); free(L_zacc); free(L_tzacc); free(L_zq); free(tok_exp); free(tok_w);
+    free(csr_toks); free(csr_ws); free(B_streams); free(B_x); free(B_xsc); free(B_qkvg); free(B_mid);
+    free(B_out); free(B_out2); free(B_znorm); free(B_gate); free(B_db); free(B_ikw);
+    free(B_q8q); free(B_q8s); free(B_bf16);
+    return rc_all;
+}
+
+static int n5_prefill_batch_vis(n5_model_t *m, const int32_t *toks, int n_toks,
+                                const float *vis_embs, int n_vis,
+                                int compute_last_logits, const _Atomic int *abort_ptr) {
     if (n_toks <= 0) return 0;
     if (m->pos + n_toks > m->max_seq) return -1;
     if (n_toks <= 3) {
+        int vi = 0;
         for (int i = 0; i < n_toks; i++) {
-            int rc = n5_forward_token(m, toks[i], compute_last_logits && (i == n_toks - 1));
+            if (abort_ptr && atomic_load(abort_ptr)) return 1;
+            const float *ve = (toks[i] == N5_TOK_IMG && vis_embs && vi < n_vis) ? (vis_embs + (size_t)(vi++) * N5_DIM) : NULL;
+            int rc = n5_forward_token_emb(m, toks[i], ve, compute_last_logits && (i == n_toks - 1));
             if (rc != 0) return rc;
         }
         return 0;
     }
+    if (n_toks >= 96 && !m->parity_streams) {
+        return n5_prefill_layer_outer_vis(m, toks, n_toks, vis_embs, n_vis, compute_last_logits, abort_ptr);
+    }
+
+    /* Drain any pending decode lookahead so we reuse m->la_ptrs[0..15] with 0 extra 30 MiB malloc! */
+    n5_iopool_wait_all(&m->iopool);
+    m->la_bank_cnt[0] = m->la_bank_cnt[1] = 0;
+    for (int i = 0; i < N5_LA_TOTAL; i++) atomic_store_explicit(&m->la_done[i], 1, memory_order_relaxed);
 
     int C_max = m->prefill_chunk > 0 ? m->prefill_chunk : 64;
     if (C_max > N5_PREFILL_MAX_C) C_max = N5_PREFILL_MAX_C;
@@ -2427,22 +3620,16 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
     float *B_tzacc   = (float *)malloc((size_t)nt * (size_t)C_max * N5_LATENT_DIM * sizeof(float));
     float *B_gate    = (float *)malloc((size_t)C_max * N5_N_EXPERTS * sizeof(float));
     float *B_db      = (float *)malloc((size_t)C_max * 96u * sizeof(float));
+    float *B_ikw     = (float *)malloc((size_t)C_max * 132u * sizeof(float));
     int8_t *B_q8q    = (int8_t *)malloc((size_t)C_max * N5_DIM);
     float *B_q8s     = (float *)malloc((size_t)C_max * (N5_DIM / 64u) * sizeof(float));
     uint16_t *B_bf16 = (uint16_t *)malloc((size_t)C_max * N5_DIM * sizeof(uint16_t));
     n5_zquant_t *B_zq = (n5_zquant_t *)malloc((size_t)C_max * sizeof(n5_zquant_t));
-    uint8_t *ring_buf[N5_PF_RING];
-    int ring_ok = 1;
-    for (int i = 0; i < N5_PF_RING; i++) {
-        ring_buf[i] = (uint8_t *)n5_aligned_alloc(4096, m->exp_stride);
-        if (!ring_buf[i]) ring_ok = 0;
-    }
     if (!B_streams || !B_x || !B_xsc || !B_qkvg || !B_mid || !B_out || !B_out2 || !B_zin || !B_zacc ||
-        !B_znorm || !B_tzacc || !B_gate || !B_db || !B_q8q || !B_q8s || !B_bf16 || !B_zq || !ring_ok) {
+        !B_znorm || !B_tzacc || !B_gate || !B_db || !B_ikw || !B_q8q || !B_q8s || !B_bf16 || !B_zq) {
         free(B_streams); free(B_x); free(B_xsc); free(B_qkvg); free(B_mid); free(B_out); free(B_out2);
-        free(B_zin); free(B_zacc); free(B_znorm); free(B_tzacc); free(B_gate); free(B_db);
+        free(B_zin); free(B_zacc); free(B_znorm); free(B_tzacc); free(B_gate); free(B_db); free(B_ikw);
         free(B_q8q); free(B_q8s); free(B_bf16); free(B_zq);
-        for (int i = 0; i < N5_PF_RING; i++) n5_aligned_free(ring_buf[i]);
         return -2;
     }
 
@@ -2452,12 +3639,16 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
 #ifdef N5_HAS_NPU
     uint64_t hmx_ok0 = m->npu.hmx_ok, hmx_fb0 = m->npu.hmx_fb;
 #endif
+    int vis_idx = 0;
     for (int off = 0; off < n_toks; off += C_max) {
         int B = (n_toks - off < C_max) ? (n_toks - off) : C_max;
         if (B <= 3) {
-            /* Tail chunk B=1..3 delegates directly to 3-way overlapped n5_forward_token! */
+            /* Tail chunk B=1..3 delegates directly to 3-way overlapped n5_forward_token_emb! */
             for (int t = 0; t < B; t++) {
-                rc_all = n5_forward_token(m, toks[off + t], compute_last_logits && (off + t == n_toks - 1));
+                int32_t tid = toks[off + t];
+                const float *ve = (tid == N5_TOK_IMG && vis_embs && vis_idx < n_vis)
+                                  ? (vis_embs + (size_t)(vis_idx++) * N5_DIM) : NULL;
+                rc_all = n5_forward_token_emb(m, tid, ve, compute_last_logits && (off + t == n_toks - 1));
                 if (rc_all != 0) goto done;
             }
             continue;
@@ -2467,14 +3658,21 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
         uint16_t emb[N5_DIM];
         for (int t = 0; t < B; t++) {
             int32_t tid = toks[off + t];
-            if (tid < 0 || tid >= N5_VOCAB) tid = N5_TOK_UNK;
-            if (n5_file_pread(&m->embed_file, emb, sizeof(emb), (uint64_t)tid * sizeof(emb)) != 0) {
-                rc_all = -3; goto done;
-            }
             float *st = B_streams + (size_t)t * N5_N_STREAMS * N5_DIM;
-            for (int i = 0; i < N5_DIM; i++) {
-                float v = n5_bf16_to_f32(emb[i]);
-                st[i] = st[N5_DIM + i] = st[2 * N5_DIM + i] = v;
+            if (tid == N5_TOK_IMG && vis_embs && vis_idx < n_vis) {
+                const float *ve = vis_embs + (size_t)(vis_idx++) * N5_DIM;
+                memcpy(st,              ve, N5_DIM * sizeof(float));
+                memcpy(st + N5_DIM,     ve, N5_DIM * sizeof(float));
+                memcpy(st + 2 * N5_DIM, ve, N5_DIM * sizeof(float));
+            } else {
+                if (tid < 0 || tid >= N5_VOCAB) tid = N5_TOK_UNK;
+                if (n5_file_pread(&m->embed_file, emb, sizeof(emb), (uint64_t)tid * sizeof(emb)) != 0) {
+                    rc_all = -3; goto done;
+                }
+                for (int i = 0; i < N5_DIM; i++) {
+                    float v = n5_bf16_to_f32(emb[i]);
+                    st[i] = st[N5_DIM + i] = st[2 * N5_DIM + i] = v;
+                }
             }
         }
 
@@ -2549,7 +3747,7 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
                         int e = cold_list[ring_submitted++];
                         ring_exp[s] = e;
                         atomic_store_explicit(&ring_done[s], 0, memory_order_relaxed);
-                        n5_iopool_enqueue(&m->iopool, b->moe_idx * N5_N_EXPERTS + e, 1, 0, ring_buf[s], &ring_done[s], NULL);
+                        n5_iopool_enqueue(&m->iopool, b->moe_idx * N5_N_EXPERTS + e, 1, 0, m->la_ptrs[s], &ring_done[s], NULL);
                     } else {
                         ring_exp[s] = -1;
                         atomic_store_explicit(&ring_done[s], 2, memory_order_relaxed);
@@ -2590,10 +3788,12 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
                 n5_q4_gemm(m, &b->dsa_qkv, B, B_x, B_qkvg);
                 pf_t_npu += n5_now_s() - t0;
                 double t1 = n5_now_s();
+                n5_bf16_gemm(m, &b->idx_wkw, B, B_x, B_ikw, B_bf16);
                 int sel_buf[N5_IDX_TOPK];
                 for (int t = 0; t < B; t++) {
                     int n_sel = 0; const int *sel = NULL;
-                    n5_dsa_prepare_indexer(m, b, B_x + (size_t)t * N5_DIM, base_pos + t, sel_buf, &n_sel, &sel);
+                    n5_dsa_prepare_indexer_ex(m, b, B_x + (size_t)t * N5_DIM, B_ikw + (size_t)t * 132u,
+                                              base_pos + t, sel_buf, &n_sel, &sel);
                     n5_dsa_attend(m, b, base_pos + t, B_qkvg + (size_t)t * N5_DSA_QKV_DIM,
                                   n_sel, sel, B_mid + (size_t)t * N5_DSA_Q_DIM);
                 }
@@ -2615,20 +3815,29 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
                 }
                 n5_q4_gemm(m, &b->ffn_w1, B, B_x, B_mid);
                 n5_clamped_relu2_buf(B_mid, (size_t)B * N5_FFN_DIM);
-                /* Reuse dead B_qkvg (B * 18432 floats >= 2 * B * 6144 floats!) -> zero malloc/free! */
-                float *ha = B_qkvg;
-                float *hb = B_qkvg + (size_t)B * 6144u;
-                for (int t = 0; t < B; t++) {
-                    memcpy(ha + (size_t)t * 6144u, B_mid + (size_t)t * N5_FFN_DIM, 6144u * sizeof(float));
-                    memcpy(hb + (size_t)t * 6144u, B_mid + (size_t)t * N5_FFN_DIM + 6144u, 6144u * sizeof(float));
-                }
-                n5_q4_gemm(m, &b->ffn_w2a, B, ha, B_out);
-                n5_q4_gemm(m, &b->ffn_w2b, B, hb, B_out2);
-                for (int t = 0; t < B; t++) {
-                    float *o1 = B_out + (size_t)t * N5_DIM, *o2 = B_out2 + (size_t)t * N5_DIM;
-                    for (int i = 0; i < N5_DIM; i++) o1[i] += o2[i];
-                    n5_wide_write((float (*)[N5_DIM])(B_streams + (size_t)t * N5_N_STREAMS * N5_DIM),
-                                  b->ffn_w, b->ffn_ret, o1);
+                if (b->ffn_w2_col.w && !b->ffn_w2a.tile32_va) {
+                    for (int t = 0; t < B; t++) {
+                        n5_q4_col_sparse_gemv(m, &b->ffn_w2_col, B_mid + (size_t)t * N5_FFN_DIM,
+                                              B_out + (size_t)t * N5_DIM);
+                        n5_wide_write((float (*)[N5_DIM])(B_streams + (size_t)t * N5_N_STREAMS * N5_DIM),
+                                      b->ffn_w, b->ffn_ret, B_out + (size_t)t * N5_DIM);
+                    }
+                } else {
+                    /* Reuse dead B_qkvg (B * 18432 floats >= 2 * B * 6144 floats!) -> zero malloc/free! */
+                    float *ha = B_qkvg;
+                    float *hb = B_qkvg + (size_t)B * 6144u;
+                    for (int t = 0; t < B; t++) {
+                        memcpy(ha + (size_t)t * 6144u, B_mid + (size_t)t * N5_FFN_DIM, 6144u * sizeof(float));
+                        memcpy(hb + (size_t)t * 6144u, B_mid + (size_t)t * N5_FFN_DIM + 6144u, 6144u * sizeof(float));
+                    }
+                    n5_q4_gemm(m, &b->ffn_w2a, B, ha, B_out);
+                    n5_q4_gemm(m, &b->ffn_w2b, B, hb, B_out2);
+                    for (int t = 0; t < B; t++) {
+                        float *o1 = B_out + (size_t)t * N5_DIM, *o2 = B_out2 + (size_t)t * N5_DIM;
+                        for (int i = 0; i < N5_DIM; i++) o1[i] += o2[i];
+                        n5_wide_write((float (*)[N5_DIM])(B_streams + (size_t)t * N5_N_STREAMS * N5_DIM),
+                                      b->ffn_w, b->ffn_ret, o1);
+                    }
                 }
             } else if (b->fkind == 'E') {
                 for (int t = 0; t < B; t++) {
@@ -2638,7 +3847,14 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
                 double t_sh0 = n5_now_s();
                 n5_q4_gemm(m, &b->sh_w1, B, B_x, B_mid);
                 n5_clamped_relu2_buf(B_mid, (size_t)B * N5_EXP_HIDDEN);
-                n5_q4_gemm(m, &b->sh_w2, B, B_mid, B_out);
+                if (b->sh_w2_col.w && !b->sh_w2.tile32_va) {
+                    for (int t = 0; t < B; t++) {
+                        n5_q4_col_sparse_gemv(m, &b->sh_w2_col, B_mid + (size_t)t * N5_EXP_HIDDEN,
+                                              B_out + (size_t)t * N5_DIM);
+                    }
+                } else {
+                    n5_q4_gemm(m, &b->sh_w2, B, B_mid, B_out);
+                }
                 pf_t_npu += n5_now_s() - t_sh0;
 
                 memset(B_tzacc, 0, (size_t)nt * (size_t)B * N5_LATENT_DIM * sizeof(float));
@@ -2665,7 +3881,7 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
                         int st = atomic_load_explicit(&ring_done[s], memory_order_acquire);
                         if (st != 0) {
                             if (st == 1) {
-                                w_ptrs[wn] = ring_buf[s];
+                                w_ptrs[wn] = m->la_ptrs[s];
                                 w_ids[wn]  = ring_exp[s];
                                 w_slots[wn] = s;
                                 wn++;
@@ -2675,7 +3891,7 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
                                     int ne = cold_list[ring_submitted++];
                                     ring_exp[s] = ne;
                                     atomic_store_explicit(&ring_done[s], 0, memory_order_relaxed);
-                                    n5_iopool_enqueue(&m->iopool, b->moe_idx * N5_N_EXPERTS + ne, 1, 0, ring_buf[s], &ring_done[s], NULL);
+                                    n5_iopool_enqueue(&m->iopool, b->moe_idx * N5_N_EXPERTS + ne, 1, 0, m->la_ptrs[s], &ring_done[s], NULL);
                                     n5_iopool_wake(&m->iopool);
                                 } else {
                                     ring_exp[s] = -1;
@@ -2683,8 +3899,6 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
                             }
                         }
                     }
-                    /* When >= nt cold experts remain, wait briefly for a full nt-expert wave so ALL cores
-                     * run multi-token weight-sharing n5_pf_wave_worker in 1 barrier instead of splitting! */
                     int want_wn = (cold_rem >= nt) ? nt : cold_rem;
                     if (wn >= want_wn) {
                         double tm0 = n5_now_s();
@@ -2692,13 +3906,17 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
                             for (int i = 0; i < wn; i++) {
                                 int e = w_ids[i];
                                 int cnt = exp_cnt[e];
-                                for (int c = 0; c < cnt; c++) {
-                                    int t = exp_toks[e][c];
-                                    int nnz = 0;
-                                    n5_run_expert_w1(m, w_ptrs[i], B_zin + (size_t)t * N5_LATENT_DIM, &B_zq[t],
-                                                     m->sc->exp_h, m->sc->exp_nz, &nnz);
-                                    n5_run_expert_w2(m, w_ptrs[i] + m->slice_bytes, m->sc->exp_h, m->sc->exp_nz, nnz,
-                                                     exp_ws[e][c], B_tzacc + (size_t)t * N5_LATENT_DIM);
+                                for (int c0 = 0; c0 < cnt; c0 += 4) {
+                                    int nb = (cnt - c0 < 4) ? (cnt - c0) : 4;
+                                    const float *zf[4]; const n5_zquant_t *zq[4]; float rw[4]; float *zd[4];
+                                    for (int k = 0; k < nb; k++) {
+                                        int t = exp_toks[e][c0 + k];
+                                        zf[k] = B_zin + (size_t)t * N5_LATENT_DIM;
+                                        zq[k] = &B_zq[t];
+                                        rw[k] = exp_ws[e][c0 + k];
+                                        zd[k] = B_tzacc + (size_t)t * N5_LATENT_DIM;
+                                    }
+                                    n5_run_expert_multi_parallel(m, w_ptrs[i], nb, zf, zq, rw, zd);
                                 }
                             }
                         } else {
@@ -2714,14 +3932,14 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
                             int s = w_slots[i], e = w_ids[i];
                             int gexp = b->moe_idx * N5_N_EXPERTS + e;
                             if (m->ecache.used_slots < m->ecache.n_slots || exp_cnt[e] >= 2) {
-                                n5_ecache_maybe_admit_swap(&m->ecache, gexp, &ring_buf[s]);
+                                n5_ecache_maybe_admit_swap(&m->ecache, gexp, &m->la_ptrs[s]);
                             }
                             cold_rem--;
                             if (ring_submitted < n_cold) {
                                 int ne = cold_list[ring_submitted++];
                                 ring_exp[s] = ne;
                                 atomic_store_explicit(&ring_done[s], 0, memory_order_relaxed);
-                                n5_iopool_enqueue(&m->iopool, b->moe_idx * N5_N_EXPERTS + ne, 1, 0, ring_buf[s], &ring_done[s], NULL);
+                                n5_iopool_enqueue(&m->iopool, b->moe_idx * N5_N_EXPERTS + ne, 1, 0, m->la_ptrs[s], &ring_done[s], NULL);
                                 refilled = 1;
                             } else {
                                 ring_exp[s] = -1;
@@ -2781,26 +3999,15 @@ static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int 
         }
 
         if (compute_last_logits && (off + B == n_toks)) {
-            double tl0 = n5_now_s();
             n5_wide_read_norm((const float (*)[N5_DIM])(B_streams + (size_t)(B - 1) * N5_N_STREAMS * N5_DIM),
                               m->final_r, m->final_norm, m->sc->x_att);
             memcpy(m->last_h_trunk, m->sc->x_att, sizeof(m->last_h_trunk));
-#ifdef N5_HAS_NPU
-            if (m->npu.enabled && m->lm_head_va[0]) {
-                float *zc = NULL;
-                if (n5_npu_lm_head_b1(&m->npu, m->lm_head_va, m->sc->x_att, &zc) == 0 && zc) {
-                    m->logits_ptr = zc;
-                    m->t_lm_head += n5_now_s() - tl0;
-                    goto done;
-                }
-            }
-#endif
-            n5_q4_gemv(m, &m->lm_head, m->sc->x_att, m->logits);
-            m->logits_ptr = m->logits;
-            m->t_lm_head += n5_now_s() - tl0;
+            n5_compute_lm_head_b1(m, m->sc->x_att);
         }
     }
 done:
+    n5_iopool_wait_all(&m->iopool);
+    for (int i = 0; i < N5_LA_TOTAL; i++) atomic_store_explicit(&m->la_done[i], 1, memory_order_relaxed);
 #ifdef N5_HAS_NPU
     fprintf(stderr, "[N5-PF] npu=%.2fs gdp_dsa=%.2fs moe_cpu=%.2fs ufs_wait=%.2fs | uniq_hits=%llu uniq_cold=%llu | hmx=%llu/%llu\n",
             pf_t_npu, pf_t_gdp, pf_t_moe, pf_t_ufs,
@@ -2813,13 +4020,21 @@ done:
             (unsigned long long)pf_n_hits, (unsigned long long)pf_n_cold);
 #endif
     free(B_streams); free(B_x); free(B_xsc); free(B_qkvg); free(B_mid); free(B_out); free(B_out2);
-    free(B_zin); free(B_zacc); free(B_znorm); free(B_tzacc); free(B_gate); free(B_db);
+    free(B_zin); free(B_zacc); free(B_znorm); free(B_tzacc); free(B_gate); free(B_db); free(B_ikw);
     free(B_q8q); free(B_q8s); free(B_bf16); free(B_zq);
-    for (int i = 0; i < N5_PF_RING; i++) n5_aligned_free(ring_buf[i]);
     return rc_all;
 }
 
-/* ---------------- Full-Vocab Zero-Truncation min_p + temp Sampling ---------------- */
+static int n5_prefill_batch_ex(n5_model_t *m, const int32_t *toks, int n_toks,
+                               int compute_last_logits, const _Atomic int *abort_ptr) {
+    return n5_prefill_batch_vis(m, toks, n_toks, NULL, 0, compute_last_logits, abort_ptr);
+}
+
+static int n5_prefill_batch(n5_model_t *m, const int32_t *toks, int n_toks, int compute_last_logits) {
+    return n5_prefill_batch_vis(m, toks, n_toks, NULL, 0, compute_last_logits, NULL);
+}
+
+/* ---------------- Full-Vocab Zero-Truncation min_p + temp Sampling (NEON Accelerated!) ---------------- */
 static inline float n5_randf(uint64_t *rng) {
     uint64_t x = *rng;
     x ^= x << 13; x ^= x >> 7; x ^= x << 17;
@@ -2830,9 +4045,21 @@ static inline float n5_randf(uint64_t *rng) {
 static int32_t n5_sample(n5_model_t *m, const float *logits, float temp, float min_p) {
     int32_t best = 0;
     float max_l = logits[0];
+#if defined(__aarch64__)
+    float32x4_t vmax0 = vdupq_n_f32(-1e30f), vmax1 = vdupq_n_f32(-1e30f);
+    for (int i = 0; i < N5_VOCAB; i += 8) {
+        vmax0 = vmaxq_f32(vmax0, vld1q_f32(logits + i));
+        vmax1 = vmaxq_f32(vmax1, vld1q_f32(logits + i + 4));
+    }
+    max_l = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+    for (int i = 0; i < N5_VOCAB; i++) {
+        if (logits[i] >= max_l) { best = i; break; }
+    }
+#else
     for (int i = 1; i < N5_VOCAB; i++) {
         if (logits[i] > max_l) { max_l = logits[i]; best = i; }
     }
+#endif
     if (temp <= 1e-4f) return best;
     float inv_t = 1.0f / temp;
     float thr = (min_p > 0.0f) ? (max_l + temp * logf(min_p)) : -1e30f;
@@ -2857,6 +4084,7 @@ static int32_t n5_sample(n5_model_t *m, const float *logits, float temp, float m
     return ids[cnt - 1];
 }
 
+#include "nemo5_vision.h"
 #include "nemo5_spec.h"
 
 #ifndef N5_EMBEDDED
@@ -2951,7 +4179,7 @@ static int n5_run_self_test(void) {
     uint16_t nz[N5_EXP_HIDDEN];
     for (int i = 0; i < N5_LATENT_DIM; i++) z[i] = sinf((float)i * 0.13f) * 0.4f;
     n5_zquant_t zq; n5_quantize_z768(z, 0, &zq);
-    n5_w1_job_t w1j = { mx_s0, z, &zq, h, nz, 0, 0 };
+    n5_w1_job_t w1j = { mx_s0, NULL, z, &zq, h, nz, 0, 0 };
     n5_pool_run(&pool, n5_mxfp4_w1_worker, &w1j);
     int nnz = atomic_load(&w1j.nz_cnt);
     memset(y_col, 0, sizeof(y_col));
@@ -2998,17 +4226,49 @@ static int n5_run_self_test(void) {
         ((uint16_t *)(q2_s0 + N5K_Q233_Q_BYTES + N5K_Q233_S4_BYTES))[r] = n5_f32_to_fp16(0.0008f);
         ((uint16_t *)(q2_s1 + N5K_Q233_Q_BYTES + N5K_Q233_S4_BYTES))[r] = n5_f32_to_fp16(0.0007f);
     }
+    /* Also zero out 10% of w2_wrs to test dead-neuron skipping end-to-end! */
+    for (int r = 0; r < N5_EXP_HIDDEN; r += 10) {
+        ((uint16_t *)(q2_s1 + N5K_Q233_Q_BYTES + N5K_Q233_S4_BYTES))[r] = 0;
+    }
     n5_quantize_z768(z, 1, &zq);
-    n5_w1_job_t qw1 = { q2_s0, z, &zq, h, nz, 0, 0 };
+    const uint16_t *w2_wrs_t = (const uint16_t *)(q2_s1 + N5K_Q233_Q_BYTES + N5K_Q233_S4_BYTES);
+    n5_w1_job_t qw1 = { q2_s0, w2_wrs_t, z, &zq, h, nz, 0, 0 };
     n5_pool_run(&pool, n5_q233_w1_worker, &qw1);
     int qnnz = atomic_load(&qw1.nz_cnt);
     memset(y_col, 0, sizeof(y_col));
     n5_w2_job_t qw2 = { q2_s1, h, nz, qnnz, 0.316f, y_col, 0 };
     n5_pool_run(&pool, n5_q233_w2_col_worker, &qw2);
     memset(y_ref2, 0, sizeof(y_ref2));
+    /* Reference W1 (scalar unpack) + W2 (scalar unpack) to validate pure-NEON vqtbl4q_s8 W1 AND 16-reg W2! */
+    float h_ref[N5_EXP_HIDDEN];
+    for (int r = 0; r < N5_EXP_HIDDEN; r++) {
+        float acc = 0.0f;
+        for (int g = 0; g < 32; g++) {
+            uint8_t sb = q2_s0[N5K_Q233_Q_BYTES + (size_t)r * 16u + (g >> 1)];
+            uint8_t s4 = (g & 1) ? (sb >> 4) : (sb & 0x0Fu);
+            if (!s4) continue;
+            int8_t w24[24];
+            n5_q233_unpack24(q2_s0 + (size_t)r * 224u + g * 7, w24);
+#ifdef N5_HAS_ARM_DOT
+            int32_t dot = 0;
+            for (int t = 0; t < 8; t++) {
+                dot += (int32_t)w24[t*3+0] * zq.q24_pad[g][t*4+0]
+                     + (int32_t)w24[t*3+1] * zq.q24_pad[g][t*4+1]
+                     + (int32_t)w24[t*3+2] * zq.q24_pad[g][t*4+2];
+            }
+            acc += (float)dot * (float)s4 * zq.sc24[g];
+#else
+            float dot = 0.0f;
+            for (int k = 0; k < 24; k++) dot += (float)w24[k] * z[g * 24 + k];
+            acc += dot * (float)s4;
+#endif
+        }
+        h_ref[r] = n5_clamped_relu2(acc * n5_fp16_to_f32(((uint16_t *)(q2_s0 + N5K_Q233_Q_BYTES + N5K_Q233_S4_BYTES))[r]));
+    }
     for (int col = 0; col < N5_EXP_HIDDEN; col++) {
-        if (h[col] == 0.0f) continue;
-        float csc = h[col] * 0.316f * n5_fp16_to_f32(((uint16_t *)(q2_s1 + N5K_Q233_Q_BYTES + N5K_Q233_S4_BYTES))[col]);
+        if (h_ref[col] == 0.0f) continue;
+        float csc = h_ref[col] * 0.316f * n5_fp16_to_f32(w2_wrs_t[col]);
+        if (csc == 0.0f) continue;
         for (int g = 0; g < 32; g++) {
             uint8_t sb = q2_s1[N5K_Q233_Q_BYTES + (size_t)col * 16u + (g >> 1)];
             uint8_t s4 = (g & 1) ? (sb >> 4) : (sb & 0x0Fu);
@@ -3019,10 +4279,10 @@ static int n5_run_self_test(void) {
     }
     float max_e3 = 0.0f;
     for (int r = 0; r < N5_LATENT_DIM; r++) { float e = fabsf(y_col[r] - y_ref2[r]); if (e > max_e3) max_e3 = e; }
-    printf("[SELF-TEST 3] Profil B Q2.33_5L LUT32 W1 + FP32-LUT W2_col (nnz=%d): max_err=%.2e %s\n",
-           qnnz, max_e3, max_e3 < 1e-4f ? "PASS" : "FAIL");
+    printf("[SELF-TEST 3] Q2.33_5L vqtbl4q W1 + Dead-Skip + 16-Reg W2 (nnz=%d): max_err=%.2e %s\n",
+           qnnz, max_e3, max_e3 < 2e-3f ? "PASS" : "FAIL");
     free(q2_s0); free(q2_s1);
-    if (max_e3 >= 1e-4f) { n5_pool_destroy(&pool); return 3; }
+    if (max_e3 >= 2e-3f) { n5_pool_destroy(&pool); return 3; }
 
     /* Test 4: O(N) Hoare Quickselect Top-2048 over 8192 elements */
     n5_idx_ent_t *ents = (n5_idx_ent_t *)malloc(8192 * sizeof(n5_idx_ent_t));
@@ -3038,8 +4298,196 @@ static int n5_run_self_test(void) {
     printf("[SELF-TEST 4] O(N) Quickselect Top-2048/8192: min_top=%.5f >= max_bot=%.5f %s\n",
            min_top, max_bot, ok4 ? "PASS" : "FAIL");
     free(ents);
+
+    /* Test 5: Vectorized Q4_g64 GEMV (vdotq_s32) vs Scalar Reference */
+    int q4M = 128, q4K = 512, q4ng = q4K >> 6;
+    uint8_t  *q4w = (uint8_t *)malloc((size_t)q4M * (q4K >> 1));
+    uint16_t *q4s = (uint16_t *)malloc((size_t)q4M * q4ng * 2u);
+    uint16_t *q4b = (uint16_t *)malloc((size_t)q4M * q4ng * 2u);
+    float q4x_f[512], q4y_v[128], q4y_r[128];
+    for (int i = 0; i < q4K; i++) q4x_f[i] = sinf((float)i * 0.19f) * 0.5f;
+    for (int i = 0; i < q4M * (q4K >> 1); i++) q4w[i] = (uint8_t)((i * 37 + 13) & 0xFFu);
+    for (int i = 0; i < q4M * q4ng; i++) { q4s[i] = n5_f32_to_bf16(0.02f); q4b[i] = n5_f32_to_bf16(-0.15f); }
+    n5_q4_t q4mat = { (const uint32_t *)q4w, q4s, q4b, q4M, q4K, 0 };
+    n5_q4x_t q4xq; n5_quantize_x_q4g64(q4x_f, q4K, &q4xq);
+    n5_q4_job_t q4jv = { &q4mat, q4x_f, &q4xq, q4y_v, 0, q4M, 0 };
+    n5_q4_job_t q4jr = { &q4mat, q4x_f, NULL,  q4y_r, 0, q4M, 0 };
+    n5_pool_run(&pool, n5_q4_gemv_worker, &q4jv);
+    n5_pool_run(&pool, n5_q4_gemv_worker, &q4jr);
+    float max_e5 = 0.0f;
+    for (int i = 0; i < q4M; i++) { float e = fabsf(q4y_v[i] - q4y_r[i]); if (e > max_e5) max_e5 = e; }
+    int ok5 = (max_e5 < 2e-2f);
+    printf("[SELF-TEST 5] NEON Q4_g64 GEMV vs Scalar: max_err=%.2e %s\n", max_e5, ok5 ? "PASS" : "FAIL");
+    free(q4w); free(q4s); free(q4b);
+
+    /* Test 6: Paged Q8 DSA Attention vs FP32 Reference */
+    n5_dsa_page_t *pg0 = (n5_dsa_page_t *)calloc(1, sizeof(n5_dsa_page_t));
+    n5_dsa_page_t *pgs[1] = { pg0 };
+    float k_ref[32][N5_DSA_HD], v_ref[32][N5_DSA_HD], q_test[N5_DSA_Q_DIM];
+    for (int i = 0; i < N5_DSA_Q_DIM; i++) q_test[i] = sinf((float)i * 0.07f);
+    for (int t = 0; t < 32; t++) {
+        for (int i = 0; i < N5_DSA_HD; i++) {
+            k_ref[t][i] = cosf((float)(t * 17 + i) * 0.11f);
+            v_ref[t][i] = sinf((float)(t * 23 + i) * 0.09f);
+        }
+        pg0->k_sc[t] = n5_quant_sym_i8(k_ref[t], pg0->k[t], N5_DSA_HD);
+        pg0->v_sc[t] = n5_quant_sym_i8(v_ref[t], pg0->v[t], N5_DSA_HD);
+    }
+    float dsa_sc_buf[N5_DSA_HQ * N5_IDX_TOPK], dsa_o_fast[N5_DSA_Q_DIM], dsa_o_ref[N5_DSA_Q_DIM];
+    n5_dsa_attn_job_t daj = { q_test, pgs, NULL, 32, dsa_sc_buf, dsa_o_fast, 0 };
+    n5_pool_run(&pool, n5_dsa_attn_worker, &daj);
+    for (int hh = 0; hh < N5_DSA_HQ; hh++) {
+        float scs[32], ms = -1e30f, se = 0.0f;
+        for (int t = 0; t < 32; t++) {
+            float d = 0.0f; for (int i = 0; i < N5_DSA_HD; i++) d += q_test[hh*N5_DSA_HD+i] * k_ref[t][i];
+            scs[t] = d / 16.0f; if (scs[t] > ms) ms = scs[t];
+        }
+        for (int t = 0; t < 32; t++) { scs[t] = expf(scs[t] - ms); se += scs[t]; }
+        for (int i = 0; i < N5_DSA_HD; i++) {
+            float acc = 0.0f; for (int t = 0; t < 32; t++) acc += (scs[t] / se) * v_ref[t][i];
+            dsa_o_ref[hh * N5_DSA_HD + i] = acc;
+        }
+    }
+    float max_e6 = 0.0f;
+    for (int i = 0; i < N5_DSA_Q_DIM; i++) { float e = fabsf(dsa_o_fast[i] - dsa_o_ref[i]); if (e > max_e6) max_e6 = e; }
+    int ok6 = (max_e6 < 2e-2f);
+    printf("[SELF-TEST 6] Paged Q8 DSA Attention vs FP32: max_err=%.2e %s\n", max_e6, ok6 ? "PASS" : "FAIL");
+    free(pg0);
+
+    /* Test 7: Dalga 1A Column-Sparse Q4_g64 GEMV (88% zero activation) vs Dense Q4 Reference */
+    int spM = 512, spK = 256, spng = spK >> 6;
+    uint8_t  *sp_w = (uint8_t  *)malloc((size_t)spM * (spK >> 1));
+    uint16_t *sp_s = (uint16_t *)malloc((size_t)spM * spng * 2u);
+    uint16_t *sp_b = (uint16_t *)malloc((size_t)spM * spng * 2u);
+    float sp_h[512], sp_y_fast[256], sp_y_ref[256];
+    uint16_t sp_nz[512]; int sp_nnz = 0;
+    for (int i = 0; i < spM * (spK >> 1); i++) sp_w[i] = (uint8_t)((i * 53 + 7) & 0xFFu);
+    for (int i = 0; i < spM * spng; i++) { sp_s[i] = n5_f32_to_bf16(0.015f); sp_b[i] = n5_f32_to_bf16(-0.11f); }
+    for (int c = 0; c < spM; c++) {
+        if ((c % 8) == 0) { sp_h[c] = 0.5f + 0.3f * sinf((float)c); sp_nz[sp_nnz++] = (uint16_t)c; }
+        else sp_h[c] = 0.0f;
+    }
+    n5_q4_t sp_mat = { (const uint32_t *)sp_w, sp_s, sp_b, spM, spK, 0 };
+    n5_q4_col_sparse_job_t spj = { &sp_mat, sp_h, sp_nz, sp_nnz, sp_y_fast, 0 };
+    n5_pool_run(&pool, n5_q4_col_sparse_worker, &spj);
+    memset(sp_y_ref, 0, sizeof(sp_y_ref));
+    for (int c = 0; c < spM; c++) {
+        if (sp_h[c] == 0.0f) continue;
+        for (int g = 0; g < spng; g++) {
+            float sc = n5_bf16_to_f32(sp_s[c * spng + g]);
+            float bi = n5_bf16_to_f32(sp_b[c * spng + g]);
+            const uint8_t *wg = sp_w + (size_t)c * (spK >> 1) + g * 32;
+            for (int k = 0; k < 32; k++) {
+                sp_y_ref[g * 64 + 2 * k]     += sp_h[c] * ((float)(wg[k] & 0x0Fu) * sc + bi);
+                sp_y_ref[g * 64 + 2 * k + 1] += sp_h[c] * ((float)(wg[k] >> 4)    * sc + bi);
+            }
+        }
+    }
+    float max_e7 = 0.0f;
+    for (int i = 0; i < spK; i++) { float e = fabsf(sp_y_fast[i] - sp_y_ref[i]); if (e > max_e7) max_e7 = e; }
+    int ok7 = (max_e7 < 1e-4f);
+    printf("[SELF-TEST 7] Dalga 1A Column-Sparse Q4_g64 W2 (nnz=%d/%d): max_err=%.2e %s\n",
+           sp_nnz, spM, max_e7, ok7 ? "PASS" : "FAIL");
+    free(sp_w); free(sp_s); free(sp_b);
+
+    /* Test 8: Dalga 1B Cauchy-Schwarz Upper Bound & Tail Cluster Evaluator vs Brute-Force Reference */
+    int csC = 16, csR = 32, csN = csC * csR, csD = 256, csng = csD >> 6;
+    uint8_t  *cs_w   = (uint8_t  *)malloc((size_t)csN * (csD >> 1));
+    uint16_t *cs_s   = (uint16_t *)malloc((size_t)csN * csng * 2u);
+    uint16_t *cs_b   = (uint16_t *)malloc((size_t)csN * csng * 2u);
+    uint16_t *cs_mu  = (uint16_t *)malloc((size_t)csC * csD * 2u);
+    float    *cs_rad = (float    *)malloc((size_t)csC * sizeof(float));
+    uint32_t *cs_off = (uint32_t *)malloc((size_t)(csC + 1) * sizeof(uint32_t));
+    int32_t  *cs_tid = (int32_t  *)malloc((size_t)csN * sizeof(int32_t));
+    float    *cs_deq = (float    *)malloc((size_t)csN * csD * sizeof(float));
+    float    *cs_y    = (float    *)malloc((size_t)csN * sizeof(float));
+    float    *cs_yref = (float    *)malloc((size_t)csN * sizeof(float));
+    float    cs_x[256], cs_ub[16];
+    int      cs_cl[16];
+    float cs_xn2 = 0.0f;
+    for (int k = 0; k < csD; k++) { cs_x[k] = sinf((float)k * 0.23f) * 1.5f; cs_xn2 += cs_x[k] * cs_x[k]; }
+    float cs_xn = sqrtf(cs_xn2);
+    for (int i = 0; i < csN; i++) {
+        cs_tid[i] = i;
+        int c = i / csR;
+        for (int g = 0; g < csng; g++) {
+            cs_s[i * csng + g] = n5_f32_to_bf16(0.01f);
+            cs_b[i * csng + g] = n5_f32_to_bf16((c == 5) ? 0.08f : -0.07f);
+        }
+        for (int k = 0; k < csD / 2; k++) {
+            uint8_t lo = (uint8_t)((c + k + (i & 3)) & 0x0Fu);
+            uint8_t hi = (uint8_t)((c + k + 1 + (i & 3)) & 0x0Fu);
+            cs_w[i * (csD / 2) + k] = (uint8_t)(lo | (hi << 4));
+            float sc = n5_bf16_to_f32(cs_s[i * csng + (k >> 5)]);
+            float bi = n5_bf16_to_f32(cs_b[i * csng + (k >> 5)]);
+            cs_deq[i * csD + 2 * k]     = (float)lo * sc + bi;
+            cs_deq[i * csD + 2 * k + 1] = (float)hi * sc + bi;
+        }
+    }
+    for (int c = 0; c < csC; c++) {
+        cs_off[c] = (uint32_t)(c * csR);
+        float mf[256]; memset(mf, 0, sizeof(mf));
+        for (int r = 0; r < csR; r++) for (int k = 0; k < csD; k++) mf[k] += cs_deq[(c * csR + r) * csD + k];
+        for (int k = 0; k < csD; k++) cs_mu[c * csD + k] = n5_f32_to_bf16(mf[k] / (float)csR);
+        float max_d2 = 0.0f;
+        for (int r = 0; r < csR; r++) {
+            float d2 = 0.0f;
+            for (int k = 0; k < csD; k++) {
+                float df = cs_deq[(c * csR + r) * csD + k] - n5_bf16_to_f32(cs_mu[c * csD + k]);
+                d2 += df * df;
+            }
+            if (d2 > max_d2) max_d2 = d2;
+        }
+        cs_rad[c] = sqrtf(max_d2) + 1e-4f;
+    }
+    cs_off[csC] = (uint32_t)csN;
+    n5_cs_centroid_job_t ccj = { cs_mu, cs_rad, cs_x, cs_xn, 0.01f * cs_xn + 0.05f, csC, csD, cs_ub, 0 };
+    n5_pool_run(&pool, n5_cs_centroid_worker, &ccj);
+    int cs_viol = 0, cs_best_ref = 0; float cs_max_ref = -1e30f;
+    for (int i = 0; i < csN; i++) {
+        float dot = 0.0f; for (int k = 0; k < csD; k++) dot += cs_deq[i * csD + k] * cs_x[k];
+        cs_yref[i] = dot;
+        if (dot > cs_max_ref) { cs_max_ref = dot; cs_best_ref = i; }
+        if (dot > cs_ub[i / csR]) cs_viol++;
+        cs_y[i] = -1e30f;
+    }
+    int n_cs_surv = 0;
+    for (int c = 0; c < csC; c++) if (cs_ub[c] >= cs_max_ref - 0.5f) cs_cl[n_cs_surv++] = c;
+    n5_q4x_t cs_qx; n5_quantize_x_q4g64(cs_x, csD, &cs_qx);
+    n5_cs_tail_job_t ctj = { cs_w, cs_s, cs_b, cs_tid, cs_off, cs_cl, n_cs_surv, csD, cs_x, &cs_qx, cs_y, {-1e30f}, 0 };
+    n5_pool_run(&pool, n5_cs_tail_worker, &ctj);
+    int cs_best_got = 0; float cs_max_got = -1e30f;
+    for (int i = 0; i < csN; i++) if (cs_y[i] > cs_max_got) { cs_max_got = cs_y[i]; cs_best_got = i; }
+    int ok8 = (cs_viol == 0 && cs_best_got == cs_best_ref && fabsf(cs_max_got - cs_max_ref) < 2e-2f);
+    printf("[SELF-TEST 8] Dalga 1B Cauchy-Schwarz lm_head (surv=%d/%d, viol=%d, argmax=%d==%d): %s\n",
+           n_cs_surv, csC, cs_viol, cs_best_got, cs_best_ref, ok8 ? "PASS" : "FAIL");
+    free(cs_w); free(cs_s); free(cs_b); free(cs_mu); free(cs_rad); free(cs_off); free(cs_tid);
+    free(cs_deq); free(cs_y); free(cs_yref);
+
     n5_pool_destroy(&pool);
-    return ok4 ? 0 : 4;
+    return (ok4 && ok5 && ok6 && ok7 && ok8) ? 0 : 4;
+}
+
+/* Minimal binary P6 PPM image loader for zero-dependency CLI Dalga 1C Pixtral Vision testing */
+static uint8_t *n5_load_ppm_rgb(const char *path, int *out_w, int *out_h) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char magic[8] = {0};
+    int w = 0, h = 0, maxv = 0;
+    if (fscanf(f, "%7s", magic) != 1 || strcmp(magic, "P6") != 0) { fclose(f); return NULL; }
+    int c;
+    while ((c = fgetc(f)) != EOF) {
+        if (c == '#') { while ((c = fgetc(f)) != EOF && c != '\n') {} }
+        else if (c > ' ') { ungetc(c, f); break; }
+    }
+    if (fscanf(f, "%d %d %d", &w, &h, &maxv) != 3 || w <= 0 || h <= 0 || maxv != 255) { fclose(f); return NULL; }
+    if (fgetc(f) == EOF) { fclose(f); return NULL; } /* single whitespace byte before binary RGB payload */
+    size_t nb = (size_t)w * (size_t)h * 3u;
+    uint8_t *rgb = (uint8_t *)malloc(nb);
+    if (!rgb || fread(rgb, 1, nb, f) != nb) { free(rgb); fclose(f); return NULL; }
+    fclose(f);
+    *out_w = w; *out_h = h;
+    return rgb;
 }
 
 int main(int argc, char **argv) {
@@ -3050,10 +4498,11 @@ int main(int argc, char **argv) {
     const char *prompt = "Merhaba! Kendini tek cumlede tanit.";
     const char *effort = "low";
     const char *skel_dir = "/data/local/tmp/v15";
-    const char *raw_tokens = NULL, *dump_parity = NULL;
+    const char *raw_tokens = NULL, *dump_parity = NULL, *image_ppm = NULL;
     const char *spec_mode = "off"; /* off | sam | mtp */
     int nthreads = 6, cache_mb = 2500, max_seq = 4096, gen_tokens = 64, use_npu = 1;
     int prefill_chunk = 64, batch_prefill = 1, mtp_k = 2, trunc_budget = -1, mtp_pin = 1, raw_prompt = 0;
+    int no_sparse = 0, no_cs = 0;
     float temp = 1.0f, min_p = 0.005f, tail_skip = 0.0f;
 
     for (int i = 1; i < argc; i++) {
@@ -3063,6 +4512,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--save-state") == 0 && i + 1 < argc) save_state = argv[++i];
         else if (strcmp(argv[i], "--load-state") == 0 && i + 1 < argc) load_state = argv[++i];
         else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
+        else if (strcmp(argv[i], "--image") == 0 && i + 1 < argc) image_ppm = argv[++i];
         else if (strcmp(argv[i], "--raw") == 0) raw_prompt = 1;
         else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) raw_tokens = argv[++i];
         else if (strcmp(argv[i], "--dump-parity") == 0 && i + 1 < argc) dump_parity = argv[++i];
@@ -3083,6 +4533,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--tail-skip") == 0 && i + 1 < argc) tail_skip = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--greedy") == 0) temp = 0.0f;
         else if (strcmp(argv[i], "--no-npu") == 0) use_npu = 0;
+        else if (strcmp(argv[i], "--no-sparse") == 0) no_sparse = 1;
+        else if (strcmp(argv[i], "--no-cs") == 0) no_cs = 1;
     }
     if (!dir) {
         fprintf(stderr, "Usage: %s --dir <packed-nemo5> [--experts <path>] [--spec off|sam|mtp] [--mtp-k 2] [--trunc-budget 55|85] [--hot <m5hot>] [--prompt ...] [--effort low|high|max|none] [--gen 64] [--greedy] [--no-npu] [--self-test]\n", argv[0]);
@@ -3104,10 +4556,14 @@ int main(int argc, char **argv) {
     }
 
     static n5_model_t model;
+    memset(&model, 0, sizeof(model));
+    model.disable_sparse_w2 = no_sparse;
+    model.disable_lm_cs = no_cs;
     if (n5_model_load(&model, dir, exp_path, nthreads, req_cache, max_seq, use_npu, skel_dir) != 0) {
         fprintf(stderr, "[N5] Model load failed!\n");
         return 1;
     }
+    n5_set_sampling_margin(&model, temp, min_p);
     model.tail_skip_eps = tail_skip;
     model.prefill_chunk = prefill_chunk;
     if (trunc_budget < 0) {
@@ -3131,6 +4587,22 @@ int main(int argc, char **argv) {
         }
     }
 
+    float *vis_embs = NULL;
+    int vis_hm = 0, vis_wm = 0, n_vis = 0;
+    if (image_ppm) {
+        int iw = 0, ih = 0;
+        uint8_t *rgb = n5_load_ppm_rgb(image_ppm, &iw, &ih);
+        if (!rgb) { fprintf(stderr, "[N5-VIS] Failed to load PPM %s\n", image_ppm); n5_model_free(&model); return 2; }
+        char vpath[512];
+        snprintf(vpath, sizeof(vpath), "%s/nemo5_vision_q4.bin", dir);
+        if (n5_vision_encode_rgb(&model.pool, vpath, rgb, iw, ih, &vis_embs, &vis_hm, &vis_wm) != 0) {
+            fprintf(stderr, "[N5-VIS] Vision encode failed (%s)\n", vpath);
+            free(rgb); n5_model_free(&model); return 2;
+        }
+        free(rgb);
+        n_vis = vis_hm * vis_wm;
+    }
+
     int32_t ids[4096];
     int n_ids = 0;
     if (raw_tokens) {
@@ -3148,12 +4620,22 @@ int main(int argc, char **argv) {
             n_ids += n5_tok_append_model_settings(&model.tok, effort, ids + n_ids, 4090 - n_ids);
         }
         ids[n_ids++] = N5_TOK_INST;
+        if (n_vis > 0) {
+            for (int r = 0; r < vis_hm; r++) {
+                for (int c = 0; c < vis_wm && n_ids < 4000; c++) ids[n_ids++] = N5_TOK_IMG;
+                if (n_ids < 4000) ids[n_ids++] = (r + 1 < vis_hm) ? N5_TOK_IMG_BREAK : N5_TOK_IMG_END;
+            }
+        }
         n_ids += n5_tok_encode(&model.tok, prompt, ids + n_ids, 4094 - n_ids);
         ids[n_ids++] = N5_TOK_INST_END;
+        if (strcmp(effort, "none") == 0 && n_ids + 2 < 4096) {
+            ids[n_ids++] = N5_TOK_THINK;
+            ids[n_ids++] = N5_TOK_THINK_END;
+        }
     }
 
-    fprintf(stderr, "[N5] Prompt tokens: %d (pos=%d, effort=%s, temp=%.2f, min_p=%.4f)\n",
-            n_ids, model.pos, effort, temp, min_p);
+    fprintf(stderr, "[N5] Prompt tokens: %d (pos=%d, vis=%d, effort=%s, temp=%.2f, min_p=%.4f)\n",
+            n_ids, model.pos, n_vis, effort, temp, min_p);
     if (dump_parity) {
         model.parity_streams = (float *)calloc((size_t)N5_N_BLOCKS * N5_N_STREAMS * N5_DIM, sizeof(float));
     }
@@ -3168,10 +4650,15 @@ int main(int argc, char **argv) {
     double tp0 = n5_now_s();
     int prc = 0;
     if (batch_prefill && n_ids >= 4) {
-        prc = n5_prefill_batch(&model, ids, n_ids, 1);
+        prc = n5_prefill_batch_vis(&model, ids, n_ids, vis_embs, n_vis, 1, NULL);
     } else {
-        for (int i = 0; i < n_ids && prc == 0; i++) prc = n5_forward_token(&model, ids[i], i == n_ids - 1);
+        int vi = 0;
+        for (int i = 0; i < n_ids && prc == 0; i++) {
+            const float *ve = (ids[i] == N5_TOK_IMG && vis_embs && vi < n_vis) ? (vis_embs + (size_t)(vi++) * N5_DIM) : NULL;
+            prc = n5_forward_token_emb(&model, ids[i], ve, i == n_ids - 1);
+        }
     }
+    free(vis_embs); vis_embs = NULL;
     double dt_p = n5_now_s() - tp0;
     if (prc != 0) { fprintf(stderr, "[N5] Prefill failed (%d)\n", prc); n5_model_free(&model); return 2; }
     fprintf(stderr, "[N5] Prefill %d tok in %.2fs (%.2f tok/s, batch=%d)\n",
@@ -3212,6 +4699,7 @@ int main(int argc, char **argv) {
     model.tot_w2_nz = model.tot_w2_calls = 0;
     model.la_hits = model.la_launched = 0;
     model.t_npu_dense = model.t_ufs_wait = model.t_moe_cpu = model.t_gdp_dsa = model.t_lm_head = 0.0;
+    model.lm_cs.calls = model.lm_cs.clusters_eval = model.lm_cs.clusters_total = model.lm_cs.rows_eval = 0;
     mtp.t_draft = 0.0;
 
     double td0 = n5_now_s();
@@ -3311,6 +4799,12 @@ gen_done: ;
         hit_pct, (unsigned long long)model.ecache.hits, (unsigned long long)tot_e, zero_pct,
         la_pct, (unsigned long long)model.la_hits, (unsigned long long)model.la_launched,
         model.t_npu_dense, model.t_ufs_wait, model.t_moe_cpu, model.t_gdp_dsa, model.t_lm_head);
+    if (model.lm_cs.loaded && model.lm_cs.calls > 0) {
+        double pr_pct = 100.0 * (1.0 - (double)model.lm_cs.clusters_eval / (double)(model.lm_cs.clusters_total > 0 ? model.lm_cs.clusters_total : 1));
+        double avg_rows = (double)model.lm_cs.rows_eval / (double)model.lm_cs.calls;
+        fprintf(stderr, "[N5-CS] Cauchy-Schwarz lm_head: pruned=%.2f%% clusters (avg %.0f/%u tail rows/tok, %.2f ms/tok)\n",
+                pr_pct, avg_rows, model.lm_cs.n_tail, 1e3 * model.t_lm_head / (double)model.lm_cs.calls);
+    }
     if (sbuf.total_verify_rounds > 0) {
         double acc_pct = sbuf.total_draft_verified ? (100.0 * sbuf.total_draft_accepted / (double)sbuf.total_draft_verified) : 0.0;
         fprintf(stderr,

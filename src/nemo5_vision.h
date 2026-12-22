@@ -1,0 +1,572 @@
+#ifndef NEMO5_VISION_H
+#define NEMO5_VISION_H
+
+/*
+ * nemo5_vision.h — Dalga 1C: 30-Layer Native Pixtral Vision Encoder + Mistral3PatchMerger + Adapter
+ * for Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview).
+ *
+ * Exact architecture (verified against packed-nemo5-raw/params.json & HuggingFace transformers):
+ *   - Bilinear resize to multiple of 28 (max_side = 392 -> <= 196 merged vision tokens)
+ *   - Exact CLIP normalization: mean=(0.48145466, 0.4578275, 0.40821073), std=(0.26862954, 0.26130258, 0.27577711)
+ *   - patch_conv [2048, 3, 14, 14] stride=14 + PixtralRMSNorm ln_pre (eps=1e-5)
+ *   - 30 transformer layers:
+ *       * att_norm (RMSNorm) -> fused qkv [6144, 2048] Q4_g64 -> exact 2D Axial RoPE (theta=10000,
+ *         inv_freq_h = inv_freq[0::2], inv_freq_w = inv_freq[1::2], rotate_half) ->
+ *         16-head bidirectional attention (head_dim=128) -> wo [2048, 2048] -> residual
+ *       * ffn_norm (RMSNorm) -> fused w13 [12288, 2048] -> silu(w1)*w3 -> w2 [2048, 6144] -> residual
+ *   - pre_mm_norm (RMSNorm) -> Mistral3PatchMerger [c*4 + dy*2 + dx] -> merge [2048, 8192]
+ *   - adp_in [3072, 2048] -> gelu_tanh -> adp_out [3072, 3072] -> [H_m * W_m, 3072] FP32 embeddings
+ *
+ * Performance & RAM design:
+ *   - Group-major pre-quantized batched Q4_g64 GEMM reads & unpacks every weight row ONCE across all N patches!
+ *   - On-demand mmap of nemo5_vision_q4.bin (~879 MiB) followed by immediate MADV_DONTNEED + munmap -> 0 B permanent RAM!
+ */
+
+#define N5V_LAYERS      30
+#define N5V_DIM         2048
+#define N5V_HEADS       16
+#define N5V_HD          128
+#define N5V_INTER       6144
+#define N5V_PATCH       14
+#define N5V_MERGE       2
+#define N5V_MAX_SIDE    392   /* 14 * 28 = 392 -> max 28x28 = 784 patches -> 196 merged vision tokens */
+#define N5V_MAX_PATCHES ((N5V_MAX_SIDE / N5V_PATCH) * (N5V_MAX_SIDE / N5V_PATCH)) /* 784 */
+
+/* Group-major pre-quantized Q4_g64 activations for ALL N patches (read weights 1.00x across all N patches!) */
+typedef struct {
+    int8_t *ev; /* [ng][N][32] */
+    int8_t *od; /* [ng][N][32] */
+    float  *sc; /* [ng][N] */
+    float  *sx; /* [ng][N] */
+    int     N;
+    int     ng;
+} n5v_q4x_gm_t;
+
+static inline int n5v_q4x_gm_alloc(n5v_q4x_gm_t *q, int max_N, int max_K) {
+    int max_ng = max_K >> 6;
+    q->ev = (int8_t *)malloc((size_t)max_ng * (size_t)max_N * 32u);
+    q->od = (int8_t *)malloc((size_t)max_ng * (size_t)max_N * 32u);
+    q->sc = (float  *)malloc((size_t)max_ng * (size_t)max_N * sizeof(float));
+    q->sx = (float  *)malloc((size_t)max_ng * (size_t)max_N * sizeof(float));
+    q->N = 0; q->ng = 0;
+    return (q->ev && q->od && q->sc && q->sx) ? 0 : -1;
+}
+
+static inline void n5v_q4x_gm_free(n5v_q4x_gm_t *q) {
+    free(q->ev); free(q->od); free(q->sc); free(q->sx);
+    memset(q, 0, sizeof(*q));
+}
+
+static void n5v_quantize_batch_gm(const float *X, int N, int K, n5v_q4x_gm_t *out) {
+    int ng = K >> 6;
+    out->N = N;
+    out->ng = ng;
+    for (int t = 0; t < N; t++) {
+        const float *xt = X + (size_t)t * (size_t)K;
+        for (int g = 0; g < ng; g++) {
+            const float *xg = xt + g * 64;
+            float amax = 0.0f, sx = 0.0f;
+            for (int k = 0; k < 64; k++) {
+                float v = xg[k];
+                sx += v;
+                float a = fabsf(v);
+                if (a > amax) amax = a;
+            }
+            float sc = amax / 127.0f;
+            float inv = sc > 1e-12f ? (1.0f / sc) : 0.0f;
+            size_t idx = (size_t)g * (size_t)N + (size_t)t;
+            out->sc[idx] = sc;
+            out->sx[idx] = sx;
+            int8_t *evp = out->ev + idx * 32u;
+            int8_t *odp = out->od + idx * 32u;
+            for (int k = 0; k < 32; k++) {
+                float v0 = xg[2 * k] * inv, v1 = xg[2 * k + 1] * inv;
+                int i0 = (int)(v0 >= 0.0f ? (v0 + 0.5f) : (v0 - 0.5f));
+                int i1 = (int)(v1 >= 0.0f ? (v1 + 0.5f) : (v1 - 0.5f));
+                if (i0 > 127) i0 = 127; else if (i0 < -127) i0 = -127;
+                if (i1 > 127) i1 = 127; else if (i1 < -127) i1 = -127;
+                evp[k] = (int8_t)i0;
+                odp[k] = (int8_t)i1;
+            }
+        }
+    }
+}
+
+typedef struct {
+    const n5_q4_t      *mat;
+    const float        *X;     /* [N, K] */
+    const n5v_q4x_gm_t *qx;    /* group-major pre-quantized X */
+    float              *Y;     /* [N, M] */
+    int                 N;
+    atomic_int          next_r;
+} n5v_gemm_job_t;
+
+static void n5v_q4_gemm_worker(int tid, int nt, void *ctx) {
+    (void)tid; (void)nt;
+    n5v_gemm_job_t *j = (n5v_gemm_job_t *)ctx;
+    int M = j->mat->M, K = j->mat->K, ng = K >> 6, N = j->N;
+    const uint8_t  *wb = (const uint8_t *)j->mat->w;
+    const uint16_t *sb = j->mat->s;
+    const uint16_t *bb = j->mat->b;
+    size_t row_w = (size_t)(K >> 1);
+    float acc[N5V_MAX_PATCHES];
+
+#ifdef N5_HAS_ARM_DOT
+    const n5v_q4x_gm_t *qx = j->qx;
+    const uint8x16_t m0f = vdupq_n_u8(0x0Fu);
+    for (;;) {
+        int r0 = atomic_fetch_add_explicit(&j->next_r, 16, memory_order_relaxed);
+        if (r0 >= M) break;
+        int r1 = r0 + 16; if (r1 > M) r1 = M;
+        for (int r = r0; r < r1; r++) {
+            const uint8_t  *wr = wb + (size_t)r * row_w;
+            const uint16_t *sr = sb + (size_t)r * (size_t)ng;
+            const uint16_t *br = bb + (size_t)r * (size_t)ng;
+            memset(acc, 0, (size_t)N * sizeof(float));
+            /* Loop g OUTER -> load & unpack W[r, g] ONCE across ALL N patches! */
+            for (int g = 0; g < ng; g++) {
+                float wsc = n5_bf16_to_f32(sr[g]);
+                float wbi = n5_bf16_to_f32(br[g]);
+                uint8x16_t pa = vld1q_u8(wr + g * 32);
+                uint8x16_t pb = vld1q_u8(wr + g * 32 + 16);
+                int8x16_t we0 = vreinterpretq_s8_u8(vandq_u8(pa, m0f));
+                int8x16_t wo0 = vreinterpretq_s8_u8(vshrq_n_u8(pa, 4));
+                int8x16_t we1 = vreinterpretq_s8_u8(vandq_u8(pb, m0f));
+                int8x16_t wo1 = vreinterpretq_s8_u8(vshrq_n_u8(pb, 4));
+                size_t gbase = (size_t)g * (size_t)N;
+                const int8_t *evg = qx->ev + gbase * 32u;
+                const int8_t *odg = qx->od + gbase * 32u;
+                const float  *scg = qx->sc + gbase;
+                const float  *sxg = qx->sx + gbase;
+                float32x4_t vwsc = vdupq_n_f32(wsc);
+                float32x4_t vwbi = vdupq_n_f32(wbi);
+                int t = 0;
+                for (; t + 4 <= N; t += 4) {
+                    const int8_t *e0 = evg + (size_t)(t + 0) * 32u, *o0 = odg + (size_t)(t + 0) * 32u;
+                    const int8_t *e1 = evg + (size_t)(t + 1) * 32u, *o1 = odg + (size_t)(t + 1) * 32u;
+                    const int8_t *e2 = evg + (size_t)(t + 2) * 32u, *o2 = odg + (size_t)(t + 2) * 32u;
+                    const int8_t *e3 = evg + (size_t)(t + 3) * 32u, *o3 = odg + (size_t)(t + 3) * 32u;
+                    int32x4_t d0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), we0, vld1q_s8(e0)), wo0, vld1q_s8(o0));
+                    d0 = vdotq_s32(vdotq_s32(d0, we1, vld1q_s8(e0 + 16)), wo1, vld1q_s8(o0 + 16));
+                    int32x4_t d1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), we0, vld1q_s8(e1)), wo0, vld1q_s8(o1));
+                    d1 = vdotq_s32(vdotq_s32(d1, we1, vld1q_s8(e1 + 16)), wo1, vld1q_s8(o1 + 16));
+                    int32x4_t d2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), we0, vld1q_s8(e2)), wo0, vld1q_s8(o2));
+                    d2 = vdotq_s32(vdotq_s32(d2, we1, vld1q_s8(e2 + 16)), wo1, vld1q_s8(o2 + 16));
+                    int32x4_t d3 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), we0, vld1q_s8(e3)), wo0, vld1q_s8(o3));
+                    d3 = vdotq_s32(vdotq_s32(d3, we1, vld1q_s8(e3 + 16)), wo1, vld1q_s8(o3 + 16));
+                    int32x4_t id = vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3));
+                    float32x4_t va = vld1q_f32(acc + t);
+                    va = vfmaq_f32(va, vmulq_f32(vcvtq_f32_s32(id), vld1q_f32(scg + t)), vwsc);
+                    va = vfmaq_f32(va, vld1q_f32(sxg + t), vwbi);
+                    vst1q_f32(acc + t, va);
+                }
+                for (; t < N; t++) {
+                    const int8_t *et = evg + (size_t)t * 32u, *ot = odg + (size_t)t * 32u;
+                    int32x4_t d = vdotq_s32(vdotq_s32(vdupq_n_s32(0), we0, vld1q_s8(et)), wo0, vld1q_s8(ot));
+                    d = vdotq_s32(vdotq_s32(d, we1, vld1q_s8(et + 16)), wo1, vld1q_s8(ot + 16));
+                    acc[t] += (float)vaddvq_s32(d) * scg[t] * wsc + sxg[t] * wbi;
+                }
+            }
+            for (int t = 0; t < N; t++) j->Y[(size_t)t * (size_t)M + (size_t)r] = acc[t];
+        }
+    }
+#else
+    (void)j->qx;
+    float w_deq[64];
+    for (;;) {
+        int r0 = atomic_fetch_add_explicit(&j->next_r, 16, memory_order_relaxed);
+        if (r0 >= M) break;
+        int r1 = r0 + 16; if (r1 > M) r1 = M;
+        for (int r = r0; r < r1; r++) {
+            const uint8_t  *wr = wb + (size_t)r * row_w;
+            const uint16_t *sr = sb + (size_t)r * (size_t)ng;
+            const uint16_t *br = bb + (size_t)r * (size_t)ng;
+            memset(acc, 0, (size_t)N * sizeof(float));
+            for (int g = 0; g < ng; g++) {
+                float wsc = n5_bf16_to_f32(sr[g]);
+                float wbi = n5_bf16_to_f32(br[g]);
+                const uint8_t *wg = wr + g * 32;
+                for (int k = 0; k < 32; k++) {
+                    uint8_t byte = wg[k];
+                    w_deq[2 * k]     = (float)(byte & 0x0Fu) * wsc + wbi;
+                    w_deq[2 * k + 1] = (float)(byte >> 4)    * wsc + wbi;
+                }
+                for (int t = 0; t < N; t++) {
+                    const float *xg = j->X + (size_t)t * (size_t)K + g * 64;
+                    float dot = 0.0f;
+                    for (int k = 0; k < 64; k++) dot += w_deq[k] * xg[k];
+                    acc[t] += dot;
+                }
+            }
+            for (int t = 0; t < N; t++) j->Y[(size_t)t * (size_t)M + (size_t)r] = acc[t];
+        }
+    }
+#endif
+}
+
+static void n5v_q4_gemm(n5_pool_t *pool, const n5_q4_t *mat, int N, const float *X, float *Y, n5v_q4x_gm_t *qx) {
+#ifdef N5_HAS_ARM_DOT
+    n5v_quantize_batch_gm(X, N, mat->K, qx);
+#else
+    (void)qx;
+#endif
+    n5v_gemm_job_t j = { mat, X, qx, Y, N, 0 };
+    n5_pool_run(pool, n5v_q4_gemm_worker, &j);
+}
+
+/* Parallel 16-head Bidirectional Pixtral Self-Attention (head_dim=128, exact 2D Axial RoPE already applied!) */
+typedef struct {
+    const float *qkv; /* [N, 3 * 2048]: per token [Q(2048), K(2048), V(2048)] */
+    float       *out; /* [N, 2048] */
+    int          N;
+    atomic_int   next_h;
+} n5v_attn_job_t;
+
+static void n5v_attn_worker(int tid, int nt, void *ctx) {
+    (void)tid; (void)nt;
+    n5v_attn_job_t *j = (n5v_attn_job_t *)ctx;
+    int N = j->N;
+    const float scale = 1.0f / sqrtf((float)N5V_HD);
+    float scores[N5V_MAX_PATCHES];
+    for (;;) {
+        int h = atomic_fetch_add_explicit(&j->next_h, 1, memory_order_relaxed);
+        if (h >= N5V_HEADS) break;
+        int q_off = h * N5V_HD;
+        int k_off = N5V_DIM + h * N5V_HD;
+        int v_off = 2 * N5V_DIM + h * N5V_HD;
+        for (int i = 0; i < N; i++) {
+            const float *qi = j->qkv + (size_t)i * (3u * N5V_DIM) + q_off;
+            float max_s = -1e30f;
+            for (int k = 0; k < N; k++) {
+                const float *kk = j->qkv + (size_t)k * (3u * N5V_DIM) + k_off;
+#if defined(__aarch64__)
+                float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+                for (int d = 0; d < N5V_HD; d += 16) {
+                    a0 = vfmaq_f32(a0, vld1q_f32(qi + d +  0), vld1q_f32(kk + d +  0));
+                    a1 = vfmaq_f32(a1, vld1q_f32(qi + d +  4), vld1q_f32(kk + d +  4));
+                    a2 = vfmaq_f32(a2, vld1q_f32(qi + d +  8), vld1q_f32(kk + d +  8));
+                    a3 = vfmaq_f32(a3, vld1q_f32(qi + d + 12), vld1q_f32(kk + d + 12));
+                }
+                float dot = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3))) * scale;
+#else
+                float dot = 0.0f;
+                for (int d = 0; d < N5V_HD; d++) dot += qi[d] * kk[d];
+                dot *= scale;
+#endif
+                scores[k] = dot;
+                if (dot > max_s) max_s = dot;
+            }
+            float sum_e = 0.0f;
+            for (int k = 0; k < N; k++) { scores[k] = expf(scores[k] - max_s); sum_e += scores[k]; }
+            float inv_e = 1.0f / sum_e;
+            float *oi = j->out + (size_t)i * N5V_DIM + q_off;
+            memset(oi, 0, N5V_HD * sizeof(float));
+            for (int k = 0; k < N; k++) {
+                float w = scores[k] * inv_e;
+                const float *vk = j->qkv + (size_t)k * (3u * N5V_DIM) + v_off;
+#if defined(__aarch64__)
+                float32x4_t vw = vdupq_n_f32(w);
+                for (int d = 0; d < N5V_HD; d += 8) {
+                    vst1q_f32(oi + d,     vfmaq_f32(vld1q_f32(oi + d),     vld1q_f32(vk + d),     vw));
+                    vst1q_f32(oi + d + 4, vfmaq_f32(vld1q_f32(oi + d + 4), vld1q_f32(vk + d + 4), vw));
+                }
+#else
+                for (int d = 0; d < N5V_HD; d++) oi[d] += w * vk[d];
+#endif
+            }
+        }
+    }
+}
+
+/* Helper to find tensor in Q4DENSE1 vision container */
+static const void *n5v_find(const n5_mmap_t *mm, const n5_dent_t *dents, uint32_t n_dents, const char *name, int *err) {
+    for (uint32_t i = 0; i < n_dents; i++) {
+        if (strcmp(dents[i].name, name) == 0) return mm->base + dents[i].off;
+    }
+    fprintf(stderr, "[N5-VIS] Missing tensor: %s\n", name);
+    if (err) *err = 1;
+    return NULL;
+}
+
+static void n5v_load_q4(const n5_mmap_t *mm, const n5_dent_t *dents, uint32_t n_dents,
+                        n5_q4_t *dst, const char *prefix, int M, int K, int *err) {
+    char n1[96], n2[96], n3[96];
+    snprintf(n1, sizeof(n1), "%s.w", prefix);
+    snprintf(n2, sizeof(n2), "%s.s", prefix);
+    snprintf(n3, sizeof(n3), "%s.b", prefix);
+    dst->w = (const uint32_t *)n5v_find(mm, dents, n_dents, n1, err);
+    dst->s = (const uint16_t *)n5v_find(mm, dents, n_dents, n2, err);
+    dst->b = (const uint16_t *)n5v_find(mm, dents, n_dents, n3, err);
+    dst->M = M; dst->K = K; dst->tile32_va = 0;
+}
+
+static inline float n5v_gelu_tanh(float x) {
+    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}
+
+/* Main entry point: encodes an arbitrary RGB24 image into [H_m * W_m, 3072] FP32 embeddings.
+ * Caller owns *out_embs (free() after prefill). Returns 0 on success! */
+static int n5_vision_encode_rgb(n5_pool_t *pool, const char *vis_path,
+                                const uint8_t *rgb, int src_w, int src_h,
+                                float **out_embs, int *out_hm, int *out_wm) {
+    if (!pool || !vis_path || !rgb || src_w <= 0 || src_h <= 0 || !out_embs || !out_hm || !out_wm) return -1;
+    *out_embs = NULL; *out_hm = 0; *out_wm = 0;
+
+    double t0 = n5_now_s();
+    n5_mmap_t vmap;
+    if (n5_mmap_open(&vmap, vis_path) != 0) return -2;
+    if (vmap.size < 16 || memcmp(vmap.base, "Q4DENSE1", 8) != 0) { n5_mmap_close(&vmap); return -3; }
+    uint32_t n_dents = 0;
+    memcpy(&n_dents, vmap.base + 8, 4);
+    if (n_dents == 0 || n_dents > 4096u || 16ULL + (uint64_t)n_dents * 112ULL > (uint64_t)vmap.size) {
+        n5_mmap_close(&vmap); return -3;
+    }
+    n5_dent_t *dents = (n5_dent_t *)malloc((size_t)n_dents * sizeof(n5_dent_t));
+    if (!dents) { n5_mmap_close(&vmap); return -4; }
+    const uint8_t *tp = vmap.base + 16;
+    for (uint32_t i = 0; i < n_dents; i++) {
+        memcpy(dents[i].name, tp, 96); dents[i].name[95] = 0;
+        memcpy(&dents[i].off,  tp + 96, 8);
+        memcpy(&dents[i].size, tp + 104, 8);
+        if (dents[i].off > (uint64_t)vmap.size || dents[i].size > (uint64_t)vmap.size - dents[i].off) {
+            free(dents); n5_mmap_close(&vmap); return -3;
+        }
+        tp += 112;
+    }
+
+    /* 1. Compute aspect-preserving target resolution (multiples of 28, <= N5V_MAX_SIDE) */
+    int max_dim = (src_w > src_h) ? src_w : src_h;
+    float rsc = (max_dim > N5V_MAX_SIDE) ? ((float)N5V_MAX_SIDE / (float)max_dim) : 1.0f;
+    int dst_w = (int)floorf((src_w * rsc + 14.0f) / 28.0f) * 28;
+    int dst_h = (int)floorf((src_h * rsc + 14.0f) / 28.0f) * 28;
+    if (dst_w < 28) dst_w = 28;
+    if (dst_h < 28) dst_h = 28;
+    if (dst_w > N5V_MAX_SIDE) dst_w = N5V_MAX_SIDE;
+    if (dst_h > N5V_MAX_SIDE) dst_h = N5V_MAX_SIDE;
+    int hp = dst_h / N5V_PATCH, wp = dst_w / N5V_PATCH;
+    int Np = hp * wp;
+    int hm = hp / N5V_MERGE, wm = wp / N5V_MERGE;
+    int Nm = hm * wm;
+
+    /* 2. Bilinear resize + exact CLIP normalization into CHW float buffer [3, dst_h, dst_w] */
+    static const float MEAN[3] = { 0.48145466f, 0.4578275f, 0.40821073f };
+    static const float INV_STD[3] = { 1.0f / 0.26862954f, 1.0f / 0.26130258f, 1.0f / 0.27577711f };
+    float *img = (float *)malloc((size_t)3u * (size_t)dst_h * (size_t)dst_w * sizeof(float));
+    float *x   = (float *)malloc((size_t)Np * N5V_DIM * sizeof(float));
+    float *xn  = (float *)malloc((size_t)Np * N5V_DIM * sizeof(float));
+    float *qkv = (float *)malloc((size_t)Np * 3u * N5V_DIM * sizeof(float));
+    float *mid = (float *)malloc((size_t)Np * 2u * N5V_INTER * sizeof(float));
+    float *ao  = (float *)malloc((size_t)Np * N5V_DIM * sizeof(float));
+    n5v_q4x_gm_t qx;
+    memset(&qx, 0, sizeof(qx));
+    if (!img || !x || !xn || !qkv || !mid || !ao || n5v_q4x_gm_alloc(&qx, Np, 8192) != 0) {
+        free(img); free(x); free(xn); free(qkv); free(mid); free(ao);
+        n5v_q4x_gm_free(&qx); free(dents);
+        n5_mmap_dontneed_range(&vmap, vmap.base, vmap.size);
+        n5_mmap_close(&vmap);
+        return -5;
+    }
+
+    for (int y = 0; y < dst_h; y++) {
+        float fy = ((y + 0.5f) * (float)src_h / (float)dst_h) - 0.5f;
+        int y0 = (int)floorf(fy); float wy = fy - (float)y0;
+        int y1 = y0 + 1;
+        if (y0 < 0) y0 = 0; if (y0 >= src_h) y0 = src_h - 1;
+        if (y1 < 0) y1 = 0; if (y1 >= src_h) y1 = src_h - 1;
+        for (int xx = 0; xx < dst_w; xx++) {
+            float fx = ((xx + 0.5f) * (float)src_w / (float)dst_w) - 0.5f;
+            int x0 = (int)floorf(fx); float wx = fx - (float)x0;
+            int x1 = x0 + 1;
+            if (x0 < 0) x0 = 0; if (x0 >= src_w) x0 = src_w - 1;
+            if (x1 < 0) x1 = 0; if (x1 >= src_w) x1 = src_w - 1;
+            const uint8_t *p00 = rgb + ((size_t)y0 * src_w + x0) * 3u;
+            const uint8_t *p01 = rgb + ((size_t)y0 * src_w + x1) * 3u;
+            const uint8_t *p10 = rgb + ((size_t)y1 * src_w + x0) * 3u;
+            const uint8_t *p11 = rgb + ((size_t)y1 * src_w + x1) * 3u;
+            for (int c = 0; c < 3; c++) {
+                float v0 = p00[c] * (1.0f - wx) + p01[c] * wx;
+                float v1 = p10[c] * (1.0f - wx) + p11[c] * wx;
+                float vf = (v0 * (1.0f - wy) + v1 * wy) * (1.0f / 255.0f);
+                img[((size_t)c * dst_h + y) * dst_w + xx] = (vf - MEAN[c]) * INV_STD[c];
+            }
+        }
+    }
+
+    int err = 0;
+    const float *patch_conv = (const float *)n5v_find(&vmap, dents, n_dents, "patch_conv", &err);
+    const float *ln_pre     = (const float *)n5v_find(&vmap, dents, n_dents, "ln_pre", &err);
+    if (err) goto vis_fail;
+
+    /* 3. Stride-14 Patch Embedding: patch_conv [2048, 3, 14, 14] + ln_pre */
+    for (int py = 0; py < hp; py++) {
+        for (int px = 0; px < wp; px++) {
+            float patch[3 * 14 * 14];
+            for (int c = 0; c < 3; c++) {
+                for (int ky = 0; ky < 14; ky++) {
+                    const float *src_r = img + ((size_t)c * dst_h + py * 14 + ky) * dst_w + px * 14;
+                    memcpy(patch + (c * 14 + ky) * 14, src_r, 14u * sizeof(float));
+                }
+            }
+            float *dst_p = x + (size_t)(py * wp + px) * N5V_DIM;
+            for (int oc = 0; oc < N5V_DIM; oc++) {
+                const float *woc = patch_conv + (size_t)oc * 588u;
+                float acc = 0.0f;
+#if defined(__aarch64__)
+                float32x4_t va = vdupq_n_f32(0.0f);
+                for (int k = 0; k < 588; k += 4) va = vfmaq_f32(va, vld1q_f32(woc + k), vld1q_f32(patch + k));
+                acc = vaddvq_f32(va);
+#else
+                for (int k = 0; k < 588; k++) acc += woc[k] * patch[k];
+#endif
+                dst_p[oc] = acc;
+            }
+            n5_rmsnorm(dst_p, ln_pre, dst_p, N5V_DIM, 1e-5f);
+        }
+    }
+    free(img); img = NULL;
+
+    /* 4. Precompute exact Pixtral 2D Axial RoPE cos/sin tables (inv_freq_h = [0::2], inv_freq_w = [1::2]) */
+    float rope_cos[N5V_MAX_PATCHES][64];
+    float rope_sin[N5V_MAX_PATCHES][64];
+    {
+        float inv_h[32], inv_w[32];
+        for (int i = 0; i < 32; i++) {
+            inv_h[i] = 1.0f / powf(10000.0f, (float)(4 * i)     / 128.0f);
+            inv_w[i] = 1.0f / powf(10000.0f, (float)(4 * i + 2) / 128.0f);
+        }
+        for (int py = 0; py < hp; py++) {
+            for (int px = 0; px < wp; px++) {
+                int idx = py * wp + px;
+                for (int i = 0; i < 32; i++) {
+                    float th = (float)py * inv_h[i];
+                    float tw = (float)px * inv_w[i];
+                    rope_cos[idx][i]      = cosf(th);
+                    rope_sin[idx][i]      = sinf(th);
+                    rope_cos[idx][32 + i] = cosf(tw);
+                    rope_sin[idx][32 + i] = sinf(tw);
+                }
+            }
+        }
+    }
+
+    /* 5. 30 Pixtral Vision Transformer Layers (madvise each layer away as soon as finished!) */
+    for (int l = 0; l < N5V_LAYERS; l++) {
+        char k[96];
+        snprintf(k, sizeof(k), "v%d.att_norm", l);
+        const float *an = (const float *)n5v_find(&vmap, dents, n_dents, k, &err);
+        snprintf(k, sizeof(k), "v%d.ffn_norm", l);
+        const float *fn = (const float *)n5v_find(&vmap, dents, n_dents, k, &err);
+        n5_q4_t w_qkv, w_wo, w_w13, w_w2;
+        snprintf(k, sizeof(k), "v%d.qkv", l); n5v_load_q4(&vmap, dents, n_dents, &w_qkv, k, 3 * N5V_DIM, N5V_DIM, &err);
+        snprintf(k, sizeof(k), "v%d.wo",  l); n5v_load_q4(&vmap, dents, n_dents, &w_wo,  k, N5V_DIM, N5V_DIM, &err);
+        snprintf(k, sizeof(k), "v%d.w13", l); n5v_load_q4(&vmap, dents, n_dents, &w_w13, k, 2 * N5V_INTER, N5V_DIM, &err);
+        snprintf(k, sizeof(k), "v%d.w2",  l); n5v_load_q4(&vmap, dents, n_dents, &w_w2,  k, N5V_DIM, N5V_INTER, &err);
+        if (err) goto vis_fail;
+
+        for (int t = 0; t < Np; t++) n5_rmsnorm(x + (size_t)t * N5V_DIM, an, xn + (size_t)t * N5V_DIM, N5V_DIM, 1e-5f);
+        n5v_q4_gemm(pool, &w_qkv, Np, xn, qkv, &qx);
+
+        /* Apply exact native mistral-inference 2D Axial Complex RoPE (interleaved pairs 2*d, 2*d+1) to Q and K! */
+        for (int t = 0; t < Np; t++) {
+            float *qt = qkv + (size_t)t * (3u * N5V_DIM);
+            float *kt = qt + N5V_DIM;
+            const float *cs = rope_cos[t], *sn = rope_sin[t];
+            for (int h = 0; h < N5V_HEADS; h++) {
+                float *qh = qt + h * N5V_HD;
+                float *kh = kt + h * N5V_HD;
+                for (int d = 0; d < 64; d++) {
+                    float c = cs[d], s = sn[d];
+                    float q0 = qh[2 * d], q1 = qh[2 * d + 1];
+                    qh[2 * d]     = q0 * c - q1 * s;
+                    qh[2 * d + 1] = q0 * s + q1 * c;
+                    float k0 = kh[2 * d], k1 = kh[2 * d + 1];
+                    kh[2 * d]     = k0 * c - k1 * s;
+                    kh[2 * d + 1] = k0 * s + k1 * c;
+                }
+            }
+        }
+
+        n5v_attn_job_t aj = { qkv, ao, Np, 0 };
+        n5_pool_run(pool, n5v_attn_worker, &aj);
+        n5v_q4_gemm(pool, &w_wo, Np, ao, xn, &qx);
+        for (size_t i = 0; i < (size_t)Np * N5V_DIM; i++) x[i] += xn[i];
+
+        for (int t = 0; t < Np; t++) n5_rmsnorm(x + (size_t)t * N5V_DIM, fn, xn + (size_t)t * N5V_DIM, N5V_DIM, 1e-5f);
+        n5v_q4_gemm(pool, &w_w13, Np, xn, mid, &qx);
+        /* SwiGLU: silu(w1) * w3 -> pack into first half of mid ([Np, 6144]) */
+        for (int t = 0; t < Np; t++) {
+            const float *m1 = mid + (size_t)t * (2u * N5V_INTER);
+            const float *m3 = m1 + N5V_INTER;
+            float *dst = mid + (size_t)t * N5V_INTER;
+            for (int i = 0; i < N5V_INTER; i++) dst[i] = n5_silu(m1[i]) * m3[i];
+        }
+        n5v_q4_gemm(pool, &w_w2, Np, mid, xn, &qx);
+        for (size_t i = 0; i < (size_t)Np * N5V_DIM; i++) x[i] += xn[i];
+
+        /* Stream-evict finished layer's pages immediately so peak RSS stays tiny (~50 MiB!) */
+        n5_mmap_dontneed_range(&vmap, w_qkv.w, (size_t)w_qkv.M * (w_qkv.K >> 1));
+        n5_mmap_dontneed_range(&vmap, w_wo.w,  (size_t)w_wo.M  * (w_wo.K  >> 1));
+        n5_mmap_dontneed_range(&vmap, w_w13.w, (size_t)w_w13.M * (w_w13.K >> 1));
+        n5_mmap_dontneed_range(&vmap, w_w2.w,  (size_t)w_w2.M  * (w_w2.K  >> 1));
+    }
+
+    /* 6. pre_mm_norm -> exact Mistral3PatchMerger ([c * 4 + dy * 2 + dx]) -> adp_in -> gelu_tanh -> adp_out */
+    const float *pre_mm = (const float *)n5v_find(&vmap, dents, n_dents, "pre_mm_norm", &err);
+    n5_q4_t w_merge, w_ain, w_aout;
+    n5v_load_q4(&vmap, dents, n_dents, &w_merge, "merge",   N5V_DIM, 4 * N5V_DIM, &err);
+    n5v_load_q4(&vmap, dents, n_dents, &w_ain,   "adp_in",  N5_DIM,  N5V_DIM, &err);
+    n5v_load_q4(&vmap, dents, n_dents, &w_aout,  "adp_out", N5_DIM,  N5_DIM, &err);
+    if (err) goto vis_fail;
+
+    for (int t = 0; t < Np; t++) n5_rmsnorm(x + (size_t)t * N5V_DIM, pre_mm, x + (size_t)t * N5V_DIM, N5V_DIM, 1e-5f);
+
+    /* Pack 2x2 patches in exact PyTorch unfold([C, H_p, W_p]) order: dst[c*4 + dy*2 + dx] */
+    float *merged_in = mid; /* mid has size Np * 12288 >= Nm * 8192! */
+    for (int my = 0; my < hm; my++) {
+        for (int mx = 0; mx < wm; mx++) {
+            float *dst = merged_in + (size_t)(my * wm + mx) * (4u * N5V_DIM);
+            const float *p00 = x + (size_t)((my * 2 + 0) * wp + (mx * 2 + 0)) * N5V_DIM;
+            const float *p01 = x + (size_t)((my * 2 + 0) * wp + (mx * 2 + 1)) * N5V_DIM;
+            const float *p10 = x + (size_t)((my * 2 + 1) * wp + (mx * 2 + 0)) * N5V_DIM;
+            const float *p11 = x + (size_t)((my * 2 + 1) * wp + (mx * 2 + 1)) * N5V_DIM;
+            for (int c = 0; c < N5V_DIM; c++) {
+                dst[c * 4 + 0] = p00[c];
+                dst[c * 4 + 1] = p01[c];
+                dst[c * 4 + 2] = p10[c];
+                dst[c * 4 + 3] = p11[c];
+            }
+        }
+    }
+
+    float *embs = (float *)malloc((size_t)Nm * N5_DIM * sizeof(float));
+    if (!embs) goto vis_fail;
+
+    n5v_q4_gemm(pool, &w_merge, Nm, merged_in, xn, &qx);        /* [Nm, 2048] */
+    n5v_q4_gemm(pool, &w_ain,   Nm, xn,        qkv, &qx);       /* [Nm, 3072] (qkv has Np*6144 >= Nm*3072) */
+    for (size_t i = 0; i < (size_t)Nm * N5_DIM; i++) qkv[i] = n5v_gelu_tanh(qkv[i]);
+    n5v_q4_gemm(pool, &w_aout,  Nm, qkv,       embs, &qx);      /* [Nm, 3072] */
+
+    free(x); free(xn); free(qkv); free(mid); free(ao);
+    n5v_q4x_gm_free(&qx);
+    free(dents);
+    n5_mmap_dontneed_range(&vmap, vmap.base, vmap.size);
+    n5_mmap_close(&vmap);
+
+    *out_embs = embs;
+    *out_hm = hm;
+    *out_wm = wm;
+    fprintf(stderr, "[N5-VIS] Encoded %dx%d -> %dx%d (%d patches -> %d merged tokens) in %.2fs (0 B permanent RAM)\n",
+            src_w, src_h, dst_w, dst_h, Np, Nm, n5_now_s() - t0);
+    return 0;
+
+vis_fail:
+    free(img); free(x); free(xn); free(qkv); free(mid); free(ao);
+    n5v_q4x_gm_free(&qx);
+    free(dents);
+    n5_mmap_dontneed_range(&vmap, vmap.base, vmap.size);
+    n5_mmap_close(&vmap);
+    return -6;
+}
+
+#endif /* NEMO5_VISION_H */

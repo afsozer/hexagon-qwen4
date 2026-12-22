@@ -34,9 +34,15 @@
 #define N5_TOK_TRES       7
 #define N5_TOK_TRES_END   8
 #define N5_TOK_TCALL      9
+#define N5_TOK_IMG        10
+#define N5_TOK_PAD        11
+#define N5_TOK_IMG_BREAK  12
+#define N5_TOK_IMG_END    13
 #define N5_TOK_SYS        17
 #define N5_TOK_SYS_END    18
+#define N5_TOK_TCONTENT   19
 #define N5_TOK_ARGS       32
+#define N5_TOK_CALL_ID    33
 #define N5_TOK_THINK      34
 #define N5_TOK_THINK_END  35
 #define N5_TOK_MSET       36
@@ -362,16 +368,44 @@ static inline int n5_tok_encode(const n5_tok_t *t, const char *text, int32_t *ou
 }
 
 /* Format Tekken v15 [MODEL_SETTINGS]{"reasoning_effort": "<effort>"}[/MODEL_SETTINGS]
- * Official InstructTokenizerV15 uses space after ':'; effort=="none" omits block entirely. */
-static inline int n5_tok_append_model_settings(const n5_tok_t *t, const char *effort,
-                                               int32_t *out, int cap) {
-    if (!effort || !effort[0] || strcmp(effort, "none") == 0 || cap < 4) return 0;
+ * Official InstructTokenizerV15 uses space after ':'; at pos==0 effort=="none" omits block,
+ * while mid-session effort switches can pass emit_none=1 to explicitly override prior effort. */
+static inline int n5_tok_append_model_settings_ex(const n5_tok_t *t, const char *effort, int emit_none,
+                                                  int32_t *out, int cap) {
+    if (!effort || !effort[0] || (!emit_none && strcmp(effort, "none") == 0) || cap < 4) return 0;
     int n = 0;
     out[n++] = N5_TOK_MSET;
     char buf[96];
     snprintf(buf, sizeof(buf), "{\"reasoning_effort\": \"%s\"}", effort);
     n += n5_tok_encode(t, buf, out + n, cap - n - 1);
     out[n++] = N5_TOK_MSET_END;
+    return n;
+}
+
+static inline int n5_tok_append_model_settings(const n5_tok_t *t, const char *effort,
+                                               int32_t *out, int cap) {
+    return n5_tok_append_model_settings_ex(t, effort, 0, out, cap);
+}
+
+/* Format Tekken v15 [AVAILABLE_TOOLS]<json_array>[/AVAILABLE_TOOLS] (placed before [MODEL_SETTINGS] & first [INST]) */
+static inline int n5_tok_append_available_tools(const n5_tok_t *t, const char *tools_json,
+                                                int32_t *out, int cap) {
+    if (!tools_json || tools_json[0] != '[' || cap < 4) return 0;
+    int n = 0;
+    out[n++] = N5_TOK_TOOLS;
+    n += n5_tok_encode(t, tools_json, out + n, cap - n - 1);
+    out[n++] = N5_TOK_TOOLS_END;
+    return n;
+}
+
+/* Format Tekken v15 [TOOL_RESULTS]<raw_content>[/TOOL_RESULTS] (exact InstructTokenizerV13/V15 spec: no call_id!) */
+static inline int n5_tok_append_tool_result(const n5_tok_t *t, const char *content,
+                                            int32_t *out, int cap) {
+    if (!content || cap < 4) return 0;
+    int n = 0;
+    out[n++] = N5_TOK_TRES;
+    if (content[0]) n += n5_tok_encode(t, content, out + n, cap - n - 1);
+    out[n++] = N5_TOK_TRES_END;
     return n;
 }
 

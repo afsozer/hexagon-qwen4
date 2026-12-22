@@ -359,6 +359,400 @@ static void handle_oai_models(int cfd) {
     send_json_resp(cfd, 200, js);
 }
 
+/* OpenAI-compatible /v1/chat/completions handler for Mistral 5 Nano (Tekken v15 native tools + reasoning_effort) */
+static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const char *req_model,
+                                              int stream, float temp, int max_tokens,
+                                              const char *msgs_val, const char *tools_val, int has_tools,
+                                              const char *sys_text, int think) {
+    n5_model_t *m = &g_srv.n5_model;
+    char effort[16] = {0};
+    if (json_get_string(body, "reasoning_effort", effort, sizeof(effort)) > 0 && srv_is_valid_n5_effort(effort)) {
+        /* use explicit reasoning_effort */
+    } else if (json_get_string(body, "effort", effort, sizeof(effort)) > 0 && srv_is_valid_n5_effort(effort)) {
+        /* use explicit effort */
+    } else if (think) {
+        snprintf(effort, sizeof(effort), "high");
+    } else if (srv_is_valid_n5_effort(g_srv.n5_effort)) {
+        snprintf(effort, sizeof(effort), "%s", g_srv.n5_effort);
+    } else {
+        snprintf(effort, sizeof(effort), "low");
+    }
+
+    char *tools_json = NULL;
+    if (has_tools && tools_val) {
+        const char *ts = json_skip_ws(tools_val);
+        const char *te = json_skip_value(ts);
+        if (te > ts + 2 && (size_t)(te - ts) < 65536u) {
+            size_t tlen = (size_t)(te - ts);
+            tools_json = (char *)malloc(tlen + 1);
+            if (tools_json) { memcpy(tools_json, ts, tlen); tools_json[tlen] = 0; }
+        }
+    }
+
+    /* Reset live Nemo5 state (OpenAI endpoint is stateless per request; caches static prefix via sys_*.n5pc!) */
+    n5_state_reset(m);
+    n5_sam_reset_session(&g_srv.n5_sam);
+    g_srv.n5_mtp.pos = 0;
+    g_srv.n5_active_effort[0] = 0;
+    g_srv.oai_n_ids = 0;
+    pthread_mutex_unlock(&g_srv.mu);
+
+    n5_pool_repin(&m->pool, 0);
+    n5_pool_set_active(&m->pool, 1);
+
+    if (sys_text || tools_json) {
+        srv_apply_nemo5_system_prompt(m, sys_text ? sys_text : "", tools_json, effort);
+    }
+
+    int ids_cap = (m->max_seq > 64) ? (m->max_seq - 64) : m->max_seq;
+    int32_t *ids = (int32_t *)malloc((size_t)ids_cap * sizeof(int32_t));
+    if (!ids) {
+        free(tools_json);
+        atomic_store_explicit(&m->pool.active, 0, memory_order_relaxed);
+        pthread_mutex_lock(&g_srv.mu);
+        g_srv.busy = 0; g_srv.busy_kind = 0;
+        pthread_mutex_unlock(&g_srv.mu);
+        send_json_resp(cfd, 500, "{\"error\":{\"message\":\"Out of memory\",\"type\":\"server_error\"}}");
+        return;
+    }
+
+    int n_ids = 0;
+    if (m->pos == 0) {
+        ids[n_ids++] = N5_TOK_BOS;
+        if (sys_text && sys_text[0]) {
+            ids[n_ids++] = N5_TOK_SYS;
+            n_ids += n5_tok_encode(&m->tok, sys_text, ids + n_ids, ids_cap - n_ids - 512);
+            ids[n_ids++] = N5_TOK_SYS_END;
+        }
+        if (tools_json) {
+            n_ids += n5_tok_append_available_tools(&m->tok, tools_json, ids + n_ids, ids_cap - n_ids - 256);
+        }
+        n_ids += n5_tok_append_model_settings(&m->tok, effort, ids + n_ids, ids_cap - n_ids - 128);
+    }
+    free(tools_json);
+
+    /* Encode user/assistant/tool messages in exact Tekken v15 format */
+    {
+        const char *p = json_skip_ws(msgs_val) + 1;
+        while (*p && n_ids < ids_cap - 64) {
+            p = json_skip_ws(p);
+            if (*p == ']' || !*p) break;
+            if (*p == ',') { p++; continue; }
+            if (*p == '{') {
+                const char *rv = json_find_top_val(p, "role");
+                oai_sb_t rsb; oai_sb_init(&rsb, 16);
+                if (rv && *rv == '"') oai_json_decode_str(rv, &rsb);
+                const char *role = rsb.buf ? rsb.buf : "";
+
+                if (strcmp(role, "user") == 0 || strcmp(role, "assistant") == 0 || strcmp(role, "tool") == 0) {
+                    oai_sb_t csb; oai_sb_init(&csb, 256);
+                    oai_extract_content(json_find_top_val(p, "content"), &csb);
+                    if (strcmp(role, "user") == 0) {
+                        ids[n_ids++] = N5_TOK_INST;
+                        if (csb.len > 0) n_ids += n5_tok_encode(&m->tok, csb.buf, ids + n_ids, ids_cap - n_ids - 32);
+                        ids[n_ids++] = N5_TOK_INST_END;
+                    } else if (strcmp(role, "tool") == 0) {
+                        n_ids += n5_tok_append_tool_result(&m->tok, csb.buf ? csb.buf : "", ids + n_ids, ids_cap - n_ids - 32);
+                    } else {
+                        const char *rcv = json_find_top_val(p, "reasoning_content");
+                        if (rcv && *json_skip_ws(rcv) == '"') {
+                            oai_sb_t rcsb; oai_sb_init(&rcsb, 128);
+                            oai_json_decode_str(json_skip_ws(rcv), &rcsb);
+                            if (rcsb.len > 0 && n_ids < ids_cap - 48) {
+                                ids[n_ids++] = N5_TOK_THINK;
+                                n_ids += n5_tok_encode(&m->tok, rcsb.buf, ids + n_ids, ids_cap - n_ids - 32);
+                                ids[n_ids++] = N5_TOK_THINK_END;
+                            }
+                            oai_sb_free(&rcsb);
+                        }
+                        if (csb.len > 0) n_ids += n5_tok_encode(&m->tok, csb.buf, ids + n_ids, ids_cap - n_ids - 32);
+                        const char *tcv = json_find_top_val(p, "tool_calls");
+                        if (tcv && *json_skip_ws(tcv) == '[') {
+                            const char *tp = json_skip_ws(tcv) + 1;
+                            while (*tp && n_ids < ids_cap - 48) {
+                                tp = json_skip_ws(tp);
+                                if (*tp == ']' || !*tp) break;
+                                if (*tp == ',') { tp++; continue; }
+                                if (*tp == '{') {
+                                    const char *fv = json_find_top_val(tp, "function");
+                                    if (fv && *json_skip_ws(fv) == '{') {
+                                        oai_sb_t nsb, asb; oai_sb_init(&nsb, 64); oai_sb_init(&asb, 128);
+                                        const char *nv = json_find_top_val(fv, "name");
+                                        const char *av = json_find_top_val(fv, "arguments");
+                                        if (nv && *json_skip_ws(nv) == '"') oai_json_decode_str(json_skip_ws(nv), &nsb);
+                                        if (av && *json_skip_ws(av) == '"') oai_json_decode_str(json_skip_ws(av), &asb);
+                                        if (nsb.len > 0) {
+                                            ids[n_ids++] = N5_TOK_TCALL;
+                                            n_ids += n5_tok_encode(&m->tok, nsb.buf, ids + n_ids, ids_cap - n_ids - 32);
+                                            ids[n_ids++] = N5_TOK_ARGS;
+                                            n_ids += n5_tok_encode(&m->tok, asb.len > 0 ? asb.buf : "{}", ids + n_ids, ids_cap - n_ids - 16);
+                                        }
+                                        oai_sb_free(&nsb); oai_sb_free(&asb);
+                                    }
+                                    tp = json_skip_value(tp);
+                                } else {
+                                    tp = json_skip_value(tp);
+                                }
+                            }
+                        }
+                        ids[n_ids++] = N5_TOK_EOS;
+                    }
+                    oai_sb_free(&csb);
+                }
+                oai_sb_free(&rsb);
+                p = json_skip_value(p);
+            } else {
+                p = json_skip_value(p);
+            }
+        }
+    }
+
+    if (strcmp(effort, "none") == 0 && n_ids + 2 < ids_cap) {
+        ids[n_ids++] = N5_TOK_THINK;
+        ids[n_ids++] = N5_TOK_THINK_END;
+    }
+
+    int prompt_tokens = m->pos + n_ids;
+    int prefill_rc = 0;
+    n5_set_sampling_margin(m, temp, 0.005f);
+    for (int i = 0; i < n_ids; i++) n5_sam_feed(&g_srv.n5_sam, ids[i]);
+    if (n_ids >= 4) {
+        prefill_rc = n5_prefill_batch_ex(m, ids, n_ids, 1, &g_srv.abort_gen);
+    } else if (n_ids > 0) {
+        for (int i = 0; i < n_ids; i++) {
+            if (atomic_load(&g_srv.abort_gen)) { prefill_rc = 1; break; }
+            if (n5_forward_token(m, ids[i], i == n_ids - 1) != 0) { prefill_rc = -1; break; }
+        }
+    }
+    free(ids);
+
+    long created = (long)time(NULL);
+    char cmpl_id[64];
+    snprintf(cmpl_id, sizeof(cmpl_id), "chatcmpl-n5-%lx%04x", (unsigned long)created, (unsigned)(rand() & 0xffff));
+    const char *model_out = (req_model && req_model[0]) ? req_model : "mistral-5-nano-95b";
+
+    if (stream) {
+        const char *sse_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream; charset=utf-8\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(cfd, sse_hdr, strlen(sse_hdr));
+        oai_sse_send_chunk(cfd, cmpl_id, created, model_out, "{\"role\":\"assistant\",\"content\":\"\"}", NULL, NULL);
+    }
+
+    oai_sb_t content_sb, think_sb;
+    oai_sb_init(&content_sb, 512);
+    oai_sb_init(&think_sb, 256);
+    oai_tool_call_t tcs[OAI_MAX_TOOL_CALLS];
+    memset(tcs, 0, sizeof(tcs));
+    int n_tcs = 0;
+
+    int in_think = 0, in_tc = 0;
+    char tc_name[128]; size_t tc_name_len = 0;
+    size_t tc_args_cap = 16384u, tc_args_len = 0;
+    char *tc_args = (char *)malloc(tc_args_cap);
+    uint8_t utf_buf[256]; size_t utf_len = 0;
+    int generated = 0;
+    int hit_eos = 0;
+    double td0 = now_s();
+    float min_p = 0.005f;
+    int trunc_budget = (m->exp_fmt == N5_EXP_FMT_Q233_5L) ? 160 : 110;
+
+    #define N5_OAI_FLUSH_TC() do { \
+        if (in_tc && tc_name_len > 0 && n_tcs < OAI_MAX_TOOL_CALLS) { \
+            const char *_ns = tc_name; size_t _nl = tc_name_len; \
+            while (_nl > 0 && (*_ns == ' ' || *_ns == '\n' || *_ns == '\r' || *_ns == '\t')) { _ns++; _nl--; } \
+            while (_nl > 0 && (_ns[_nl-1] == ' ' || _ns[_nl-1] == '\n' || _ns[_nl-1] == '\r' || _ns[_nl-1] == '\t')) _nl--; \
+            const char *_as = tc_args ? tc_args : "{}"; size_t _al = tc_args ? tc_args_len : 2; \
+            while (_al > 0 && (*_as == ' ' || *_as == '\n' || *_as == '\r' || *_as == '\t')) { _as++; _al--; } \
+            while (_al > 0 && (_as[_al-1] == ' ' || _as[_al-1] == '\n' || _as[_al-1] == '\r' || _as[_al-1] == '\t')) _al--; \
+            if (_nl > 0) { \
+                char _cid[32]; snprintf(_cid, sizeof(_cid), "call_%04x%04x", (unsigned)(rand() & 0xffff), n_tcs); \
+                tcs[n_tcs].id = strdup(_cid); \
+                tcs[n_tcs].name = (char *)malloc(_nl + 1); if (tcs[n_tcs].name) { memcpy(tcs[n_tcs].name, _ns, _nl); tcs[n_tcs].name[_nl] = 0; } \
+                if (_al >= 2 && _as[0] == '{') { \
+                    tcs[n_tcs].arguments = (char *)malloc(_al + 1); \
+                    if (tcs[n_tcs].arguments) { memcpy(tcs[n_tcs].arguments, _as, _al); tcs[n_tcs].arguments[_al] = 0; } \
+                } else { \
+                    tcs[n_tcs].arguments = strdup("{}"); \
+                } \
+                if (stream && tcs[n_tcs].name && tcs[n_tcs].arguments) { \
+                    oai_sse_send_tool_call(cfd, cmpl_id, created, model_out, n_tcs, _cid, tcs[n_tcs].name, tcs[n_tcs].arguments); \
+                } \
+                n_tcs++; \
+            } \
+        } \
+        in_tc = 0; tc_name_len = 0; tc_args_len = 0; \
+    } while (0)
+
+    #define N5_OAI_CONSUME(T_) do { \
+        int32_t _t = (T_); \
+        if (_t == N5_TOK_THINK) { \
+            if (utf_len > 0) { \
+                if (stream) oai_sse_send_text(cfd, cmpl_id, created, model_out, in_think ? "reasoning_content" : "content", utf_buf, utf_len); \
+                else oai_sb_append(in_think ? &think_sb : &content_sb, (const char *)utf_buf, utf_len); \
+                utf_len = 0; \
+            } \
+            if (in_tc) { N5_OAI_FLUSH_TC(); } \
+            in_think = 1; \
+        } else if (_t == N5_TOK_THINK_END) { \
+            if (utf_len > 0) { \
+                if (stream) oai_sse_send_text(cfd, cmpl_id, created, model_out, in_think ? "reasoning_content" : "content", utf_buf, utf_len); \
+                else oai_sb_append(in_think ? &think_sb : &content_sb, (const char *)utf_buf, utf_len); \
+                utf_len = 0; \
+            } \
+            in_think = 0; \
+        } else if (_t == N5_TOK_TCALL) { \
+            if (utf_len > 0) { \
+                if (stream) oai_sse_send_text(cfd, cmpl_id, created, model_out, in_think ? "reasoning_content" : "content", utf_buf, utf_len); \
+                else oai_sb_append(in_think ? &think_sb : &content_sb, (const char *)utf_buf, utf_len); \
+                utf_len = 0; \
+            } \
+            if (in_tc) { N5_OAI_FLUSH_TC(); } \
+            in_think = 0; in_tc = 1; tc_name_len = 0; tc_args_len = 0; \
+        } else if (_t == N5_TOK_ARGS) { \
+            if (in_tc) in_tc = 2; \
+        } else if (_t == N5_TOK_CALL_ID) { \
+            if (in_tc) in_tc = 3; \
+        } else if (_t >= N5_TOK_N_SPECIAL && _t < m->tok.max_id && m->tok.len[_t] > 0) { \
+            const char *_piece = (const char *)(m->tok.blob + m->tok.off[_t]); \
+            size_t _plen = (size_t)m->tok.len[_t]; \
+            if (in_tc == 1) { \
+                size_t _cp = (_plen < sizeof(tc_name) - 1 - tc_name_len) ? _plen : (sizeof(tc_name) - 1 - tc_name_len); \
+                if (_cp > 0) { memcpy(tc_name + tc_name_len, _piece, _cp); tc_name_len += _cp; } \
+            } else if (in_tc == 2 && tc_args) { \
+                size_t _cp = (_plen < tc_args_cap - 1 - tc_args_len) ? _plen : (tc_args_cap - 1 - tc_args_len); \
+                if (_cp > 0) { memcpy(tc_args + tc_args_len, _piece, _cp); tc_args_len += _cp; } \
+            } else if (in_tc == 0) { \
+                if (utf_len + _plen >= sizeof(utf_buf)) { \
+                    if (stream) oai_sse_send_text(cfd, cmpl_id, created, model_out, in_think ? "reasoning_content" : "content", utf_buf, utf_len); \
+                    else oai_sb_append(in_think ? &think_sb : &content_sb, (const char *)utf_buf, utf_len); \
+                    utf_len = 0; \
+                } \
+                if (_plen < sizeof(utf_buf)) { \
+                    memcpy(utf_buf + utf_len, _piece, _plen); utf_len += _plen; \
+                    size_t _ok = utf8_complete_prefix(utf_buf, utf_len); \
+                    if (_ok > 0) { \
+                        if (stream) oai_sse_send_text(cfd, cmpl_id, created, model_out, in_think ? "reasoning_content" : "content", utf_buf, _ok); \
+                        else oai_sb_append(in_think ? &think_sb : &content_sb, (const char *)utf_buf, _ok); \
+                        if (_ok < utf_len) memmove(utf_buf, utf_buf + _ok, utf_len - _ok); \
+                        utf_len -= _ok; \
+                    } \
+                } \
+            } \
+        } \
+    } while (0)
+
+    if (prefill_rc == 0 && !atomic_load(&g_srv.abort_gen) && m->logits_ptr) {
+        int32_t cur = n5_sample(m, m->logits_ptr, temp, min_p);
+        while (generated < max_tokens && cur != N5_TOK_EOS) {
+            N5_OAI_CONSUME(cur);
+            n5_sam_feed(&g_srv.n5_sam, cur);
+            generated++;
+            if (generated >= max_tokens || atomic_load(&g_srv.abort_gen) || m->pos + 2 >= m->max_seq) break;
+
+            int32_t drafts[3];
+            int rem = max_tokens - generated;
+            int avail_ctx = m->max_seq - m->pos - 1;
+            int want_k = rem < 3 ? rem : 3;
+            if (want_k > avail_ctx) want_k = avail_ctx;
+            int nd = (want_k >= 1) ? n5_sam_draft(&g_srv.n5_sam, drafts, want_k) : 0;
+            if (nd > 0 && m->pos + 1 + nd <= m->max_seq) {
+                int n_acc = 0; int32_t bonus = N5_TOK_EOS;
+                float next_h[N5_DIM];
+                if (n5_verify_batch(m, &g_srv.n5_sbuf, cur, drafts, nd, temp, min_p, trunc_budget,
+                                    &n_acc, &bonus, next_h) != 0) break;
+                memcpy(m->last_h_trunk, next_h, sizeof(next_h));
+                g_srv.n5_sam.rounds++; g_srv.n5_sam.drafts += (uint64_t)nd; g_srv.n5_sam.accepted += (uint64_t)n_acc;
+                if (n_acc == 0) { g_srv.n5_sam.streak = 0; g_srv.n5_sam.cooldown = 4; } else g_srv.n5_sam.streak++;
+                for (int k = 0; k < n_acc && generated < max_tokens; k++) {
+                    if (drafts[k] == N5_TOK_EOS) { hit_eos = 1; goto n5_oai_end; }
+                    N5_OAI_CONSUME(drafts[k]);
+                    n5_sam_feed(&g_srv.n5_sam, drafts[k]);
+                    generated++;
+                }
+                cur = bonus;
+            } else {
+                if (n5_forward_token(m, cur, 1) != 0 || !m->logits_ptr) break;
+                cur = n5_sample(m, m->logits_ptr, temp, min_p);
+            }
+        }
+        if (cur == N5_TOK_EOS) hit_eos = 1;
+    }
+n5_oai_end: ;
+    if (utf_len > 0) {
+        if (stream) oai_sse_send_text(cfd, cmpl_id, created, model_out, in_think ? "reasoning_content" : "content", utf_buf, utf_len);
+        else oai_sb_append(in_think ? &think_sb : &content_sb, (const char *)utf_buf, utf_len);
+    }
+    if (in_tc) { N5_OAI_FLUSH_TC(); }
+    #undef N5_OAI_CONSUME
+    #undef N5_OAI_FLUSH_TC
+    free(tc_args);
+
+    atomic_store_explicit(&m->pool.active, 0, memory_order_relaxed);
+    double dt = now_s() - td0;
+    double tok_s = (generated > 1 && dt > 0.001) ? ((generated - 1) / dt) : (dt > 0.001 ? generated / dt : 0.0);
+
+    pthread_mutex_lock(&g_srv.mu);
+    g_srv.last_tok_s = tok_s;
+    g_srv.last_active_s = now_s();
+    g_srv.busy = 0; g_srv.busy_kind = 0;
+    pthread_mutex_unlock(&g_srv.mu);
+
+    const char *fin = (n_tcs > 0) ? "tool_calls" : (hit_eos ? "stop" : "length");
+    char usage[128];
+    snprintf(usage, sizeof(usage), "{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}",
+             prompt_tokens, generated, prompt_tokens + generated);
+
+    if (stream) {
+        oai_sse_send_chunk(cfd, cmpl_id, created, model_out, "{}", fin, usage);
+        send_all(cfd, "data: [DONE]\n\n", 14);
+    } else {
+        oai_sb_t resp; oai_sb_init(&resp, 1024);
+        char pre[256];
+        int pl = snprintf(pre, sizeof(pre),
+            "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%ld,\"model\":", cmpl_id, created);
+        oai_sb_append(&resp, pre, (size_t)pl);
+        oai_sb_append_json_str(&resp, (const uint8_t *)model_out, strlen(model_out));
+        oai_sb_appends(&resp, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+        if (content_sb.len > 0 || n_tcs == 0)
+            oai_sb_append_json_str(&resp, (const uint8_t *)(content_sb.buf ? content_sb.buf : ""), content_sb.len);
+        else
+            oai_sb_appends(&resp, "null");
+        if (think_sb.len > 0) {
+            oai_sb_appends(&resp, ",\"reasoning_content\":");
+            oai_sb_append_json_str(&resp, (const uint8_t *)think_sb.buf, think_sb.len);
+        }
+        if (n_tcs > 0) {
+            oai_sb_appends(&resp, ",\"tool_calls\":[");
+            for (int i = 0; i < n_tcs; i++) {
+                if (i > 0) oai_sb_appends(&resp, ",");
+                oai_sb_appends(&resp, "{\"id\":");
+                oai_sb_append_json_str(&resp, (const uint8_t *)(tcs[i].id ? tcs[i].id : "call_0"), strlen(tcs[i].id ? tcs[i].id : "call_0"));
+                oai_sb_appends(&resp, ",\"type\":\"function\",\"function\":{\"name\":");
+                oai_sb_append_json_str(&resp, (const uint8_t *)(tcs[i].name ? tcs[i].name : ""), strlen(tcs[i].name ? tcs[i].name : ""));
+                oai_sb_appends(&resp, ",\"arguments\":");
+                oai_sb_append_json_str(&resp, (const uint8_t *)(tcs[i].arguments ? tcs[i].arguments : "{}"), strlen(tcs[i].arguments ? tcs[i].arguments : "{}"));
+                oai_sb_appends(&resp, "}}");
+            }
+            oai_sb_appends(&resp, "]");
+        }
+        oai_sb_appends(&resp, "},\"finish_reason\":");
+        oai_sb_append_json_str(&resp, (const uint8_t *)fin, strlen(fin));
+        oai_sb_appends(&resp, "}],\"usage\":");
+        oai_sb_appends(&resp, usage);
+        oai_sb_appends(&resp, "}");
+        send_json_resp(cfd, 200, resp.buf ? resp.buf : "{}");
+        oai_sb_free(&resp);
+    }
+
+    for (int i = 0; i < n_tcs; i++) { free(tcs[i].id); free(tcs[i].name); free(tcs[i].arguments); }
+    oai_sb_free(&content_sb);
+    oai_sb_free(&think_sb);
+}
+
 static void handle_oai_chat_completions(int cfd, const char *body, size_t body_len) {
     (void)body_len;
     char req_model[96] = "qwen4-35b-a3b";
@@ -416,6 +810,57 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
             }
         }
     }
+    pthread_mutex_lock(&g_srv.mu);
+    for (int w = 0; g_srv.busy && g_srv.busy_kind == 2 && w < 100; w++) {
+        atomic_store(&g_srv.abort_gen, 1);
+        pthread_mutex_unlock(&g_srv.mu);
+        usleep(20000);
+        pthread_mutex_lock(&g_srv.mu);
+    }
+    if (g_srv.busy) {
+        pthread_mutex_unlock(&g_srv.mu);
+        oai_sb_free(&sys_sb);
+        send_json_resp(cfd, 429, "{\"error\":{\"message\":\"Server is busy processing another request\",\"type\":\"rate_limit_error\"}}");
+        return;
+    }
+    if (g_srv.is_inkling2 || (!g_srv.loaded && srv_is_inkling2_dir(g_srv.dir))) {
+        pthread_mutex_unlock(&g_srv.mu);
+        oai_sb_free(&sys_sb);
+        send_json_resp(cfd, 501, "{\"error\":{\"message\":\"OpenAI endpoint is not implemented for Inkling2; use /v1/chat\",\"type\":\"not_implemented\"}}");
+        return;
+    }
+    g_srv.busy = 1;
+    g_srv.busy_kind = 1;
+    g_srv.running_state_id[0] = 0;
+    g_srv.active_state_id[0] = 0; /* Invalidate named-session KV tag whenever OpenAI mutates live state */
+    g_srv.has_autosave = 0;
+    g_srv.discard_running_state = 0;
+    atomic_store(&g_srv.abort_gen, 0);
+
+    if (!g_srv.loaded) {
+        if (srv_ensure_loaded_locked() != 0) {
+            g_srv.busy = 0;
+            g_srv.busy_kind = 0;
+            pthread_mutex_unlock(&g_srv.mu);
+            oai_sb_free(&sys_sb);
+            send_json_resp(cfd, 500, "{\"error\":{\"message\":\"Failed to load model\",\"type\":\"server_error\"}}");
+            return;
+        }
+    }
+    if (g_srv.is_nemo5) {
+        handle_oai_chat_completions_nemo5(cfd, body, req_model, stream, temp, max_tokens,
+                                          msgs_val, tools_val, has_tools, sys_sb.buf, think);
+        oai_sb_free(&sys_sb);
+        return;
+    }
+    if (g_srv.is_inkling2) {
+        g_srv.busy = 0;
+        g_srv.busy_kind = 0;
+        pthread_mutex_unlock(&g_srv.mu);
+        oai_sb_free(&sys_sb);
+        send_json_resp(cfd, 501, "{\"error\":{\"message\":\"OpenAI endpoint is not implemented for Inkling2; use /v1/chat\",\"type\":\"not_implemented\"}}");
+        return;
+    }
     if (has_tools) {
         if (sys_sb.len > 0) oai_sb_appends(&sys_sb, "\n\n");
         oai_sb_appends(&sys_sb,
@@ -441,53 +886,6 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
             "<tool_call>\n"
             "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
             "</tool_call>");
-    }
-
-    pthread_mutex_lock(&g_srv.mu);
-    for (int w = 0; g_srv.busy && g_srv.busy_kind == 2 && w < 100; w++) {
-        atomic_store(&g_srv.abort_gen, 1);
-        pthread_mutex_unlock(&g_srv.mu);
-        usleep(20000);
-        pthread_mutex_lock(&g_srv.mu);
-    }
-    if (g_srv.busy) {
-        pthread_mutex_unlock(&g_srv.mu);
-        oai_sb_free(&sys_sb);
-        send_json_resp(cfd, 429, "{\"error\":{\"message\":\"Server is busy processing another request\",\"type\":\"rate_limit_error\"}}");
-        return;
-    }
-    if (g_srv.is_nemo5 || g_srv.is_inkling2 ||
-        (!g_srv.loaded && (srv_is_nemo5_dir(g_srv.dir) || srv_is_inkling2_dir(g_srv.dir)))) {
-        pthread_mutex_unlock(&g_srv.mu);
-        oai_sb_free(&sys_sb);
-        send_json_resp(cfd, 501, "{\"error\":{\"message\":\"OpenAI endpoint currently supports Qwen4 models; use /v1/chat for Mistral 5 Nano\",\"type\":\"not_implemented\"}}");
-        return;
-    }
-    g_srv.busy = 1;
-    g_srv.busy_kind = 1;
-    g_srv.running_state_id[0] = 0;
-    g_srv.active_state_id[0] = 0; /* Invalidate named-session KV tag whenever OpenAI mutates live state */
-    g_srv.has_autosave = 0;
-    g_srv.discard_running_state = 0;
-    atomic_store(&g_srv.abort_gen, 0);
-
-    if (!g_srv.loaded) {
-        if (srv_ensure_loaded_locked() != 0) {
-            g_srv.busy = 0;
-            g_srv.busy_kind = 0;
-            pthread_mutex_unlock(&g_srv.mu);
-            oai_sb_free(&sys_sb);
-            send_json_resp(cfd, 500, "{\"error\":{\"message\":\"Failed to load model\",\"type\":\"server_error\"}}");
-            return;
-        }
-    }
-    if (g_srv.is_nemo5 || g_srv.is_inkling2) {
-        g_srv.busy = 0;
-        g_srv.busy_kind = 0;
-        pthread_mutex_unlock(&g_srv.mu);
-        oai_sb_free(&sys_sb);
-        send_json_resp(cfd, 501, "{\"error\":{\"message\":\"OpenAI endpoint currently supports Qwen4 models; use /v1/chat for Mistral 5 Nano\",\"type\":\"not_implemented\"}}");
-        return;
     }
     q4_model_t *m = &g_srv.model;
     m->lm_topk_hint = Q4_LM_TOPK;
