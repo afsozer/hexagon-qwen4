@@ -168,6 +168,14 @@ static void q4_mtp_restore_snap(q4_state_t *st, const layer_weights_t *layers, c
     memcpy(st->qsa_pending_k, sn->qsa_pending_k[snap_idx], sizeof(st->qsa_pending_k));
     memcpy(st->qsa_blk_pos3d, sn->qsa_blk_pos3d[snap_idx], sizeof(st->qsa_blk_pos3d));
     st->pos = new_pos;
+    if (st && layers && pool &&
+        ((const uint8_t *)layers - (const uint8_t *)st) ==
+            ((ptrdiff_t)offsetof(q4_model_t, layers) - (ptrdiff_t)offsetof(q4_model_t, state)) &&
+        ((const uint8_t *)pool - (const uint8_t *)st) ==
+            ((ptrdiff_t)offsetof(q4_model_t, pool) - (ptrdiff_t)offsetof(q4_model_t, state))) {
+        q4_model_t *m_owner = (q4_model_t *)((uint8_t *)st - offsetof(q4_model_t, state));
+        q4_gdn_mark_host_dirty(m_owner);
+    }
 }
 
 /* Replay Core GDN layers (cs..ce-1) for `n_steps` Pass-0 tokens into dst_S[l] (for 0-ULP MTP B>=2 loop) */
@@ -3982,6 +3990,31 @@ static void run_linear_attn_batch_ex(q4_model_t *m, int l, const float *x_all, i
                                      q4_mtp_snaps_t *sn, int skip_out_proj, int dn_s_flags) {
     const layer_weights_t *lw = &m->layers[l];
     f2a_dec_scr_t  *ds  = (B <= 4) ? ensure_dec_scratch() : NULL;
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (B >= 1 && B <= 4 && m->gdn_cdsp_enabled && (sn == NULL || B >= 2) && (!skip_out_proj || ds != NULL)) {
+        float *csn[Q4_MTP_MAX_SNAPS] = { NULL };
+        int n_csn = 0;
+        if (sn) {
+            n_csn = sn->n_snaps;
+            if (n_csn > Q4_MTP_MAX_SNAPS) n_csn = Q4_MTP_MAX_SNAPS;
+            for (int s = 0; s < n_csn; s++) csn[s] = sn->la_conv[s][l];
+        }
+        double tg0 = now_s();
+        if (q4_gdn_run_batch_cdsp(m, l, x_all, B, skip_out_proj ? ds->y_norm : out_all, skip_out_proj,
+                                  sn ? sn->la_S_prev[l] : NULL,
+                                  sn ? sn->la_replay_qkv[l] : NULL,
+                                  sn ? csn : NULL,
+                                  n_csn,
+                                  sn ? sn->la_replay_a[l] : NULL,
+                                  sn ? sn->la_replay_b[l] : NULL) == 0) {
+            m->p_la_state_s += now_s() - tg0;
+            return;
+        }
+    }
+    if (m->gdn_cdsp_enabled) {
+        (void)q4_gdn_sync_layer_to_host(m, l);
+    }
+#endif
     pf_dense_scr_t *pfs = pf_dense_scratch(m, B);
     float    *qkv_all    = ds ? ds->qkv    : (pfs ? pfs->qkv    : (float    *)malloc((size_t)B * Q4_LA_QKV_DIM * sizeof(float)));
     float    *z_all      = ds ? ds->z      : (pfs ? pfs->z      : (float    *)malloc((size_t)B * Q4_LA_Z_DIM * sizeof(float)));
@@ -4326,6 +4359,11 @@ static void run_linear_attn_batch_ex(q4_model_t *m, int l, const float *x_all, i
     }
     double tp2 = now_s();
     m->p_la_state_s += tp2 - tp1;
+#if defined(Q4_HAS_HEXAGON_NPU) && defined(Q4_EXPERIMENTAL_HMX)
+    if (!dn_y_on_dsp) q4_gdn_mark_layer_host_dirty(m, l);
+#else
+    q4_gdn_mark_layer_host_dirty(m, l);
+#endif
     if (skip_out_proj && ds) return;
 
 #ifdef Q4_HAS_HEXAGON_NPU
@@ -4407,6 +4445,7 @@ static void run_linear_attn_batch_ex(q4_model_t *m, int l, const float *x_all, i
         qmat_gemm_cpu(&m->pool, &lw->la_out, y_norm_all, B, out_all);
     }
     m->p_la_proj_s += now_s() - tp2;
+    q4_gdn_mark_layer_host_dirty(m, l);
 
     if (!ds && !pfs) { free(qkv_all); free(z_all); free(conv_all); free(y_norm_all); free(xqs); }
 }
@@ -7000,9 +7039,9 @@ static void ensure_batch_scratch(void) {
 }
 
 static inline int expert_read_parts(int count) {
-    /* Four A55 readers share single or paired NVMe requests. Each part
-     * spans a whole number of 4 KiB blocks, including for O_DIRECT. */
-    if (!g_ventuno_fast || Q4_EXPERT_STRIDE % (4 * 4096)) return 1;
+    /* Four I/O readers share single or paired UFS/NVMe requests. Each part
+     * spans a whole number of 4 KiB blocks (108 or 216 x 4 KiB), including for O_DIRECT. */
+    if (Q4_EXPERT_STRIDE % (4 * 4096)) return 1;
     return count == 1 ? 4 : count == 2 ? 2 : 1;
 }
 
@@ -7025,6 +7064,7 @@ static void spec_pure_io_worker(int tid, int nt, void *vctx) {
         int p = job % parts;
         if (s->piece_mode && !atomic_load_explicit(&s->needed[j], memory_order_acquire)) continue;
         int key = s->layer * Q4_N_EXPERTS + s->exp_ids[j];
+        int io_failed = 0;
         if (ec->xd.enabled) {
             ec_pread_expert_full(ec, key, g_spec_buf[j]);
         } else {
@@ -7039,15 +7079,35 @@ static void spec_pure_io_worker(int tid, int nt, void *vctx) {
                         done = 0;
                         while (done < bytes) {
                             ssize_t r2 = pread(ec->fd_normal, rd + done, bytes - done, off + (off_t)done);
-                            if (r2 <= 0) { fprintf(stderr, "FATAL: spec expert pread errno=%d\n", errno); exit(1); }
+                            if (r2 <= 0) {
+                                fprintf(stderr, "ERROR: spec expert pread errno=%d\n", errno);
+#ifdef HEXA_JNI_LIB
+                                memset(rd + done, 0, bytes - done);
+                                io_failed = 1;
+                                break;
+#else
+                                exit(1);
+#endif
+                            }
                             done += (size_t)r2;
                         }
                         break;
                     }
-                    fprintf(stderr, "FATAL: spec expert pread errno=%d\n", errno); exit(1);
+                    fprintf(stderr, "ERROR: spec expert pread errno=%d\n", errno);
+#ifdef HEXA_JNI_LIB
+                    memset(rd + done, 0, bytes - done);
+                    io_failed = 1;
+                    break;
+#else
+                    exit(1);
+#endif
                 }
                 done += (size_t)r;
             }
+        }
+        if (io_failed) {
+            atomic_store_explicit(&s->needed[j], 0, memory_order_release);
+            continue;
         }
         if (s->piece_mode) {
             atomic_fetch_or_explicit(&s->piece_mask[j], (uint8_t)(1u << p), memory_order_release);
@@ -7220,6 +7280,7 @@ typedef struct {
     uniq_exp_t *uexps;
     const int *indices;
     uint8_t **miss_ptrs;
+    uint8_t * const *npu_stage_ptrs; /* optional per-miss ec->miss_buf destination for L2-hot Wave-2 NPU staging */
     int n_indices;
     int piece_mode; /* Step 3: 3x 576KiB projection pieces [gate, up, down] for piece-wise compute overlap */
     int xd_par3;    /* XOR-Delta 3-way parallel read: base_lo + base_hi + delta simultaneously for 1..2 misses */
@@ -7253,12 +7314,26 @@ static inline void q4_pread_slice_direct(const expert_cache_t *ec, int fd, int k
                 done = 0;
                 while (done < bytes) {
                     ssize_t r2 = pread(ec->fd_normal, rd + done, bytes - done, off + (off_t)done);
-                    if (r2 <= 0) { fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1); }
+                    if (r2 <= 0) {
+                        fprintf(stderr, "ERROR: batch expert pread errno=%d\n", errno);
+#ifdef HEXA_JNI_LIB
+                        memset(rd + done, 0, bytes - done);
+                        return;
+#else
+                        exit(1);
+#endif
+                    }
                     done += (size_t)r2;
                 }
                 break;
             }
-            fprintf(stderr, "FATAL: batch expert pread errno=%d\n", errno); exit(1);
+            fprintf(stderr, "ERROR: batch expert pread errno=%d\n", errno);
+#ifdef HEXA_JNI_LIB
+            memset(rd + done, 0, bytes - done);
+            return;
+#else
+            exit(1);
+#endif
         }
         done += (size_t)r;
     }
@@ -7289,15 +7364,22 @@ static void batch_miss_pure_io_worker(int tid, int nt, void *vctx) {
             } else {
                 size_t lead = 0;
                 if (q4_xd_stage_read(&ec->xd, key, g_xd_stage_buf[j], Q4_XD_STAGE_CAP, &lead) != 0) {
-                    fprintf(stderr, "FATAL: xor-delta stage read failed key=%d\n", key);
+                    fprintf(stderr, "ERROR: xor-delta stage read failed key=%d\n", key);
+#ifdef HEXA_JNI_LIB
+                    w->xd_lead[j] = 0;
+#else
                     exit(1);
+#endif
+                } else {
+                    w->xd_lead[j] = lead;
                 }
-                w->xd_lead[j] = lead;
             }
             if (atomic_fetch_sub_explicit(&w->xd_io_rem[j], 1, memory_order_acq_rel) == 1) {
                 if (q4_xd_apply_staged(&ec->xd, key, g_xd_stage_buf[j], w->xd_lead[j], w->miss_ptrs[j]) != 0) {
-                    fprintf(stderr, "FATAL: xor-delta staged apply failed key=%d\n", key);
+                    fprintf(stderr, "ERROR: xor-delta staged apply failed key=%d\n", key);
+#ifndef HEXA_JNI_LIB
                     exit(1);
+#endif
                 }
                 atomic_store_explicit(&w->remaining[j], 0, memory_order_release);
             }
@@ -7319,6 +7401,9 @@ static void batch_miss_pure_io_worker(int tid, int nt, void *vctx) {
         } else {
             size_t start = (size_t)p * bytes;
             q4_pread_slice_direct(ec, fd, key, start, bytes, w->miss_ptrs[j] + start);
+            if (w->npu_stage_ptrs && w->npu_stage_ptrs[j]) {
+                memcpy(w->npu_stage_ptrs[j] + start, w->miss_ptrs[j] + start, bytes);
+            }
         }
         if (w->piece_mode) {
             atomic_fetch_or_explicit(&w->piece_mask[j], (uint8_t)(1u << p), memory_order_release);
@@ -7332,6 +7417,7 @@ typedef struct {
     int n_t2;
     const uniq_exp_t *uexps;
     const int *miss_indices;
+    const int *miss_io_slots;
     uint8_t * const *miss_ptrs;
     int n_miss;
     f1a_pure_io_t *io;
@@ -7405,7 +7491,8 @@ static void f1a_cpu_moe_worker(int tid, int nt, void *vctx) {
                 for (int pr = 0; pr < 3 && picked < 0; pr++) {
                     uint8_t req = reqs[pr];
                     for (int j = 0; j < w->n_miss; j++) {
-                        if ((atomic_load_explicit(&w->io->piece_mask[j], memory_order_acquire) & req) == req &&
+                        int io_j = w->miss_io_slots ? w->miss_io_slots[j] : j;
+                        if ((atomic_load_explicit(&w->io->piece_mask[io_j], memory_order_acquire) & req) == req &&
                             atomic_load_explicit(&w->miss_claimed[j], memory_order_relaxed) == 0) {
                             if (atomic_exchange_explicit(&w->miss_claimed[j], 1, memory_order_acq_rel) == 0) {
                                 picked = j;
@@ -7416,7 +7503,8 @@ static void f1a_cpu_moe_worker(int tid, int nt, void *vctx) {
                 }
             } else {
                 for (int j = 0; j < w->n_miss; j++) {
-                    if (atomic_load_explicit(&w->io->remaining[j], memory_order_acquire) == 0 &&
+                    int io_j = w->miss_io_slots ? w->miss_io_slots[j] : j;
+                    if (atomic_load_explicit(&w->io->remaining[io_j], memory_order_acquire) == 0 &&
                         atomic_load_explicit(&w->miss_claimed[j], memory_order_relaxed) == 0) {
                         if (atomic_exchange_explicit(&w->miss_claimed[j], 1, memory_order_acq_rel) == 0) {
                             picked = j;
@@ -7429,8 +7517,9 @@ static void f1a_cpu_moe_worker(int tid, int nt, void *vctx) {
                 if (tid == 0 && wait_start > 0.0) { w->t0_io_wait_s += now_s() - wait_start; wait_start = 0.0; }
                 idle_spins = 0;
                 const uniq_exp_t *ue = &w->uexps[w->miss_indices[picked]];
+                int io_picked = w->miss_io_slots ? w->miss_io_slots[picked] : picked;
                 if (pm) {
-                    moe_compute_one_uniq_pw(ue, w->miss_ptrs[picked], &w->io->piece_mask[picked],
+                    moe_compute_one_uniq_pw(ue, w->miss_ptrs[picked], &w->io->piece_mask[io_picked],
                                             &w->t0_io_wait_s, tid, w->x_all, w->xqs,
                                             x_sub, xq_sub, fg_all, fu_all, xq_h, yd_all, y_me,
                                             w->row_pool, w->rank_stride);
@@ -7456,17 +7545,26 @@ static void f1a_cpu_moe_worker(int tid, int nt, void *vctx) {
 
 static void batch_miss_deferred_copy_worker(int tid, int nt, void *vctx) {
     if (vctx) {
-        while (atomic_load_explicit(&g_io_pool.pending_y, memory_order_acquire) != 0) cpu_relax();
+        int spins = 0;
+        while (atomic_load_explicit(&g_io_pool.pending_y, memory_order_acquire) != 0) {
+            if (++spins < 256) cpu_relax();
+            else { sched_yield(); spins = 0; }
+        }
     }
-    /* Copy each expert in disjoint, cache-line aligned slices. A single
-     * cache promotion otherwise stalls the next prefetch on one A55. */
-    if (g_ventuno_fast) {
-        size_t start = (size_t)Q4_EXPERT_STRIDE * tid / nt;
-        size_t len = (size_t)Q4_EXPERT_STRIDE * (tid + 1) / nt - start;
-        for (int i = 0; i < g_batch_dcopy.n_copies; i++) {
-            uint8_t *dst = g_batch_dcopy.dst[i] + start;
-            if (g_batch_dcopy.demote_dst[i]) memcpy(g_batch_dcopy.demote_dst[i] + start, dst, len);
-            memcpy(dst, g_batch_dcopy.src[i] + start, len);
+    /* Copy each expert in disjoint, 64B cache-line aligned slices across all 4 I/O workers
+     * so a single Tier-1 promotion never stalls the next layer's prefetch on one core. */
+    if (nt > 1) {
+        size_t start = (((size_t)Q4_EXPERT_STRIDE * (size_t)tid) / (size_t)nt) & ~(size_t)63u;
+        size_t end   = (tid + 1 == nt)
+                     ? (size_t)Q4_EXPERT_STRIDE
+                     : ((((size_t)Q4_EXPERT_STRIDE * (size_t)(tid + 1)) / (size_t)nt) & ~(size_t)63u);
+        size_t len   = (end > start) ? (end - start) : 0u;
+        if (len > 0) {
+            for (int i = 0; i < g_batch_dcopy.n_copies; i++) {
+                uint8_t *dst = g_batch_dcopy.dst[i] + start;
+                if (g_batch_dcopy.demote_dst[i]) memcpy(g_batch_dcopy.demote_dst[i] + start, dst, len);
+                memcpy(dst, g_batch_dcopy.src[i] + start, len);
+            }
         }
         return;
     }
@@ -7738,6 +7836,7 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
     int temp_miss_cnt = 0;
     g_batch_dcopy.n_copies = 0;
     int n_bounce_used = 0;
+    int n_tok1_scr_used = 0;
     uint8_t *rem_miss_ptrs[Q4_N_EXPERTS];
 
     /* 2a. Assign cache slots for spec_hits (already in g_spec_buf[s] -> Phase-2 copies to cache slot, 0 bounce used!) */
@@ -7760,8 +7859,11 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
                     to_tier2 = (victim >= 0);
                 }
             } else if (ec->npu_backed) {
-                if (!(B >= 2 && B <= 4 && !has_tok0 && ue->n_toks == 1 && cf < 2)) {
-                    victim = ec_pick_victim_range(ec, 0, ec->n_slots, pinned, NULL, 0, NULL);
+                /* Preserve W-TinyLFU Tier-1 admission hysteresis even when Tier-2 is 0 (prevents 1-hit cold thrash!) */
+                if (has_tok0 || ue->n_toks >= 2 || cf >= 2) {
+                    int vf1 = 999;
+                    int v1 = ec_pick_victim_range(ec, 0, ec->n_slots, pinned, NULL, 0, &vf1);
+                    if (v1 >= 0 && (vf1 == 0 || cf >= vf1 + Q4_T1_ADMIT_HYST)) victim = v1;
                 }
             } else {
                 victim = ec_pick_victim_range(ec, 0, ec->n_slots, pinned, NULL, 0, NULL);
@@ -7834,10 +7936,13 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
                     to_tier2 = (victim >= 0);
                 }
             } else if (ec->npu_backed) {
-                if (B >= 2 && B <= 4 && !has_tok0 && ue->n_toks == 1 && cf < 2) {
-                    victim = -1;
-                } else {
-                    victim = ec_pick_victim_range(ec, 0, ec->n_slots, pinned, NULL, 0, NULL);
+                /* Preserve W-TinyLFU Tier-1 admission hysteresis when Tier-2 == 0, and ensure a bounce slot is free */
+                if ((has_tok0 || ue->n_toks >= 2 || cf >= 2) &&
+                    n_bounce_used < Q4_TOP_K && ec->direct_bounce[n_bounce_used] &&
+                    g_batch_dcopy.n_copies < Q4_DCOPY_MAX) {
+                    int vf1 = 999;
+                    int v1 = ec_pick_victim_range(ec, 0, ec->n_slots, pinned, NULL, 0, &vf1);
+                    if (v1 >= 0 && (vf1 == 0 || cf >= vf1 + Q4_T1_ADMIT_HYST)) victim = v1;
                 }
             } else {
                 victim = ec_pick_victim_range(ec, 0, ec->n_slots, pinned, NULL, 0, NULL);
@@ -7894,8 +7999,15 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
                 rem_miss_ptrs[ri] = ue->host_ptr;
             }
         } else {
-            rem_miss_ptrs[ri] = NULL;
-            temp_miss_cnt++;
+            /* Unadmitted cold miss: reuse preallocated 4 KiB-aligned bounce / scratch buffers (0 mmap/munmap syscalls!) */
+            if (ec->npu_backed && n_bounce_used < Q4_TOP_K && ec->direct_bounce[n_bounce_used]) {
+                rem_miss_ptrs[ri] = ec->direct_bounce[n_bounce_used++];
+            } else if (n_tok1_scr_used < 4 && g_tok1_scratch[n_tok1_scr_used]) {
+                rem_miss_ptrs[ri] = g_tok1_scratch[n_tok1_scr_used++];
+            } else {
+                rem_miss_ptrs[ri] = NULL;
+                temp_miss_cnt++;
+            }
         }
     }
 
@@ -8064,15 +8176,83 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
         t2_exps[n_t2++] = uexps[spec_hit_u[si]];
     }
 
+    uint8_t *npu_miss_stage_ptrs[Q4_N_EXPERTS];
+    int cpu_rem_indices[Q4_N_EXPERTS];
+    int cpu_rem_io_slots[Q4_N_EXPERTS];
+    uint8_t *cpu_rem_ptrs[Q4_N_EXPERTS];
+    int n_cpu_rem_miss = n_rem_miss;
+    int n_npu_miss = 0;
+#ifdef Q4_HAS_HEXAGON_NPU
+    q4_moe_batch_exp_t npu_miss_exps[Q4_TOP_K];
+    slot_loc_t         npu_miss_locs[Q4_TOP_K];
+    uint8_t            npu_miss_dirty[Q4_TOP_K];
+    int                npu_miss_u_idx[Q4_TOP_K];
+#endif
+
     if (n_rem_miss > 0) {
-        int pm = q4_io_coord_enabled();
-        g_f1a_io.ec         = ec;
-        g_f1a_io.layer      = l;
-        g_f1a_io.uexps      = uexps;
-        g_f1a_io.indices    = rem_indices;
-        g_f1a_io.miss_ptrs  = rem_miss_ptrs;
-        g_f1a_io.n_indices  = n_rem_miss;
-        g_f1a_io.piece_mode = ec->xd.enabled ? 0 : pm;
+        memset(npu_miss_stage_ptrs, 0, (size_t)n_rem_miss * sizeof(uint8_t *));
+#ifdef Q4_HAS_HEXAGON_NPU
+        /* Dalga 1 Wave-2 miss_va Ping-Pong NPU MoE Offload:
+         * When flat experts (!xd.enabled) are active and n_rem_miss >= 2 (or B >= 2 / thermal throttle / cool profile),
+         * stream up to 8 cold misses via 4-thread O_DIRECT + L2-hot slice staging into 14 MiB ec->miss_buf ION
+         * and execute them on idle Hexagon v79 HVX (accumulate=1 + DSP q4_dcache_inval) instead of throttled Oryon CPU! */
+        if (m->npu.enabled && ec->npu_backed && ec->miss_buf && ec->miss_va &&
+            !ec->xd.enabled && B >= 1 && B <= 4 && g_q4_wave2_npu_offload > 0 &&
+            (n_rem_miss >= 2 || B >= 2 || g_q4_thermal_status >= 2 || g_q4_perf_profile == 0)) {
+            uint8_t picked_m[Q4_N_EXPERTS];
+            memset(picked_m, 0, (size_t)n_rem_miss);
+            int npu_m_pairs = 0;
+            /* Pass 0: prioritize multi-token misses (n_toks >= 2); Pass 1: ascending LBA singletons */
+            for (int pass = 0; pass < 2 && n_npu_miss < Q4_TOP_K; pass++) {
+                for (int j = 0; j < n_rem_miss && n_npu_miss < Q4_TOP_K; j++) {
+                    if (picked_m[j]) continue;
+                    const uniq_exp_t *ue = &uexps[rem_indices[j]];
+                    if ((pass == 0 && ue->n_toks < 2) || (pass == 1 && ue->n_toks >= 2)) continue;
+                    if (npu_m_pairs + ue->n_toks > Q4_MOE_BATCH_MAX_PAIRS) continue;
+                    uint32_t off = (uint32_t)((size_t)n_npu_miss * Q4_EXPERT_STRIDE);
+                    npu_miss_stage_ptrs[j] = ec->miss_buf + off;
+                    q4_moe_batch_exp_t me;
+                    me.exp_va   = ec->miss_va + off;
+                    me.tok_mask = 0u;
+                    me.w[0] = me.w[1] = me.w[2] = me.w[3] = 0.0f;
+                    for (int k = 0; k < ue->n_toks; k++) {
+                        int bi = ue->tok_idx[k];
+                        me.tok_mask |= (1u << bi);
+                        me.w[bi] = ue->tok_w[k];
+                    }
+                    npu_miss_exps[n_npu_miss]  = me;
+                    npu_miss_locs[n_npu_miss]  = (slot_loc_t){ ec->miss_buf + off, ec->miss_va + off, ec->miss_fd, off };
+                    npu_miss_dirty[n_npu_miss] = 1u;
+                    npu_miss_u_idx[n_npu_miss] = rem_indices[j];
+                    n_npu_miss++;
+                    npu_m_pairs += ue->n_toks;
+                    picked_m[j] = 1;
+                }
+            }
+            if (n_npu_miss > 0) {
+                n_cpu_rem_miss = 0;
+                for (int j = 0; j < n_rem_miss; j++) {
+                    if (!picked_m[j]) {
+                        cpu_rem_indices[n_cpu_rem_miss]  = rem_indices[j];
+                        cpu_rem_io_slots[n_cpu_rem_miss] = j;
+                        cpu_rem_ptrs[n_cpu_rem_miss]     = rem_miss_ptrs[j];
+                        n_cpu_rem_miss++;
+                    }
+                }
+            }
+        }
+#endif
+        /* Use piece_mode=1 only when CPU is consuming misses piece-wise with n_npu_miss == 0;
+         * when Wave-2 NPU is active, full-expert / 4-way striped O_DIRECT reads minimize syscalls. */
+        int pm = (n_npu_miss == 0 && n_cpu_rem_miss > 0) ? q4_io_coord_enabled() : 0;
+        g_f1a_io.ec             = ec;
+        g_f1a_io.layer          = l;
+        g_f1a_io.uexps          = uexps;
+        g_f1a_io.indices        = rem_indices;
+        g_f1a_io.miss_ptrs      = rem_miss_ptrs;
+        g_f1a_io.npu_stage_ptrs = (n_npu_miss > 0) ? npu_miss_stage_ptrs : NULL;
+        g_f1a_io.n_indices      = n_rem_miss;
+        g_f1a_io.piece_mode     = ec->xd.enabled ? 0 : pm;
         int xd_p3 = (ec->xd.enabled && n_rem_miss >= 1 && n_rem_miss <= 3);
         if (xd_p3) {
             q4_xd_ensure_stage_bufs();
@@ -8190,7 +8370,7 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
     /* 4b. Overlapped Wave-2 NPU staging for Tier-2 Host-RAM HITs (+ spec_hits) via idle 15 MiB ec->miss_buf!
      * Parallel 4-core memcpy overlaps with Wave-1 NPU; Wave-2 NPU then overlaps with any CPU leftovers / NVMe misses. */
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m->npu.enabled && ec->npu_backed && ec->miss_buf && ec->miss_va &&
+    if (n_npu_miss == 0 && m->npu.enabled && ec->npu_backed && ec->miss_buf && ec->miss_va &&
         B >= 1 && B <= 4 && g_t2_npu_mode > 0 && n_t2 > 0) {
         int keep_cpu = 0;
         if (n_rem_miss == 0) {
@@ -8231,70 +8411,75 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
 
             if (npu_launched) {
                 double tn1 = now_s();
-                float y_npu1[4 * Q4_D];
-                npu_run_moe_batch_finish(&m->npu, B, y_npu1);
+                q4_npu_resp_t r1 = npu_dq_wait(&m->npu);
                 m->p_moe_npu_s += now_s() - tn1;
-                for (int i = 0; i < B * Q4_D; i++) out_all[i] += y_npu1[i];
-            }
-
-            q4_moe_batch_exp_t npu2_exps[Q4_TOP_K];
-            slot_loc_t         npu2_locs[Q4_TOP_K];
-            uint8_t            npu2_dirty[Q4_TOP_K];
-            for (int i = 0; i < n_stage; i++) {
-                const uniq_exp_t *ue = &t2_stage[i];
-                uint32_t off = (uint32_t)((size_t)i * Q4_EXPERT_STRIDE);
-                q4_moe_batch_exp_t me;
-                me.exp_va   = ec->miss_va + off;
-                me.tok_mask = 0u;
-                me.w[0] = me.w[1] = me.w[2] = me.w[3] = 0.0f;
-                for (int k = 0; k < ue->n_toks; k++) {
-                    int bi = ue->tok_idx[k];
-                    me.tok_mask |= (1u << bi);
-                    me.w[bi] = ue->tok_w[k];
+                if (r1.status == 0 && !m->npu.io_error) {
+                    const float *y_npu1 = (const float *)(m->npu.io_buf + Q4_NPU_IO_Y_OFF);
+                    for (int i = 0; i < B * Q4_D; i++) out_all[i] += y_npu1[i];
                 }
-                npu2_exps[i]  = me;
-                npu2_locs[i]  = (slot_loc_t){ ec->miss_buf + off, ec->miss_va + off, ec->miss_fd, off };
-                npu2_dirty[i] = 1;
+                npu_launched = 0;
             }
-            npu_run_moe_batch_submit(&m->npu, B, n_stage, npu2_exps, npu2_locs, npu2_dirty, x_all);
-            npu_launched = 1;
 
-            for (int j = 0; j < n_t2_cpu; j++) t2_exps[j] = t2_cpu[j];
-            n_t2 = n_t2_cpu;
+            if (m->npu.enabled && !m->npu.io_error) {
+                q4_moe_batch_exp_t npu2_exps[Q4_TOP_K];
+                slot_loc_t         npu2_locs[Q4_TOP_K];
+                uint8_t            npu2_dirty[Q4_TOP_K];
+                for (int i = 0; i < n_stage; i++) {
+                    const uniq_exp_t *ue = &t2_stage[i];
+                    uint32_t off = (uint32_t)((size_t)i * Q4_EXPERT_STRIDE);
+                    q4_moe_batch_exp_t me;
+                    me.exp_va   = ec->miss_va + off;
+                    me.tok_mask = 0u;
+                    me.w[0] = me.w[1] = me.w[2] = me.w[3] = 0.0f;
+                    for (int k = 0; k < ue->n_toks; k++) {
+                        int bi = ue->tok_idx[k];
+                        me.tok_mask |= (1u << bi);
+                        me.w[bi] = ue->tok_w[k];
+                    }
+                    npu2_exps[i]  = me;
+                    npu2_locs[i]  = (slot_loc_t){ ec->miss_buf + off, ec->miss_va + off, ec->miss_fd, off };
+                    npu2_dirty[i] = 1;
+                }
+                npu_run_moe_batch_submit(&m->npu, B, n_stage, npu2_exps, npu2_locs, npu2_dirty, x_all);
+                npu_launched = 1;
+
+                for (int j = 0; j < n_t2_cpu; j++) t2_exps[j] = t2_cpu[j];
+                n_t2 = n_t2_cpu;
+            }
         }
     }
 #endif
 
-    /* 5. Run Tier-2 Host-RAM HITs + spec_hits + ready rem_miss on single 8-thread cpu_pool! */
-    if (n_t2 > 0 || n_rem_miss > 0) {
+    /* 5. Run Tier-2 Host-RAM HITs + spec_hits + any CPU-assigned misses concurrently with UFS I/O + Wave-1 NPU! */
+    int io_waited = 0;
+    if (n_t2 > 0 || n_cpu_rem_miss > 0) {
         double tw0 = now_s();
-        /* Each (token, routing rank) is written by one worker. Keep dynamic
-         * I/O and job assignment, but reduce in rank order after the join. */
-        const int partials = g_ventuno_fast ? g_moe_active_k : m->pool.nt;
+        /* Dispatch a single cold/Tier-2 straggler expert's rows across all Oryon cores on Android too!
+         * When !g_ventuno_fast and use_row_pool, only tid=0 accumulates into y_tls[0..B*Q4_D), so partials=1. */
+        const int use_row_pool = (B <= 4 && (n_t2 + n_cpu_rem_miss) == 1 && m->pool.nt > 1);
+        const int partials = g_ventuno_fast ? g_moe_active_k : (use_row_pool ? 1 : m->pool.nt);
         const size_t bytes = (size_t)partials * B * Q4_D * sizeof(float);
         float *y_tls = (B <= 4) ? g_y_cpu_tls : (float *)malloc(bytes);
         if (g_ventuno_fast) memset(y_tls, 0, bytes);
         f1a_cpu_moe_ctx_t cw;
-        cw.rank_stride = g_ventuno_fast ? B : 0;
-        cw.t2_exps      = t2_exps;
-        cw.n_t2         = n_t2;
-        cw.uexps        = uexps;
-        cw.miss_indices = rem_indices;
-        cw.miss_ptrs    = rem_miss_ptrs;
-        cw.n_miss       = n_rem_miss;
-        cw.io           = &g_f1a_io;
-        cw.x_all        = x_all;
-        cw.xqs          = xqs;
-        cw.B            = B;
-        cw.t0_io_wait_s = 0.0;
-        cw.y_tls        = y_tls;
+        cw.rank_stride  = g_ventuno_fast ? B : 0;
+        cw.t2_exps       = t2_exps;
+        cw.n_t2          = n_t2;
+        cw.uexps         = uexps;
+        cw.miss_indices  = (n_npu_miss > 0) ? cpu_rem_indices  : rem_indices;
+        cw.miss_io_slots = (n_npu_miss > 0) ? cpu_rem_io_slots : NULL;
+        cw.miss_ptrs     = (n_npu_miss > 0) ? cpu_rem_ptrs     : rem_miss_ptrs;
+        cw.n_miss        = n_cpu_rem_miss;
+        cw.io            = &g_f1a_io;
+        cw.x_all         = x_all;
+        cw.xqs           = xqs;
+        cw.B             = B;
+        cw.t0_io_wait_s  = 0.0;
+        cw.y_tls         = y_tls;
         atomic_init(&cw.next_t2, 0);
         atomic_init(&cw.miss_done, 0);
-        for (int j = 0; j < n_rem_miss; j++) atomic_init(&cw.miss_claimed[j], 0);
-        /* A single cold expert can hold up the entire verification batch.
-         * Dispatch its rows from the caller, never from within a pool job. */
-        cw.row_pool = (g_ventuno_fast && B <= 4 && n_t2 + n_rem_miss == 1 && m->pool.nt > 1)
-                    ? &m->pool : NULL;
+        for (int j = 0; j < n_cpu_rem_miss; j++) atomic_init(&cw.miss_claimed[j], 0);
+        cw.row_pool = use_row_pool ? &m->pool : NULL;
         if (cw.row_pool) f1a_cpu_moe_worker(0, 1, &cw);
         else cpu_pool_run(&m->pool, f1a_cpu_moe_worker, &cw);
         for (int t = 0; t < partials; t++) {
@@ -8303,10 +8488,11 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
         }
         if (B > 4) free(y_tls);
         double io_tail = 0.0;
-        if (n_rem_miss > 0) {
+        if (n_rem_miss > 0 && !io_waited) {
             double tiw0 = now_s();
             io_pool_wait(); /* Wait for Phase-1 pure IO; Phase-2 Tier-1/2 memcpy runs async in background! */
             io_tail = now_s() - tiw0;
+            io_waited = 1;
         }
         double tw_dt = now_s() - tw0;
         double iow = spec_wait_s + cw.t0_io_wait_s + io_tail;
@@ -8319,6 +8505,15 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
             io_exposed = (n_rem_miss > 0) ? (tw_dt + spec_wait_s) : spec_wait_s;
             ec->io_time_s += io_exposed;
         }
+    } else if (n_rem_miss > 0) {
+        /* 100% of cold misses assigned to Wave-2 NPU (0 CPU MoE GEMVs!): wait only for Phase-1 O_DIRECT staging! */
+        double tiw0 = now_s();
+        io_pool_wait();
+        double io_only = now_s() - tiw0;
+        io_waited = 1;
+        m->p_moe_io_wait_s += spec_wait_s + io_only;
+        io_exposed = spec_wait_s + io_only;
+        ec->io_time_s += io_exposed;
     } else if (spec_wait_s > 0.0) {
         m->p_moe_io_wait_s += spec_wait_s;
         io_exposed = spec_wait_s;
@@ -8326,12 +8521,69 @@ static void run_moe_mlp_batch_ex(q4_model_t *m, int l, const float *x_all, int B
     }
 
 #ifdef Q4_HAS_HEXAGON_NPU
+    int wave2_need_cpu_fb = 0;
+    if (n_npu_miss > 0) {
+        if (!io_waited) {
+            io_pool_wait();
+            io_waited = 1;
+        }
+        int wave1_ok = (m->npu.enabled && !m->npu.io_error);
+        if (npu_launched) {
+            double tn1 = now_s();
+            q4_npu_resp_t r1 = npu_dq_wait(&m->npu);
+            m->p_moe_npu_s += now_s() - tn1;
+            if (r1.status != 0 || m->npu.io_error || !m->npu.enabled) {
+                wave1_ok = 0;
+                npu_launched = 0;
+            }
+        }
+        if (wave1_ok) {
+            npu_run_moe_batch_submit_ex(&m->npu, B, n_npu_miss, npu_miss_exps, npu_miss_locs, npu_miss_dirty,
+                                        x_all, npu_launched ? 1 : 0, NULL);
+            npu_launched = 1;
+            /* Overlap L+1 speculative UFS prefetch inside Hexagon v79 Wave-2 HVX execution shadow! */
+            if (g_batch_dcopy.n_copies == 0 && q4_l1_lookahead_enabled() && n_spec_hits == 0 &&
+                H_post_attn && l >= 1 && l + 1 < Q4_LAYERS && g_spec_p > 0 && B >= 1 && B <= 4) {
+                x_proxy_prefetch_start(m, l + 1, H_post_attn, B);
+            }
+        } else {
+            wave2_need_cpu_fb = 1;
+        }
+    }
     if (npu_launched) {
         double tn0 = now_s();
-        float y_npu[4 * Q4_D];
-        npu_run_moe_batch_finish(&m->npu, B, y_npu);
+        q4_npu_resp_t rf = npu_dq_wait(&m->npu);
         m->p_moe_npu_s += now_s() - tn0;
-        for (int i = 0; i < B * Q4_D; i++) out_all[i] += y_npu[i];
+        if (rf.status == 0 && !m->npu.io_error) {
+            const float *y_npu = (const float *)(m->npu.io_buf + Q4_NPU_IO_Y_OFF);
+            for (int i = 0; i < B * Q4_D; i++) out_all[i] += y_npu[i];
+        } else if (n_npu_miss > 0) {
+            wave2_need_cpu_fb = 1;
+        }
+    }
+    if (wave2_need_cpu_fb && n_npu_miss > 0) {
+        /* DSP error/reset fallback under HEXA_JNI_LIB: compute Wave-2 misses cleanly on Oryon CPU from ec->miss_buf */
+        uniq_exp_t fb_exps[Q4_TOP_K];
+        for (int k = 0; k < n_npu_miss; k++) {
+            fb_exps[k] = uexps[npu_miss_u_idx[k]];
+            fb_exps[k].host_ptr = npu_miss_locs[k].host;
+        }
+        const int fb_part = (m->pool.nt > 0) ? m->pool.nt : 1;
+        f1a_cpu_moe_ctx_t fcw;
+        memset(&fcw, 0, sizeof(fcw));
+        fcw.t2_exps = fb_exps;
+        fcw.n_t2    = n_npu_miss;
+        fcw.x_all   = x_all;
+        fcw.xqs     = xqs;
+        fcw.B       = B;
+        fcw.y_tls   = g_y_cpu_tls;
+        atomic_init(&fcw.next_t2, 0);
+        if (m->pool.nt > 1) cpu_pool_run(&m->pool, f1a_cpu_moe_worker, &fcw);
+        else f1a_cpu_moe_worker(0, 1, &fcw);
+        for (int t = 0; t < fb_part; t++) {
+            const float *yt = g_y_cpu_tls + (size_t)t * (size_t)B * Q4_D;
+            for (int i = 0; i < B * Q4_D; i++) out_all[i] += yt[i];
+        }
     }
 #else
     (void)npu_launched;
@@ -8488,6 +8740,7 @@ static void q4_forward_batch_ex(q4_model_t *m, const int32_t *toks, int B,
             memcpy(loop_anchor, H_all, (size_t)B * Q4_CD * sizeof(float));
             for (int cl = m->loop.core_start; cl < m->loop.core_end; cl++) {
                 if (!m->layers[cl].is_full_attn) {
+                    (void)q4_gdn_sync_layer_to_host(m, cl);
                     memcpy(m->loop.pre_la_conv[cl], m->state.la_conv[cl], (size_t)3 * Q4_LA_QKV_DIM * sizeof(float));
                 }
             }
@@ -8559,7 +8812,9 @@ static void q4_forward_batch_ex(q4_model_t *m, const int32_t *toks, int B,
         m->p_hc_s += now_s() - th0;
         m->dense_compute_s += now_s() - td0;
 
-        run_moe_mlp_batch_ex(m, l, x_in_all, B, y_sub, (!use_loop_b && l >= 1) ? H_all : NULL);
+        const float *lh_hint = (l >= 1 && (!use_loop_b || l < m->loop.core_start || l >= m->loop.core_end))
+                             ? H_all : NULL;
+        run_moe_mlp_batch_ex(m, l, x_in_all, B, y_sub, lh_hint);
 
         for (int b = 0; b < B; b++) {
             float *Hb = H_all + (size_t)b * Q4_CD;
@@ -8755,7 +9010,21 @@ static void q4_forward_batch_ex(q4_model_t *m, const int32_t *toks, int B,
                                 }
                             }
                             th0 = now_s();
-                            hc_collapse_batch(m, &m->layers[cl].mlp_hc, H_act, n_act, Hn_all, x_in_all, inj_all);
+                            uint32_t sh_pre_va_lp = 0u;
+#ifdef Q4_HAS_HEXAGON_NPU
+                            {
+                                static int s_sh_ovl_lp = -1;
+                                if (s_sh_ovl_lp < 0) {
+                                    const char *ev = getenv("Q4_SH_OVERLAP");
+                                    s_sh_ovl_lp = (ev && atoi(ev) == 0) ? 0 : 1;
+                                }
+                                if (s_sh_ovl_lp && m->experts.npu_backed && m->layers[cl].sh_exp_va != 0u &&
+                                    m->layers[cl].sh_exp_gate.group_size == 64 && n_act >= 2 && n_act <= 4) {
+                                    sh_pre_va_lp = m->layers[cl].sh_exp_va;
+                                }
+                            }
+#endif
+                            hc_collapse_batch_ex(m, &m->layers[cl].mlp_hc, H_act, n_act, Hn_all, x_in_all, inj_all, sh_pre_va_lp);
                             m->p_hc_s += now_s() - th0;
                             m->dense_compute_s += now_s() - td0;
 
@@ -9606,6 +9875,7 @@ static void inject_res_rmsnorm_worker(int tid, int nt, void *vctx) {
         float *Hb = c->H_all + (size_t)b * Q4_CD;
         const float *yb = c->y_all + (size_t)b * Q4_D;
         int to_f16 = (c->Hn_npu_f16 && b < c->n_npu_f16);
+        (void)to_f16;
         for (int s = 0; s < Q4_C; s++) {
             float w = c->inj_all[(size_t)b * Q4_C + s];
             float *Hs = Hb + s * Q4_D;
@@ -10756,6 +11026,7 @@ static void q4_prefill_chunked_vis_multi_ex(q4_model_t *m, const int32_t *ids, i
                                             float *last_logits, float *tail_H_out, int tail_cap,
                                             _Atomic int *abort_flag,
                                             q4_prefill_progress_fn progress_cb, void *progress_ud) {
+    (void)q4_gdn_sync_to_host(m);
     int n_tail = (tail_H_out && tail_cap > 0) ? ((n_ids < tail_cap) ? n_ids : tail_cap) : 0;
     int tail_start = n_ids - n_tail;
 

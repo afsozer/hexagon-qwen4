@@ -44,6 +44,7 @@ enum q4_npu_op {
     Q4_OP_PWR_VOTE         = 29, /* Dynamic CDSP DCVS/MIPS/BW power vote (mode: 0=idle/sleep, 1=Turbo+) */
     Q4_OP_N5_Q233_EXPERT   = 30, /* Native Hexagon v79 HVX + W1-only User DMA Q2.33_5L MoE (B=1..16, n_exp=1..10) */
     Q4_OP_N5_GDP_BLOCK     = 31, /* Fused CDSP Nemo5 GDP Block: qkvg(Tile32)->Conv1D+WY(FP32 S)+RMSNorm->wo(Tile32) */
+    Q4_OP_Q4_GDN_STEP      = 32, /* Fused CDSP Qwen4 DeltaNet Decode (B=1..4): qkv+z->Conv1D+DeltaNet(FP16 S)+RMSNorm*sig(z)->la_out */
     Q4_OP_STOP             = 99
 };
 
@@ -129,6 +130,7 @@ typedef struct {
     uint32_t y_off;      /* byte offset in g_io_va for y[2048] */
     uint32_t exp_va[Q4_MOE_MAX_EXP];  /* 32-bit DSP VA of each expert (1,769,472 bytes each) */
     float    weights[Q4_MOE_MAX_EXP]; /* routing weights */
+    uint32_t dirty_mask; /* bits 0..8: host wrote exp_va[e] -> DSP invalidates CDSP L2 */
 } q4_cmd_moe_t;
 
 typedef struct {
@@ -152,11 +154,13 @@ typedef struct {
 typedef struct {
     uint32_t op;         /* Q4_OP_MOE_Q4_BATCH */
     uint32_t seq;
-    uint32_t batch;      /* B = 2..4 */
-    uint32_t n_exp;      /* 1..32 unique Tier-1 HIT experts (+ shared_expert) */
+    uint32_t batch;      /* B = 1..4 */
+    uint32_t n_exp;      /* 1..32 unique Tier-1 / miss_buf experts (+ shared_expert) */
     uint32_t x_off;      /* g_io_base offset for x_all[B][2048] */
     uint32_t desc_off;   /* g_io_base offset for q4_moe_batch_exp_t[n_exp] */
     uint32_t y_off;      /* g_io_base offset for y_all[B][2048] */
+    uint32_t dirty_mask; /* bits 0..31: host wrote exps[e].exp_va -> DSP invalidates CDSP L2 */
+    uint32_t accumulate; /* 0 = overwrite y_all, 1 = accumulate onto existing y_all */
 } q4_cmd_moe_batch_t;
 
 typedef struct {
@@ -270,10 +274,17 @@ typedef struct {
     uint32_t bytes;      /* byte length (<= vtcm_dma_scratch size, e.g. 4.5 MiB la_out/fa_o) */
 } q4_cmd_preload_t;
 
+/* CDSP dynamic power modes (backward compatible: 0=idle, 1=prefill Turbo+ with HMX) */
+#define Q4_PWR_IDLE            0u /* DCVS on, HMX OFF, LPM sleep enabled */
+#define Q4_PWR_PREFILL_TURBO   1u /* HMX_TUR + TURBO_PLUS + dcvs=FALSE + 60 GB/s */
+#define Q4_PWR_DECODE_BALANCED 2u /* HMX OFF, TURBO, DCVS_ENABLE=TRUE, 40 GB/s */
+#define Q4_PWR_DECODE_COOL     3u /* HMX OFF, NOM_PLUS, DCVS_ENABLE=TRUE, 28 GB/s */
+#define Q4_PWR_DECODE_ECO      4u /* HMX OFF, NOM, DCVS_ENABLE=TRUE, 20 GB/s */
+
 typedef struct {
     uint32_t op;         /* Q4_OP_PWR_VOTE */
     uint32_t seq;
-    uint32_t mode;       /* 0=idle DCVS release, 1=Turbo+ lock */
+    uint32_t mode;       /* Q4_PWR_IDLE..Q4_PWR_DECODE_ECO (0..4) */
 } q4_cmd_pwr_t;
 
 #define Q4_N5_Q233_MAX_EXP 10u
@@ -341,6 +352,57 @@ typedef struct {
     uint32_t state_fd_sz;   /* byte length in state_fd to flush DSP->Host */
 } q4_cmd_n5_gdp_t;
 
+/* Flags for Q4_OP_Q4_GDN_STEP (q4_cmd_q4_gdn_t.flags) */
+#define Q4_GDN_F_FLUSH_STATE   0x01u /* flush state_fd [state_fd_off..+state_fd_sz] DSP->Host via tx_bufs */
+#define Q4_GDN_F_SYNC_ONLY     0x02u /* skip compute (batch==0); only flush state_fd DSP->Host via tx_bufs */
+#define Q4_GDN_F_INVAL_STATE   0x04u /* host mutated S/conv_state -> CDSP invalidates L2 before HVX read */
+#define Q4_GDN_F_READONLY      0x08u /* do NOT write back updated S or conv_state (e.g. Loop extra pass) */
+#define Q4_GDN_F_SKIP_OUT_PROJ 0x10u /* write y_norm[B][4096] to y_off, skip la_out (for fused out_hc) */
+#define Q4_GDN_F_EXPORT_REPLAY 0x20u /* export replay_qkv[B-1][8192]+conv_snaps[B-1][3][8192] (+optional snap_s_off) */
+#define Q4_GDN_F_S_SEPARATE    0x40u /* write updated S to s_out_va instead of in-place s_in_va */
+
+/* Qwen4 GDN dimensions (30 layers, 16 K-heads x 128, 32 V-heads x 128, FP16 S = 1.0 MiB/layer) */
+#define Q4_GDN_LAYERS          30u
+#define Q4_GDN_DIM             2048u
+#define Q4_GDN_HK              16u
+#define Q4_GDN_HV              32u
+#define Q4_GDN_DK              128u
+#define Q4_GDN_DV              128u
+#define Q4_GDN_QKV_DIM         8192u
+#define Q4_GDN_Z_DIM           4096u
+#define Q4_GDN_AB_DIM          64u   /* per-token a[32] + b[32] */
+#define Q4_GDN_S_BYTES         (Q4_GDN_HV * Q4_GDN_DV * Q4_GDN_DK * 2u) /* 1,048,576 B = 1.0 MiB FP16 */
+#define Q4_GDN_CONV_BYTES      (3u * Q4_GDN_QKV_DIM * 4u)               /*    98,304 B = 96 KiB FP32 */
+#define Q4_GDN_STATE_STRIDE    (Q4_GDN_S_BYTES + Q4_GDN_CONV_BYTES)     /* 1,146,880 B (280 x 4 KiB) */
+#define Q4_GDN_CONST_CONV_OFF  0u
+#define Q4_GDN_CONST_AEXP_OFF  65536u /* float A_exp[32] = -expf(A_log) (128 B) */
+#define Q4_GDN_CONST_DTB_OFF   65664u /* float dt_bias[32] (128 B) */
+#define Q4_GDN_CONST_NORM_OFF  65792u /* uint16_t la_norm[128] BF16 (256 B) */
+#define Q4_GDN_CONST_STRIDE    66560u /* 520 x 128 B per layer */
+
+typedef struct {
+    uint32_t op;            /* Q4_OP_Q4_GDN_STEP = 32 */
+    uint32_t seq;
+    uint32_t batch;         /* B = 1..4 tokens (or 0 when Q4_GDN_F_SYNC_ONLY) */
+    uint32_t flags;         /* Q4_GDN_F_* */
+    uint32_t x_off;         /* g_io_base offset: float x_in[B][2048] (128B aligned) */
+    uint32_t ab_off;        /* g_io_base offset: float ab[B][64] (a[32], b[32] per tok, 128B aligned) */
+    uint32_t y_off;         /* g_io_base offset: float out[B][2048] (or y_norm[B][4096] if SKIP_OUT_PROJ) */
+    uint32_t scratch_off;   /* g_io_base scratch offset for qkv+z+ynorm (0 = auto after y_off) */
+    uint32_t qkv_va;        /* 32-bit DSP VA: Tile32 Q4_g64 la_qkv [8192 x 2048] */
+    uint32_t z_va;          /* 32-bit DSP VA: Tile32 Q4_g64 la_z   [4096 x 2048] */
+    uint32_t out_va;        /* 32-bit DSP VA: Tile32 Q4_g64 la_out [2048 x 4096] (0 allowed if SKIP_OUT_PROJ) */
+    uint32_t s_in_va;       /* 32-bit DSP VA: __fp16 S[32][128][128] (1,048,576 B, 128B aligned, L2-coherent) */
+    uint32_t s_out_va;      /* 32-bit DSP VA: output S (== s_in_va unless Q4_GDN_F_S_SEPARATE) */
+    uint32_t conv_s_va;     /* 32-bit DSP VA: float conv_state[3][8192] (98,304 B, 128B aligned, L2-coherent) */
+    uint32_t const_va;      /* 32-bit DSP VA: packed layer consts (Q4_GDN_CONST_STRIDE bytes) */
+    uint32_t replay_off;    /* optional g_io_base offset (128B aligned) when Q4_GDN_F_EXPORT_REPLAY & B>1 */
+    uint32_t snap_s_off;    /* optional g_io_base offset (128B aligned) for pre-step __fp16 S_in copy */
+    uint32_t state_fd;      /* ION fd of state buffer when Q4_GDN_F_FLUSH_STATE | Q4_GDN_F_SYNC_ONLY */
+    uint32_t state_fd_off;  /* byte offset in state_fd to flush DSP->Host */
+    uint32_t state_fd_sz;   /* byte length in state_fd to flush DSP->Host */
+} q4_cmd_q4_gdn_t;
+
 typedef union {
     struct { uint32_t op; uint32_t seq; } hdr;
     q4_cmd_gemv_t      gemv;
@@ -357,6 +419,7 @@ typedef union {
     q4_cmd_pwr_t       pwr;
     q4_cmd_n5_q233_t   n5_q233;
     q4_cmd_n5_gdp_t    n5_gdp;
+    q4_cmd_q4_gdn_t    q4_gdn;
     uint8_t            raw[128];
 } q4_npu_cmd_t;
 _Static_assert(sizeof(q4_npu_cmd_t) == 128, "FastRPC command packet size");

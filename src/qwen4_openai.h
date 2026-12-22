@@ -1104,13 +1104,15 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
         int disk_n = 0;
         double disk_ms = 0.0;
         uint64_t disk_bytes = 0;
-        if (q4_pc_try_restore(pc_dir, m, &g_srv.mtp, ids, n_ids, 0, &disk_n, &disk_ms, &disk_bytes) && disk_n > 0) {
+        if (q4_pc_try_restore(pc_dir, m, (g_srv.mtp.enabled && !g_srv.mtp.sam_only) ? &g_srv.mtp : NULL, ids, n_ids, 0, &disk_n, &disk_ms, &disk_bytes) && disk_n > 0) {
+            q4_gdn_mark_host_dirty(m);
             cached_tokens = disk_n;
             g_srv.active_state_id[0] = 0;
             HEXA_LOG("[KVCACHE] Restored %d/%d tok from disk in %.1f ms (%.1f MiB)",
                      disk_n, n_ids, disk_ms, (double)disk_bytes / (1024.0 * 1024.0));
         } else {
             q4_state_reset(&m->state, m->layers);
+            q4_gdn_mark_host_dirty(m);
             q4_mtp_reset(&g_srv.mtp);
             g_srv.active_state_id[0] = 0;
             g_srv.oai_n_ids = 0;
@@ -1176,6 +1178,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                                         &g_srv.abort_gen, NULL, NULL);
         if (!atomic_load(&g_srv.abort_gen) && m->state.pos == sys_end_n) {
             double sms = 0.0; uint64_t sbytes = 0;
+            (void)q4_gdn_sync_to_host(m);
             if (q4_pc_save(pc_dir, m, NULL, ids, sys_end_n, &sms, &sbytes) == 0) {
                 HEXA_LOG("[KVCACHE] Saved system prefix %d tok to disk in %.1f ms (%.1f MiB)",
                          sys_end_n, sms, (double)sbytes / (1024.0 * 1024.0));
@@ -1188,12 +1191,13 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
 
     int prefill_start_pos = m->state.pos;
     int use_mtp = (g_srv.mtp_wanted && g_srv.mtp.enabled);
-    int mtp_contiguous = (use_mtp && g_srv.mtp.pos == prefill_start_pos && prefill_n <= Q4_MTP_TAIL_SEED);
+    int mtp_contiguous = (use_mtp && !g_srv.mtp.sam_only && g_srv.mtp.pos == prefill_start_pos && prefill_n <= Q4_MTP_TAIL_SEED);
     int n_tail = (prefill_n < Q4_MTP_TAIL_SEED) ? prefill_n : Q4_MTP_TAIL_SEED;
     int tail_start = prefill_n - n_tail;
 
-    float *all_H = use_mtp ? (float *)malloc((size_t)n_tail * Q4_CD * sizeof(float)) : NULL;
-    if (!all_H) use_mtp = 0;
+    int need_all_h = (use_mtp && !g_srv.mtp.sam_only);
+    float *all_H = need_all_h ? (float *)malloc((size_t)n_tail * Q4_CD * sizeof(float)) : NULL;
+    if (need_all_h && !all_H) use_mtp = 0;
     if (!atomic_load(&g_srv.abort_gen) && prefill_n > 0) {
         q4_prefill_chunked_vis_multi_ex(m, prefill_ids, prefill_n, NULL, 0,
                                         g_srv.logits, all_H, n_tail,
@@ -1316,15 +1320,15 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                 g_srv.mtp.kv_base = g_srv.mtp.pos;
                 g_srv.mtp.kv_len  = 0;
             }
-            mtp_seed_from_tail_vis_multi(m, &g_srv.mtp, prefill_ids, prefill_n, tail_start,
-                                         NULL, 0, all_H, tok, g_srv.logits);
+            mtp_seed_from_tail_vis_multi_ex(m, &g_srv.mtp, prefill_ids, prefill_n, tail_start,
+                                            NULL, 0, all_H, tok, g_srv.logits, (temp > 0.01f) ? 1 : 0);
             if (g_srv.mtp.sam.enabled && (cached_tokens > 0 || sys_split_saved)) {
                 /* Ensure SAM indexes the FULL prompt (including restored/split system prefix) */
                 q4_sam_sync_prefix(&g_srv.mtp.sam, ids, n_ids);
                 q4_sam_push(&g_srv.mtp.sam, tok);
                 int32_t cd[Q4_MTP_MAX_SNAPS];
                 int nc = q4_sam_draft(&g_srv.mtp.sam, cd, g_srv.mtp.snaps.n_snaps);
-                if (nc >= 2 && cd[0] == g_srv.mtp.seed_tok) {
+                if (nc >= 2 && (g_srv.mtp.sam_only || !g_srv.mtp.has_seed || cd[0] == g_srv.mtp.seed_tok)) {
                     for (int i = 0; i < nc; i++) g_srv.mtp.sam_drafts[i] = cd[i];
                     g_srv.mtp.sam_pending = nc;
                 } else {
@@ -1344,17 +1348,22 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
             const int is_loop = (m->loop.loaded && m->loop.mode != Q4_LOOP_OFF);
             srv_dist_t seed_q;
             memset(&seed_q, 0, sizeof(seed_q));
-            if (use_rej) {
+            if (use_rej && !g_srv.mtp.sam_only) {
                 int has_sq = 0;
-                if (g_srv.mtp.has_seed) {
+                if (g_srv.mtp.has_seed || g_srv.mtp.has_seed_x) {
                     q4_top_ent_t dt0[Q4_LM_TOPK];
-                    float Hn_s0[Q4_CD], x_s0[Q4_D];
-                    hc_collapse(m, &g_srv.mtp.final_hc, g_srv.mtp.seed_H, Hn_s0, x_s0, NULL);
-                    mtp_draft_top48(m, &g_srv.mtp, x_s0, g_srv.logits, dt0);
+                    if (g_srv.mtp.has_seed_x) {
+                        mtp_draft_top48(m, &g_srv.mtp, g_srv.mtp.seed_x, g_srv.logits, dt0);
+                    } else {
+                        float Hn_s0[Q4_CD], x_s0[Q4_D];
+                        hc_collapse(m, &g_srv.mtp.final_hc, g_srv.mtp.seed_H, Hn_s0, x_s0, NULL);
+                        mtp_draft_top48(m, &g_srv.mtp, x_s0, g_srv.logits, dt0);
+                    }
                     srv_build_dist_top48(dt0, temp, recent, n_recent, &seed_q);
                     if (seed_q.n > 0) {
                         g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q, &rng);
                         g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
+                        g_srv.mtp.has_seed    = 1;
                         has_sq = 1;
                     }
                 }
@@ -1397,7 +1406,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
 
                 if (!used_sam) {
                     int skip_to_k0 = 0;
-                    if (!g_srv.mtp.has_seed) {
+                    if (g_srv.mtp.sam_only || !g_srv.mtp.has_seed) {
                         skip_to_k0 = 1;
                     } else if (use_rej) {
                         float q_top2 = (seed_q.n > 0 ? seed_q.probs[0] : 0.0f)
@@ -1423,14 +1432,15 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                         int n_next_sam = 0;
                         if (g_srv.mtp.sam.enabled) {
                             q4_sam_push(&g_srv.mtp.sam, next_t);
-                            if (g_srv.mtp.sam.streak >= 1 && !stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
+                            if ((g_srv.mtp.sam_only || g_srv.mtp.sam.streak >= 1) && !stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
                                 n_next_sam = q4_sam_draft(&g_srv.mtp.sam, g_srv.mtp.sam_drafts, g_srv.mtp.snaps.n_snaps);
                             }
                         }
-                        if (n_next_sam > 0) {
+                        if (n_next_sam > 0 || g_srv.mtp.sam_only) {
                             mtp_forward_tokens(m, &g_srv.mtp, &next_t, g_srv.verify_H, 1, NULL, NULL);
                             g_srv.mtp.sam_pending = n_next_sam;
                             g_srv.mtp.has_seed = 0;
+                            g_srv.mtp.has_seed_x = 0;
                         } else {
                             float x_seed[Q4_D];
                             mtp_forward_tokens(m, &g_srv.mtp, &next_t, g_srv.verify_H, 1, x_seed, g_srv.mtp.seed_H);
@@ -1610,7 +1620,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                     if (used_sam) q4_sam_feedback(&g_srv.mtp.sam, K, accepted);
                     if (accepted > 0) q4_sam_push_batch(&g_srv.mtp.sam, drafts, accepted);
                     q4_sam_push(&g_srv.mtp.sam, bonus_tok);
-                    if (g_srv.mtp.sam.streak >= 1 && !stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
+                    if ((g_srv.mtp.sam_only || g_srv.mtp.sam.streak >= 1) && !stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
                         n_next_sam = q4_sam_draft(&g_srv.mtp.sam, g_srv.mtp.sam_drafts, g_srv.mtp.snaps.n_snaps);
                     }
                 }
@@ -1636,11 +1646,12 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
                 n_seed++;
 
                 tok = bonus_tok;
-                if (n_next_sam > 0) {
+                if (n_next_sam > 0 || g_srv.mtp.sam_only) {
                     mtp_forward_tokens(m, &g_srv.mtp, seed_toks, seed_H_in, n_seed, NULL, NULL);
                     g_srv.mtp.round_appended = 0;
                     g_srv.mtp.sam_pending = n_next_sam;
                     g_srv.mtp.has_seed = 0;
+                    g_srv.mtp.has_seed_x = 0;
                 } else {
                     float x_seed[Q4_D];
                     mtp_forward_tokens(m, &g_srv.mtp, seed_toks, seed_H_in, n_seed, x_seed, g_srv.mtp.seed_H);
@@ -1771,7 +1782,8 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
         m->state.pos >= pc_min_toks && m->state.pos >= cached_tokens + pc_min_toks &&
         g_srv.oai_ids && g_srv.oai_n_ids == m->state.pos) {
         double sms = 0.0; uint64_t sbytes = 0;
-        if (q4_pc_save(pc_dir, m, &g_srv.mtp, g_srv.oai_ids, m->state.pos, &sms, &sbytes) == 0) {
+        (void)q4_gdn_sync_to_host(m);
+        if (q4_pc_save(pc_dir, m, (g_srv.mtp.enabled && !g_srv.mtp.sam_only) ? &g_srv.mtp : NULL, g_srv.oai_ids, m->state.pos, &sms, &sbytes) == 0) {
             HEXA_LOG("[KVCACHE] Saved turn checkpoint %d tok to disk in %.1f ms (%.1f MiB)",
                      m->state.pos, sms, (double)sbytes / (1024.0 * 1024.0));
         }

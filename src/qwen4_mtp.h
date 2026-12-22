@@ -25,8 +25,12 @@ typedef struct {
     float  v_s[Q4_FA_HKV][Q4_MTP_PAGE_TOKENS];
 } mtp_kv_page_t;
 
+#define Q4_MTP_INIT_MAGIC  0x4d545031
+
 typedef struct {
     int enabled;
+    int inited;
+    int sam_only;
     dense_file_t dense;
     expert_cache_t experts;
 
@@ -62,7 +66,9 @@ typedef struct {
     float k3_margin_thr; /* adaptive K=3 gate on seed_margin (default 2.6f stock) */
     float k3_third_thr;  /* adaptive K=3 gate on 2nd/3rd draft margin (default 1.2f stock) */
     int user_thr_override; /* 1 if CLI explicitly set --mtp-margin / --k2-margin / --k3-margin */
+    int has_seed_x;
     float ema_accept;
+    float seed_x[Q4_D];
     float seed_H[Q4_CD];
 
     /* Rollback snapshots for main model's DeltaNet/PLE state */
@@ -85,7 +91,7 @@ typedef struct {
 } q4_mtp_t;
 
 static void q4_mtp_reset(q4_mtp_t *mtp) {
-    if (!mtp->enabled) return;
+    if (!mtp || !mtp->enabled) return;
     for (int p = 0; p < Q4_MTP_MAX_PAGES; p++) {
         if (mtp->kv_pages[p]) { free(mtp->kv_pages[p]); mtp->kv_pages[p] = NULL; }
     }
@@ -94,6 +100,7 @@ static void q4_mtp_reset(q4_mtp_t *mtp) {
     mtp->kv_len = 0;
     mtp->round_appended = 0;
     mtp->has_seed = 0;
+    mtp->has_seed_x = 0;
     mtp->seed_tok = 0;
     mtp->seed_margin = 10.0f;
     mtp->ema_accept = 0.80f;
@@ -106,8 +113,79 @@ static void q4_mtp_reset(q4_mtp_t *mtp) {
     }
 }
 
+/* Dynamically drop the ~434 MiB CPU MoE expert pool + dense buffers under RAM/thermal pressure
+ * while keeping the ~2 MiB zero-weight SAM + Lazy-Replay rollback snapshots active! */
+static size_t q4_mtp_unload_weights_keep_sam(q4_mtp_t *mtp) {
+    if (!mtp || (!mtp->enabled && mtp->inited != Q4_MTP_INIT_MAGIC) || mtp->sam_only) return 0;
+    size_t freed_bytes = 0;
+    for (int p = 0; p < Q4_MTP_MAX_PAGES; p++) {
+        if (mtp->kv_pages[p]) {
+            free(mtp->kv_pages[p]);
+            mtp->kv_pages[p] = NULL;
+            freed_bytes += sizeof(mtp_kv_page_t);
+        }
+    }
+    if (mtp->scr_buf) {
+        free(mtp->scr_buf);
+        mtp->scr_buf = NULL;
+        freed_bytes += (size_t)(4 * 7 * Q4_CD) * sizeof(float);
+    }
+    if (mtp->head_id_map_owned && mtp->head_id_map) {
+        free(mtp->head_id_map);
+    }
+    mtp->head_id_map = NULL;
+    mtp->head_id_map_owned = 0;
+    mtp->has_shortlist = 0;
+    mtp->head_cpu_rows = 0;
+    memset(&mtp->head_mat, 0, sizeof(mtp->head_mat));
+
+    if (mtp->inited == Q4_MTP_INIT_MAGIC) {
+        if (mtp->experts.fd_direct >= 0) { close(mtp->experts.fd_direct); mtp->experts.fd_direct = -1; }
+        if (mtp->experts.fd_normal >= 0) { close(mtp->experts.fd_normal); mtp->experts.fd_normal = -1; }
+    }
+    if (mtp->experts.n_slots > 0 && mtp->experts.cpu_pool) {
+        freed_bytes += (size_t)mtp->experts.n_slots * Q4_EXPERT_STRIDE;
+    }
+    expert_cache_shrink_tier2(&mtp->experts, 0);
+    free(mtp->experts.cpu_pool);
+    free(mtp->experts.slots);
+    free(mtp->experts.slot_key);
+    free(mtp->experts.slot_lru);
+    free(mtp->experts.slot_dirty);
+    free(mtp->experts.key_to_slot);
+    free(mtp->experts.key_freq);
+    free(mtp->experts.key_hits);
+    if (!mtp->experts.npu_backed) free(mtp->experts.miss_buf);
+    memset(&mtp->experts, 0, sizeof(mtp->experts));
+    mtp->experts.fd_direct = mtp->experts.fd_normal = mtp->experts.xd.fd = -1;
+
+    if (mtp->dense.base && mtp->dense.base != MAP_FAILED) {
+        munmap(mtp->dense.base, mtp->dense.file_size);
+        freed_bytes += mtp->dense.file_size;
+    }
+    if (mtp->inited == Q4_MTP_INIT_MAGIC && mtp->dense.fd >= 0) {
+        close(mtp->dense.fd);
+    }
+    if (mtp->dense.cpu_arena) {
+        free(mtp->dense.cpu_arena);
+    }
+    free(mtp->dense.ents);
+    memset(&mtp->dense, 0, sizeof(mtp->dense));
+    mtp->dense.fd = -1;
+
+    mtp->has_seed = 0;
+    mtp->has_seed_x = 0;
+    mtp->round_appended = 0;
+    mtp->kv_len = 0;
+    mtp->sam_pending = 0;
+    mtp->sam_only = 1;
+    return freed_bytes / (1024ULL * 1024ULL);
+}
+
 static void q4_mtp_free(q4_mtp_t *mtp) {
-    if (!mtp->enabled) return;
+    if (!mtp) return;
+    const int was_init = (mtp->inited == Q4_MTP_INIT_MAGIC);
+    if (!mtp->enabled && !was_init && !mtp->sam.enabled && mtp->snaps.n_snaps <= 0) return;
     if (mtp->sam.enabled && mtp->sam.sam_rounds > 0) {
         fprintf(stderr, "  [SAM] stats  : rounds=%llu accept=%llu/%llu (%.1f%%) zero_acc=%llu pl_hits=%llu ring_hits=%llu\n",
                 (unsigned long long)mtp->sam.sam_rounds,
@@ -118,15 +196,19 @@ static void q4_mtp_free(q4_mtp_t *mtp) {
                 (unsigned long long)mtp->sam.pl_hits,
                 (unsigned long long)mtp->sam.ring_hits);
     }
-    q4_mtp_reset(mtp);
+    for (int p = 0; p < Q4_MTP_MAX_PAGES; p++) {
+        if (mtp->kv_pages[p]) { free(mtp->kv_pages[p]); mtp->kv_pages[p] = NULL; }
+    }
     q4_sam_free(&mtp->sam);
     free(mtp->sam_verify_H);
     free(mtp->sam_verify_logits);
     q4_mtp_snaps_free(&mtp->snaps);
     if (mtp->head_id_map_owned) free(mtp->head_id_map);
     free(mtp->scr_buf);
-    if (mtp->experts.fd_direct >= 0) close(mtp->experts.fd_direct);
-    if (mtp->experts.fd_normal >= 0) close(mtp->experts.fd_normal);
+    if (was_init) {
+        if (mtp->experts.fd_direct >= 0) close(mtp->experts.fd_direct);
+        if (mtp->experts.fd_normal >= 0) close(mtp->experts.fd_normal);
+    }
     expert_cache_shrink_tier2(&mtp->experts, 0);
     free(mtp->experts.cpu_pool);
     free(mtp->experts.slots);
@@ -136,17 +218,75 @@ static void q4_mtp_free(q4_mtp_t *mtp) {
     free(mtp->experts.key_to_slot);
     free(mtp->experts.key_freq);
     free(mtp->experts.key_hits);
-    free(mtp->experts.miss_buf);
+    if (!mtp->experts.npu_backed) free(mtp->experts.miss_buf);
     if (mtp->dense.base && mtp->dense.base != MAP_FAILED) munmap(mtp->dense.base, mtp->dense.file_size);
-    if (mtp->dense.fd >= 0) close(mtp->dense.fd);
+    if (was_init && mtp->dense.fd >= 0) close(mtp->dense.fd);
     free(mtp->dense.ents);
     free(mtp->dense.cpu_arena);
     memset(mtp, 0, sizeof(*mtp));
+    mtp->dense.fd = mtp->experts.fd_direct = mtp->experts.fd_normal = mtp->experts.xd.fd = -1;
+}
+
+/* Zero-weight SAM-only speculative setup (~2 MiB SAM + ~34 MiB rollback snaps, 0 MiB MTP weights!).
+ * Saves ~466 MiB RAM under tight memory / high thermal load while keeping lossless SAM bursts active. */
+static int q4_mtp_load_sam_only(q4_mtp_t *mtp, q4_model_t *main_m, int max_drafts) {
+    if (!mtp || !main_m) return -1;
+    q4_mtp_free(mtp);
+    memset(mtp, 0, sizeof(*mtp));
+    mtp->inited = Q4_MTP_INIT_MAGIC;
+    mtp->dense.fd = mtp->experts.fd_direct = mtp->experts.fd_normal = mtp->experts.xd.fd = -1;
+
+    int sam_k = Q4_MTP_MAX_SNAPS;
+    const char *env_sam_k = getenv("Q4_SAM_K");
+    if (env_sam_k && env_sam_k[0]) {
+        int v = atoi(env_sam_k);
+        if (v >= 1 && v <= Q4_MTP_MAX_SNAPS) sam_k = v;
+    }
+    int sam_min = 4;
+    const char *env_sam_min = getenv("Q4_SAM_MIN");
+    if (env_sam_min && env_sam_min[0]) {
+        int v = atoi(env_sam_min);
+        if (v >= 2 && v <= 12) sam_min = v;
+    }
+    int sam_cd = 6;
+    const char *env_sam_cd = getenv("Q4_SAM_COOLDOWN");
+    if (env_sam_cd && env_sam_cd[0]) {
+        int v = atoi(env_sam_cd);
+        if (v >= 0 && v <= 32) sam_cd = v;
+    }
+
+    if (max_drafts < 1) max_drafts = 1;
+    if (max_drafts > Q4_MTP_MAX_SNAPS) max_drafts = Q4_MTP_MAX_SNAPS;
+    int snap_k = (sam_k > max_drafts) ? sam_k : max_drafts;
+    if (snap_k > Q4_MTP_MAX_SNAPS) snap_k = Q4_MTP_MAX_SNAPS;
+
+    q4_mtp_snaps_init(&mtp->snaps, main_m->layers, snap_k);
+    if (q4_sam_init(&mtp->sam, sam_k, sam_min, sam_cd) != 0) {
+        q4_mtp_free(mtp);
+        return -2;
+    }
+    mtp->sam_verify_H = (float *)malloc((size_t)(Q4_MTP_MAX_SNAPS + 1) * Q4_CD * sizeof(float));
+    mtp->seed_margin = 10.0f;
+    mtp->margin_thr = 0.40f;
+    mtp->k2_margin_thr = 1.8f;
+    mtp->k2_second_thr = 0.8f;
+    mtp->k3_margin_thr = 2.6f;
+    mtp->k3_third_thr  = 1.2f;
+    mtp->ema_accept = 0.80f;
+    mtp->sam_only = 1;
+    mtp->enabled = 1;
+    fprintf(stderr, "[MTP] Loaded SAM-only zero-weight drafter (0 MB MTP weights, snaps=%d, sam=K%d/min%d/cd%d | MemAvail=%ld MB)\n",
+            mtp->snaps.n_snaps, mtp->sam.max_k, mtp->sam.min_match, mtp->sam.miss_cooldown, get_mem_avail_mb());
+    return 0;
 }
 
 static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int mtp_cache_mb, int max_drafts) {
+    if (!mtp || !main_m) return -1;
+    if (mtp_cache_mb <= 0) return q4_mtp_load_sam_only(mtp, main_m, max_drafts);
+    q4_mtp_free(mtp);
     memset(mtp, 0, sizeof(*mtp));
-    mtp->dense.fd = mtp->experts.fd_direct = mtp->experts.fd_normal = -1;
+    mtp->inited = Q4_MTP_INIT_MAGIC;
+    mtp->dense.fd = mtp->experts.fd_direct = mtp->experts.fd_normal = mtp->experts.xd.fd = -1;
 
     char p_dense[512], p_exp[512];
     snprintf(p_dense, sizeof(p_dense), "%s/qwen4_mtp_dense_q4.bin", dir);
@@ -160,7 +300,7 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
 
     /* F2a-5: Load 29.7 MiB MTP dense weights directly into a single 32 MiB rpcmem chunk when NPU enabled
      * (replaces cpu_arena -> +2 MiB net RAM, packs 4-bit shared_expert contiguously for Hexagon v79!) */
-    if (dense_parse_header(&mtp->dense, p_dense) != 0) return -2;
+    if (dense_parse_header(&mtp->dense, p_dense) != 0) { q4_mtp_free(mtp); return -2; }
     size_t tot = 0;
     for (int i = 0; i < mtp->dense.n_ents; i++) tot += (mtp->dense.ents[i].size + 127ULL) & ~127ULL;
 
@@ -186,7 +326,7 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
         for (int k = 0; k < 9; k++) {
             char nm[160];
             snprintf(nm, sizeof(nm), "mtp.layers.0.mlp.shared_expert.%s", sh_suf[k]);
-            int idx = dense_find_idx(&mtp->dense, nm);
+            int idx = dense_find_idx_opt(&mtp->dense, nm);
             if (idx < 0 || mtp->dense.ents[idx].size != sh_sz[k]) { pack_sh = 0; break; }
             sh_idx[k] = idx;
         }
@@ -219,7 +359,7 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
 #endif
     if (!mtp_npu_mapped) {
         mtp->dense.cpu_arena = (uint8_t *)aligned_alloc(128, tot + 256);
-        if (!mtp->dense.cpu_arena) return -3;
+        if (!mtp->dense.cpu_arena) { q4_mtp_free(mtp); return -3; }
         size_t off = 0;
         for (int i = 0; i < mtp->dense.n_ents; i++) {
             dense_ent_t *e = &mtp->dense.ents[i];
@@ -242,9 +382,9 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
         eff_mtp_mb = 200;
     }
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (expert_cache_init(&mtp->experts, p_exp, eff_mtp_mb, NULL) != 0) return -4;
+    if (expert_cache_init(&mtp->experts, p_exp, eff_mtp_mb, NULL) != 0) { q4_mtp_free(mtp); return -4; }
 #else
-    if (expert_cache_init(&mtp->experts, p_exp, eff_mtp_mb) != 0) return -4;
+    if (expert_cache_init(&mtp->experts, p_exp, eff_mtp_mb) != 0) { q4_mtp_free(mtp); return -4; }
 #endif
     if (pin_all_mtp && mtp->experts.n_slots >= Q4_N_EXPERTS && mtp->experts.cpu_pool) {
         /* Bulk sequential pre-load of all 256 MTP experts (~120 ms on UFS 4.0) -> 100% RAM hit from token 1! */
@@ -310,6 +450,11 @@ static int q4_mtp_load(q4_mtp_t *mtp, q4_model_t *main_m, const char *dir, int m
     mtp->final_hc.hc_norm_va = dense_find_va(&mtp->dense, "mtp.hyper_connection_mixer.hc_norm.weight");
     mtp->final_hc.down    = dense_qmat(&mtp->dense, "mtp.hyper_connection_mixer.input_mix_weight_down", 256, 8192, 8, 64);
     mtp->final_hc.up      = dense_qmat(&mtp->dense, "mtp.hyper_connection_mixer.input_mix_weight_up",   8192, 256, 8, 64);
+    if (mtp->dense.missing_tensors > 0) {
+        HEXA_LOG("FATAL: %d required MTP dense tensor(s) missing; aborting MTP load", mtp->dense.missing_tensors);
+        q4_mtp_free(mtp);
+        return -2;
+    }
 
     int sam_on = 1;
     const char *env_sam = getenv("Q4_SAM");
@@ -874,8 +1019,9 @@ static void mtp_run_moe_batch(q4_model_t *m, q4_mtp_t *mtp, const float *x_all, 
                 uexps[ui].cache_slot = -1;
             }
             int p = uexps[ui].n_toks++;
-            uexps[ui].tok_idx[p] = (uint8_t)b;
-            uexps[ui].tok_w[p]   = top_w[k];
+            uexps[ui].tok_idx[p]  = (uint8_t)b;
+            uexps[ui].tok_rank[p] = (uint8_t)k;
+            uexps[ui].tok_w[p]    = top_w[k];
         }
     }
 
@@ -1036,6 +1182,17 @@ static void mtp_forward_tokens_vis_multi_ex(q4_model_t *m, q4_mtp_t *mtp, const 
                                             const q4_vis_inject_t *vis_arr, int n_vis, int vis_shift,
                                             const int (*pos3d)[3],
                                             float *last_x_out, float *last_H_out) {
+    if (!mtp || !mtp->enabled || N <= 0) return;
+    if (mtp->sam_only) {
+        mtp->pos += N;
+        mtp->kv_base = mtp->pos;
+        mtp->kv_len = 0;
+        mtp->has_seed = 0;
+        mtp->has_seed_x = 0;
+        if (last_x_out) memset(last_x_out, 0, Q4_D * sizeof(float));
+        if (last_H_out) memset(last_H_out, 0, Q4_CD * sizeof(float));
+        return;
+    }
     int has_vis = q4_vis_has_any(vis_arr, n_vis);
     int off = 0;
     while (off < N) {
@@ -1169,36 +1326,65 @@ static void mtp_forward_tokens(q4_model_t *m, q4_mtp_t *mtp, const int32_t *toks
 
 /* Seed MTP after prompt prefill from tail slice [tail_start .. n_ids-1] paired with tail_H[0 .. n_tail-1].
  * Computes exact 3D MRoPE positions across 1..N images so post-image MTP has zero RoPE drift! */
-static void mtp_seed_from_tail_vis_multi(q4_model_t *m, q4_mtp_t *mtp, const int32_t *ids, int n_ids,
-                                         int tail_start, const q4_vis_inject_t *vis_arr, int n_vis,
-                                         const float *tail_H, int32_t bonus_tok, float *logits_scratch) {
+static void mtp_seed_from_tail_vis_multi_ex(q4_model_t *m, q4_mtp_t *mtp, const int32_t *ids, int n_ids,
+                                            int tail_start, const q4_vis_inject_t *vis_arr, int n_vis,
+                                            const float *tail_H, int32_t bonus_tok, float *logits_scratch,
+                                            int skip_argmax) {
     int n_tail = n_ids - tail_start;
-    if (!mtp->enabled || n_tail <= 0) return;
+    if (!mtp || !mtp->enabled || n_tail <= 0) return;
+    if (mtp->sam_only) {
+        mtp->pos = m->state.pos;
+        mtp->kv_base = mtp->pos;
+        mtp->kv_len = 0;
+        mtp->has_seed = 0;
+        mtp->has_seed_x = 0;
+        mtp->round_appended = 0;
+        if (mtp->sam.enabled) {
+            q4_sam_push_batch(&mtp->sam, ids, n_ids);
+            q4_sam_push(&mtp->sam, bonus_tok);
+            int32_t cd[Q4_MTP_MAX_SNAPS];
+            int nc = q4_sam_draft(&mtp->sam, cd, mtp->snaps.n_snaps);
+            if (nc >= 1) {
+                for (int i = 0; i < nc; i++) mtp->sam_drafts[i] = cd[i];
+                mtp->sam_pending = nc;
+            } else {
+                mtp->sam_pending = 0;
+            }
+        }
+        return;
+    }
     int32_t *shifted = (int32_t *)malloc((size_t)n_tail * sizeof(int32_t));
+    if (!shifted) return;
     for (int i = 0; i < n_tail - 1; i++) shifted[i] = ids[tail_start + i + 1];
     shifted[n_tail - 1] = bonus_tok;
 
     int (*pos3d)[3] = NULL;
     if (q4_vis_has_any(vis_arr, n_vis)) {
         pos3d = (int (*)[3])malloc((size_t)n_tail * 3 * sizeof(int));
-        int delta_add = 0;
-        for (int k = 0; k < n_vis; k++) {
-            if (!vis_arr[k].emb || vis_arr[k].n_vis <= 0) continue;
-            int max_hw = (vis_arr[k].gh > vis_arr[k].gw) ? vis_arr[k].gh : vis_arr[k].gw;
-            delta_add += (max_hw - vis_arr[k].n_vis);
+        if (pos3d) {
+            int delta_add = 0;
+            for (int k = 0; k < n_vis; k++) {
+                if (!vis_arr[k].emb || vis_arr[k].n_vis <= 0) continue;
+                int max_hw = (vis_arr[k].gh > vis_arr[k].gw) ? vis_arr[k].gh : vis_arr[k].gw;
+                delta_add += (max_hw - vis_arr[k].n_vis);
+            }
+            int prompt_start_pos = m->state.pos - n_ids;
+            int old_base_rpos = prompt_start_pos + (m->state.rope_delta - delta_add);
+            (void)q4_fill_pos3d_multi(pos3d, n_ids, tail_start, n_tail, old_base_rpos, vis_arr, n_vis);
         }
-        int prompt_start_pos = m->state.pos - n_ids;
-        int old_base_rpos = prompt_start_pos + (m->state.rope_delta - delta_add);
-        (void)q4_fill_pos3d_multi(pos3d, n_ids, tail_start, n_tail, old_base_rpos, vis_arr, n_vis);
     }
 
-    float x_last[Q4_D];
-    mtp_forward_tokens_vis_multi_ex(m, mtp, shifted, tail_H, n_tail, vis_arr, n_vis, tail_start + 1, pos3d, x_last, mtp->seed_H);
+    mtp_forward_tokens_vis_multi_ex(m, mtp, shifted, tail_H, n_tail, vis_arr, n_vis, tail_start + 1, pos3d, mtp->seed_x, mtp->seed_H);
+    mtp->has_seed_x = 1;
     free(pos3d);
     free(shifted);
 
-    mtp_draft_argmax(m, mtp, x_last, logits_scratch, &mtp->seed_tok, &mtp->seed_margin);
-    mtp->has_seed = 1;
+    if (!skip_argmax) {
+        mtp_draft_argmax(m, mtp, mtp->seed_x, logits_scratch, &mtp->seed_tok, &mtp->seed_margin);
+        mtp->has_seed = 1;
+    } else {
+        mtp->has_seed = 0;
+    }
     mtp->round_appended = 0;
 
     if (mtp->sam.enabled) {
@@ -1206,13 +1392,19 @@ static void mtp_seed_from_tail_vis_multi(q4_model_t *m, q4_mtp_t *mtp, const int
         q4_sam_push(&mtp->sam, bonus_tok);
         int32_t cd[Q4_MTP_MAX_SNAPS];
         int nc = q4_sam_draft(&mtp->sam, cd, mtp->snaps.n_snaps);
-        if (nc >= 2 && cd[0] == mtp->seed_tok) {
+        if (nc >= 2 && (!mtp->has_seed || cd[0] == mtp->seed_tok)) {
             for (int i = 0; i < nc; i++) mtp->sam_drafts[i] = cd[i];
             mtp->sam_pending = nc;
         } else {
             mtp->sam_pending = 0;
         }
     }
+}
+
+static void mtp_seed_from_tail_vis_multi(q4_model_t *m, q4_mtp_t *mtp, const int32_t *ids, int n_ids,
+                                         int tail_start, const q4_vis_inject_t *vis_arr, int n_vis,
+                                         const float *tail_H, int32_t bonus_tok, float *logits_scratch) {
+    mtp_seed_from_tail_vis_multi_ex(m, mtp, ids, n_ids, tail_start, vis_arr, n_vis, tail_H, bonus_tok, logits_scratch, 0);
 }
 
 static void mtp_seed_from_tail_vis(q4_model_t *m, q4_mtp_t *mtp, const int32_t *ids, int n_ids,
@@ -1302,14 +1494,15 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
             }
 
             double td1 = now_s();
-            if (n_next_sam > 0) {
+            if (n_next_sam > 0 || mtp->sam_only) {
                 mtp_forward_tokens(m, mtp, &bonus_tok, verify_H, 1, NULL, NULL);
                 mtp->sam_pending = n_next_sam;
                 mtp->has_seed = 0;
+                mtp->has_seed_x = 0;
             } else {
-                float x_seed[Q4_D];
-                mtp_forward_tokens(m, mtp, &bonus_tok, verify_H, 1, x_seed, mtp->seed_H);
-                mtp_draft_argmax(m, mtp, x_seed, verify_logits, &mtp->seed_tok, &mtp->seed_margin);
+                mtp_forward_tokens(m, mtp, &bonus_tok, verify_H, 1, mtp->seed_x, mtp->seed_H);
+                mtp->has_seed_x = 1;
+                mtp_draft_argmax(m, mtp, mtp->seed_x, verify_logits, &mtp->seed_tok, &mtp->seed_margin);
                 mtp->has_seed = 1;
                 mtp->sam_pending = 0;
                 if (mtp->sam.enabled && bonus_tok != Q4_TOK_EOS && bonus_tok != Q4_TOK_IM_END) {
@@ -1414,6 +1607,7 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     /* 4. Exact 0-ULP Lazy-Replay rollback of main model if accepted < K */
     if (accepted < K) {
         q4_mtp_restore_snap(&m->state, m->layers, &m->pool, &mtp->snaps, accepted, start_pos + accepted + 1);
+        q4_gdn_mark_host_dirty(m);
     }
     mtp->verify_time_s += now_s() - tv0;
 
@@ -1449,14 +1643,15 @@ static int mtp_speculative_step_greedy(q4_model_t *m, q4_mtp_t *mtp, int K,
     memcpy(sync_H + (size_t)n_sync * Q4_CD, vh_use + (size_t)accepted * Q4_CD, Q4_CD * sizeof(float));
     n_sync++;
 
-    if (n_next_sam > 0) {
+    if (n_next_sam > 0 || mtp->sam_only) {
         mtp_forward_tokens(m, mtp, sync_toks, sync_H, n_sync, NULL, NULL);
         mtp->sam_pending = n_next_sam;
         mtp->has_seed = 0;
+        mtp->has_seed_x = 0;
     } else {
-        float x_seed[Q4_D];
-        mtp_forward_tokens(m, mtp, sync_toks, sync_H, n_sync, x_seed, mtp->seed_H);
-        mtp_draft_argmax(m, mtp, x_seed, verify_logits, &mtp->seed_tok, &mtp->seed_margin);
+        mtp_forward_tokens(m, mtp, sync_toks, sync_H, n_sync, mtp->seed_x, mtp->seed_H);
+        mtp->has_seed_x = 1;
+        mtp_draft_argmax(m, mtp, mtp->seed_x, verify_logits, &mtp->seed_tok, &mtp->seed_margin);
         mtp->has_seed = 1;
         mtp->sam_pending = 0;
         if (mtp->sam.enabled && bonus_tok != Q4_TOK_EOS && bonus_tok != Q4_TOK_IM_END) {

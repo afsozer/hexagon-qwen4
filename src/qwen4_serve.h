@@ -62,6 +62,9 @@ typedef struct {
     int  loop_mode; /* Q4_LOOP_OFF/AUTO/T2/T3 (persisted across idle unload/reload) */
     q4_model_t model;
     q4_mtp_t   mtp;
+    int        q4_hot_dirty;
+    float      q4_loop_base_tau1;
+    float      base_router_bias;
     int        is_inkling2;
     ik_model_t ik_model;
     int        is_nemo5;
@@ -99,12 +102,71 @@ static inline void srv_n5_cdsp_power(n5_model_t *m, int turbo) {
 #endif
 }
 
+static inline const char *srv_q4_profile_str(int p) {
+    if (p == 0) return "cool";
+    if (p == 2) return "turbo";
+    return "balanced";
+}
+
+static inline uint32_t srv_q4_pick_decode_pwr(void) {
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (g_q4_perf_profile == 0 || g_q4_thermal_status >= 4 ||
+        g_q4_battery_c >= 43.0f || g_q4_thermal_headroom_pct <= 25) {
+        return Q4_PWR_DECODE_ECO;
+    }
+    if (g_q4_thermal_status >= 2 || g_q4_battery_c >= 40.0f ||
+        g_q4_thermal_headroom_pct <= 55) {
+        return Q4_PWR_DECODE_COOL;
+    }
+    return Q4_PWR_DECODE_BALANCED;
+#else
+    return 0u;
+#endif
+}
+
+static inline uint32_t srv_q4_pick_prefill_pwr(void) {
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (g_q4_perf_profile == 0 || g_q4_thermal_status >= 4 ||
+        g_q4_battery_c >= 43.5f || g_q4_thermal_headroom_pct <= 20) {
+        return Q4_PWR_DECODE_BALANCED;
+    }
+    return Q4_PWR_PREFILL_TURBO;
+#else
+    return 1u;
+#endif
+}
+
+static inline void srv_q4_cdsp_power_mode(q4_model_t *m, uint32_t mode) {
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m && m->npu.enabled) (void)npu_set_power_mode(&m->npu, mode);
+#else
+    (void)m; (void)mode;
+#endif
+}
+
 static inline void srv_q4_cdsp_power(q4_model_t *m, int turbo) {
 #ifdef Q4_HAS_HEXAGON_NPU
-    if (m && m->npu.enabled) q4_npu_set_power(&m->npu, turbo);
+    srv_q4_cdsp_power_mode(m, turbo ? Q4_PWR_PREFILL_TURBO : Q4_PWR_IDLE);
 #else
     (void)m; (void)turbo;
 #endif
+}
+
+static void srv_q4_apply_profile_tunables_locked(void) {
+    /* Cache-aware router bias is strictly opt-in under Serin (cool) profile only; preserve CLI --router-bias otherwise. */
+    g_moe_router_bias = (g_q4_perf_profile == 0)
+        ? ((g_srv.base_router_bias > 0.16f) ? g_srv.base_router_bias : 0.16f)
+        : g_srv.base_router_bias;
+    if (g_srv.loaded && !g_srv.is_nemo5 && !g_srv.is_inkling2 &&
+        g_srv.model.loop.loaded && g_srv.q4_loop_base_tau1 > 0.0f) {
+        float scale = 1.0f;
+        if (g_q4_perf_profile == 0 || g_q4_thermal_status >= 3 || g_q4_battery_c >= 42.0f) {
+            scale = 1.25f;
+        } else if (g_q4_thermal_status >= 2 || g_q4_battery_c >= 40.0f) {
+            scale = 1.12f;
+        }
+        g_srv.model.loop.tau_p1 = g_srv.q4_loop_base_tau1 * scale;
+    }
 }
 
 /* ---------------- Q4ST v4 Split Mutable State + Append-Only .kvlog ---------------- */
@@ -707,12 +769,13 @@ static int srv_kvlog_write_range(int kfd, const q4_state_t *st, int p_start, int
 static int srv_state_save_file_ex(q4_model_t *m, const q4_mtp_t *mtp, const char *path,
                                   const char *rotate_prev_path, size_t *bytes_out) {
     q4_state_t *st = &m->state;
+    (void)q4_gdn_sync_to_host(m);
     if (st->kvlog_epoch == 0) st->kvlog_epoch = q4_new_kvlog_epoch();
 
     int n_fa_pages   = (st->pos + Q4_KV_PAGE_TOKENS - 1) / Q4_KV_PAGE_TOKENS;
     if (n_fa_pages > Q4_KV_MAX_PAGES) n_fa_pages = Q4_KV_MAX_PAGES;
     int n_qsa_blocks = st->pos / Q4_QSA_BLOCK;
-    int has_mtp = (mtp && mtp->enabled && mtp->pos == st->pos && mtp->kv_len > 0);
+    int has_mtp = (mtp && mtp->enabled && !mtp->sam_only && mtp->pos == st->pos && mtp->kv_len > 0);
     int mtp_pages = has_mtp ? ((mtp->kv_len + Q4_MTP_PAGE_TOKENS - 1) / Q4_MTP_PAGE_TOKENS) : 0;
     if (mtp_pages > Q4_MTP_MAX_PAGES) mtp_pages = Q4_MTP_MAX_PAGES;
 
@@ -902,7 +965,7 @@ static int srv_state_load_file(q4_model_t *m, q4_mtp_t *mtp, const char *path) {
     }
     if (!err) err = srv_read_all_fd(fd, st->qsa_pending_k, sizeof(st->qsa_pending_k));
     if (!err) err = srv_read_all_fd(fd, st->qsa_blk_pos3d, sizeof(st->qsa_blk_pos3d));
-    if (hdr.has_mtp && mtp && mtp->enabled && !err && hdr.mtp_pages <= Q4_MTP_MAX_PAGES &&
+    if (hdr.has_mtp && mtp && mtp->enabled && !mtp->sam_only && !err && hdr.mtp_pages <= Q4_MTP_MAX_PAGES &&
         hdr.mtp_kv_len >= 0 && hdr.mtp_kv_len <= Q4_MTP_RING_CAP) {
         err = srv_read_all_fd(fd, mtp->seed_H, sizeof(mtp->seed_H));
         for (int p = 0; p < hdr.mtp_pages && !err; p++) {
@@ -958,6 +1021,7 @@ static int srv_state_load_file(q4_model_t *m, q4_mtp_t *mtp, const char *path) {
 
     if (err != 0) {
         q4_state_reset(st, m->layers);
+        q4_gdn_mark_host_dirty(m);
         if (mtp && mtp->enabled) q4_mtp_reset(mtp);
         return -3;
     }
@@ -968,6 +1032,7 @@ static int srv_state_load_file(q4_model_t *m, q4_mtp_t *mtp, const char *path) {
     st->kvlog_synced_pos = hdr.pos;
     st->kvlog_file_off   = hdr.kvlog_valid_bytes;
     snprintf(st->kvlog_path, sizeof(st->kvlog_path), "%s", kvpath);
+    q4_gdn_mark_host_dirty(m);
     return 0;
 }
 
@@ -1031,6 +1096,8 @@ static void q4_model_free(q4_model_t *m) {
     free(m->dense.lm_perm);
     free(m->dense.lm_inv_perm);
     free(m->dense.lm_cpu_buf);
+    q4_lm_cs_free(&m->dense);
+    q4_engram_cache_free(m);
 
     if (m->fd_embed >= 0) close(m->fd_embed);
     if (m->fd_engram >= 0) close(m->fd_engram);
@@ -1165,19 +1232,49 @@ static int srv_ensure_loaded_locked(void) {
     /* NOTE: q4_model_load spawns cpu_pool worker threads holding &m->pool,
      * so we MUST load directly into &g_srv.model (never a stack temp!).
      * g_srv.busy == 1 already protects &g_srv.model from concurrent access. */
+    int q4_threads = g_srv.nthreads;
+#ifdef __ANDROID__
+    if (g_srv.use_npu && q4_threads > 6) q4_threads = 6;
+#endif
+    long avail_pre = get_mem_avail_mb();
+    int want_mtp_load = (g_srv.mtp_wanted &&
+                         avail_pre >= 2700L &&
+                         g_q4_thermal_status < 3 &&
+                         g_q4_perf_profile != 0);
+    g_q4_init_extra_reserve_mb = 220u + (want_mtp_load ? 470u : 0u);
     pthread_mutex_unlock(&g_srv.mu);
-    int rc = q4_model_load(&g_srv.model, g_srv.dir, g_srv.dense_name, g_srv.nthreads,
+    int rc = q4_model_load(&g_srv.model, g_srv.dir, g_srv.dense_name, q4_threads,
                            g_srv.cache_mb, g_srv.max_seq, g_srv.use_npu, g_srv.npu_moe_only);
+    g_q4_init_extra_reserve_mb = 0u;
     int mtp_rc = -1;
     if (rc == 0) {
-        /* F2a: Pin 100% of all 256 MTP experts (432 MiB) + 2 snapshots for dynamic K=0/1/2,
-         * then attach elastic Tier-2 64-bit Host-RAM (APK keeps >=1000 MB for MagicOS iAwareR; CLI >=750 MB)! */
+        /* F2a: Reserve state (+ MTP when enabled) BEFORE Tier-1 ION allocation, then attach elastic
+         * Tier-2 Host-RAM (APK keeps >=1050 MB for MagicOS iAwareR; CLI >=750 MB)! */
         g_srv.model.t2_mem_floor_mb = g_srv.standalone_npu ? 950 : 750;
         snprintf(g_srv.model.kvswap_dir, sizeof(g_srv.model.kvswap_dir), "%s", g_srv.state_dir);
-        mtp_rc = q4_mtp_load(&g_srv.mtp, &g_srv.model, g_srv.dir, 434, 2);
-        expert_cache_attach_tier2(&g_srv.model.experts,
-                                  g_srv.standalone_npu ? 512 : 1024,
-                                  g_srv.standalone_npu ? 1000 : 750);
+        long avail_post = get_mem_avail_mb();
+        if (want_mtp_load && avail_post < 1450L) {
+            HEXA_LOG("[HEXA-SRV] Post-load MemAvail=%ldMB < 1450MB -> downgrading CPU-MTP to SAM-only", avail_post);
+            want_mtp_load = 0;
+        }
+        if (want_mtp_load) {
+            mtp_rc = q4_mtp_load(&g_srv.mtp, &g_srv.model, g_srv.dir, 434, 2);
+        } else {
+            HEXA_LOG("[HEXA-SRV] Skipping 434 MiB CPU-MTP (wanted=%d avail_pre=%ldMB avail_post=%ldMB thermal=%d profile=%s)",
+                     g_srv.mtp_wanted, avail_pre, avail_post, g_q4_thermal_status, srv_q4_profile_str(g_q4_perf_profile));
+        }
+        if (mtp_rc != 0 && get_mem_avail_mb() >= 1200L) {
+            if (q4_mtp_load_sam_only(&g_srv.mtp, &g_srv.model, 2) == 0) {
+                HEXA_LOG("[HEXA-SRV] SAM-only speculative mode active (~2 MiB SAM + ~34 MiB snaps, 0 MiB MTP weights)");
+            }
+        }
+        long t2_avail = get_mem_avail_mb();
+        int t2_budget = g_srv.standalone_npu ? (int)(t2_avail - 1050L) : 1024;
+        if (t2_budget < 0) t2_budget = 0;
+        if (t2_budget > 0) {
+            expert_cache_attach_tier2(&g_srv.model.experts, t2_budget,
+                                      g_srv.standalone_npu ? 1000 : 750);
+        }
         if ((g_ec_prewarm || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u) {
             char hpath[512];
             snprintf(hpath, sizeof(hpath), "%s/hot_%08x.bin", g_srv.state_dir, g_srv.model_fp);
@@ -1189,6 +1286,7 @@ static int srv_ensure_loaded_locked(void) {
             if (q4_loop_load(&g_srv.model.loop, lpath, g_srv.model.layers) == 0) {
                 g_srv.model.loop.mode = g_srv.loop_mode;
                 g_srv.model.loop.prompt_tail_w = 1;
+                g_srv.q4_loop_base_tau1 = g_srv.model.loop.tau_p1;
                 HEXA_LOG("[HEXA-SRV] Loop sidecar loaded (%.1f MiB, core=L%d..%d, T=%d, tau=%.3f/%.3f)",
                          (double)g_srv.model.loop.mmap_sz / (1024.0 * 1024.0),
                          g_srv.model.loop.core_start, g_srv.model.loop.core_end - 1,
@@ -1203,20 +1301,22 @@ static int srv_ensure_loaded_locked(void) {
         HEXA_LOG("[HEXA-SRV] q4_model_load failed rc=%d (dir=%s)", rc, g_srv.dir);
         return rc;
     }
+    g_srv.q4_hot_dirty = 0;
     if (!g_srv.logits)   g_srv.logits   = (float *)malloc((size_t)(Q4_MTP_MAX_SNAPS + 1) * Q4_VOCAB * sizeof(float));
     if (!g_srv.verify_H) g_srv.verify_H = (float *)malloc((size_t)(Q4_MTP_MAX_SNAPS + 1) * Q4_CD    * sizeof(float));
-    if (mtp_rc != 0) {
-        HEXA_LOG("[HEXA-SRV] MTP weights not found in %s (continuing without MTP)", g_srv.dir);
+    if (want_mtp_load && mtp_rc != 0) {
+        HEXA_LOG("[HEXA-SRV] MTP weights not found in %s (continuing with sam_only=%d)", g_srv.dir, g_srv.mtp.sam_only);
     }
-    HEXA_LOG("[HEXA-SRV] Model ready: cache=%d slots (t1=%d t2=%d) mtp=%d (slots=%d) shortlist=%d MemAvail=%ld MB",
-             g_srv.model.experts.n_slots, g_srv.model.experts.n_tier1,
+    HEXA_LOG("[HEXA-SRV] Model ready: threads=%d cache=%d slots (t1=%d t2=%d) mtp=%d (slots=%d) sam_only=%d shortlist=%d MemAvail=%ld MB",
+             q4_threads, g_srv.model.experts.n_slots, g_srv.model.experts.n_tier1,
              g_srv.model.experts.n_slots - g_srv.model.experts.n_tier1,
-             g_srv.mtp.enabled, g_srv.mtp.experts.n_slots,
+             g_srv.mtp.enabled && !g_srv.mtp.sam_only, g_srv.mtp.experts.n_slots, g_srv.mtp.sam_only,
              g_srv.mtp.has_shortlist ? g_srv.mtp.head_mat.out_dim : 0, get_mem_avail_mb());
     g_srv.loaded = 1;
     g_srv.last_active_s = now_s();
+    srv_q4_apply_profile_tunables_locked();
     cpu_pool_set_active(&g_srv.model.pool, 0);
-    srv_q4_cdsp_power(&g_srv.model, 0);
+    srv_q4_cdsp_power_mode(&g_srv.model, Q4_PWR_IDLE);
     return 0;
 }
 
@@ -1255,7 +1355,9 @@ static void srv_unload_locked(void) {
             char hpath[512];
             snprintf(hpath, sizeof(hpath), "%s/hot_%08x.bin", g_srv.state_dir, g_srv.model_fp);
             ec_save_hot_experts_path(&g_srv.model.experts, hpath, 512);
+            g_srv.q4_hot_dirty = 0;
         }
+        g_srv.q4_loop_base_tau1 = 0.0f;
         q4_mtp_free(&g_srv.mtp);
         q4_model_free(&g_srv.model);
     }
@@ -1849,7 +1951,7 @@ static int srv_apply_system_prompt(q4_model_t *m, const char *sys_prompt, int th
         ns += q4_tok_encode(&m->tok, "\n", sids + ns, 8192 - ns);
     }
 
-    int use_mtp_sys = (g_srv.mtp.enabled && g_srv.mtp.pos == 0);
+    int use_mtp_sys = (g_srv.mtp.enabled && !g_srv.mtp.sam_only && g_srv.mtp.pos == 0);
     int n_sys_tail = (ns < Q4_MTP_TAIL_SEED) ? ns : Q4_MTP_TAIL_SEED;
     int sys_tail_start = ns - n_sys_tail;
     float *sys_H = use_mtp_sys ? (float *)malloc((size_t)n_sys_tail * Q4_CD * sizeof(float)) : NULL;
@@ -3127,6 +3229,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     m->lm_topk_hint = Q4_LM_TOPK;
     if (reset) {
         q4_state_reset(&m->state, m->layers);
+        q4_gdn_mark_host_dirty(m);
         q4_mtp_reset(&g_srv.mtp);
         g_srv.has_autosave = 0;
         g_srv.active_state_id[0] = 0;
@@ -3145,6 +3248,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
             /* Checkpoint missing, corrupt, or from a different model: never keep stale KV or active_state_id */
             if (m->state.pos > 0) {
                 q4_state_reset(&m->state, m->layers);
+                q4_gdn_mark_host_dirty(m);
                 q4_mtp_reset(&g_srv.mtp);
             }
             g_srv.active_state_id[0] = 0;
@@ -3172,8 +3276,10 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         m->loop.stat_tokens = m->loop.stat_p1 = m->loop.stat_p2 = m->loop.stat_p3 = 0;
         m->loop.stat_sidecar_s = 0.0;
     }
+    atomic_store(&g_srv.force_answer, 0);
+    srv_q4_apply_profile_tunables_locked();
     pthread_mutex_unlock(&g_srv.mu);
-    srv_q4_cdsp_power(m, 1);
+    srv_q4_cdsp_power_mode(m, srv_q4_pick_prefill_pwr());
 
     /* Ensure pre-turn checkpoint exists on disk for Turn 2+ (before mutating KV), and clear stale .prev on Turn 1.
      * Actual rotation happens atomically via rename(sp, prev_sp) inside srv_state_save_file_ex (SELinux-safe, 0 B copy). */
@@ -3344,6 +3450,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
 
     if (m->state.pos + n_ids + 64 >= m->state.max_seq) {
         q4_state_reset(&m->state, m->layers);
+        q4_gdn_mark_host_dirty(m);
         q4_mtp_reset(&g_srv.mtp);
     }
     /* F2a: Proactive 64 MiB step Tier-2 Host-RAM shrink whenever MemAvail drops below LMK floor (zero fastrpc_munmap!) */
@@ -3354,7 +3461,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     /* MTP works at ANY prompt length (up to 32K) using <= 16 MB tail-512 seeding + 4K ring-buffer! */
     int prefill_start_pos = m->state.pos;
     int use_mtp = (g_srv.mtp_wanted && g_srv.mtp.enabled);
-    int mtp_contiguous = (use_mtp && g_srv.mtp.pos == prefill_start_pos && n_ids <= Q4_MTP_TAIL_SEED);
+    int mtp_contiguous = (use_mtp && !g_srv.mtp.sam_only && g_srv.mtp.pos == prefill_start_pos && n_ids <= Q4_MTP_TAIL_SEED);
     int n_tail = (n_ids < Q4_MTP_TAIL_SEED) ? n_ids : Q4_MTP_TAIL_SEED;
     int tail_start = n_ids - n_tail;
 
@@ -3363,8 +3470,9 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     char pev[128];
     snprintf(pev, sizeof(pev), "data: {\"status\":\"prefill\",\"done\":0,\"total\":%d}\n\n", n_ids);
     send_all(cfd, pev, strlen(pev));
-    float *all_H = use_mtp ? (float *)malloc((size_t)n_tail * Q4_CD * sizeof(float)) : NULL;
-    if (!all_H) use_mtp = 0;
+    int need_all_h = (use_mtp && !g_srv.mtp.sam_only);
+    float *all_H = need_all_h ? (float *)malloc((size_t)n_tail * Q4_CD * sizeof(float)) : NULL;
+    if (need_all_h && !all_H) use_mtp = 0;
     q4_prefill_chunked_vis_multi_ex(m, ids, n_ids, n_vis_imgs > 0 ? vis_inj : NULL, n_vis_imgs,
                                     g_srv.logits, all_H, n_tail,
                                     &g_srv.abort_gen,
@@ -3378,7 +3486,9 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     uint8_t utf_buf[64];
     size_t utf_len = 0;
     int generated = 0;
+    int last_pwr_gen = 0;
     double td0 = now_s();
+    srv_q4_cdsp_power_mode(m, srv_q4_pick_decode_pwr());
 
     if (!atomic_load(&g_srv.abort_gen)) {
         int32_t tok = srv_sample_token_m(m, 0, g_srv.logits, temp, recent, n_recent);
@@ -3389,9 +3499,9 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 g_srv.mtp.kv_base = g_srv.mtp.pos;
                 g_srv.mtp.kv_len  = 0;
             }
-            mtp_seed_from_tail_vis_multi(m, &g_srv.mtp, ids, n_ids, tail_start,
-                                         n_vis_imgs > 0 ? vis_inj : NULL, n_vis_imgs,
-                                         all_H, tok, g_srv.logits);
+            mtp_seed_from_tail_vis_multi_ex(m, &g_srv.mtp, ids, n_ids, tail_start,
+                                            n_vis_imgs > 0 ? vis_inj : NULL, n_vis_imgs,
+                                            all_H, tok, g_srv.logits, (temp > 0.01f) ? 1 : 0);
         }
         SRV_FREE_VIS_EMBS();
         free(all_H); all_H = NULL;
@@ -3443,31 +3553,29 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
             srv_dist_t seed_q;
             memset(&seed_q, 0, sizeof(seed_q));
             int has_seed_q = 0;
-            if (use_rej) {
-                if (g_srv.mtp.has_seed) {
-                    q4_top_ent_t dt0[Q4_LM_TOPK];
-                    float Hn_s0[Q4_CD], x_s0[Q4_D];
-                    hc_collapse(m, &g_srv.mtp.final_hc, g_srv.mtp.seed_H, Hn_s0, x_s0, NULL);
-                    mtp_draft_top48(m, &g_srv.mtp, x_s0, g_srv.logits, dt0);
-                    srv_build_dist_top48(dt0, temp, recent, n_recent, &seed_q);
-                    if (seed_q.n > 0) {
-                        g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q, &rng);
-                        g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
-                        has_seed_q = 1;
-                    }
-                }
-                if (!has_seed_q) {
-                    /* Point-mass q(seed_tok) = 1.0 fallback (lossless for legacy checkpoints) */
-                    seed_q.ids[0] = g_srv.mtp.seed_tok;
-                    seed_q.probs[0] = 1.0f;
-                    seed_q.n = 1;
-                    has_seed_q = 1;
-                }
-            }
 
             /* F1a Lossless Dynamic K=0 / K=1 / K=2 / K=3 Speculative Decoding (SAM + MTP; greedy & Leviathan!) */
             while (!stop_gen && generated < max_tokens) {
                 if (atomic_load(&g_srv.abort_gen) || m->state.pos + 6 >= m->state.max_seq) break;
+                if (generated - last_pwr_gen >= 16) {
+                    last_pwr_gen = generated;
+                    srv_q4_cdsp_power_mode(m, srv_q4_pick_decode_pwr());
+                }
+
+                /* Live "Hemen Cevapla" steering: inject </think> immediately while keeping thought context! */
+                if (in_think && atomic_exchange(&g_srv.force_answer, 0) != 0) {
+                    q4_forward_token_h(m, tok, g_srv.logits, g_srv.verify_H, 0);
+                    tok = Q4_TOK_THINK_E;
+                    /* MTP pairs (token_{P+1}, H_P): feed </think> AFTER updating tok! */
+                    mtp_forward_tokens(m, &g_srv.mtp, &tok, g_srv.verify_H, 1, NULL, NULL);
+                    SRV_EMIT_TOKEN(tok);
+                    if (g_srv.mtp.sam.enabled) q4_sam_push(&g_srv.mtp.sam, tok);
+                    g_srv.mtp.sam_pending = 0;
+                    g_srv.mtp.has_seed = 0;
+                    g_srv.mtp.has_seed_x = 0;
+                    has_seed_q = 0;
+                    continue;
+                }
 
                 int32_t drafts[Q4_MTP_MAX_SNAPS];
                 srv_dist_t draft_q[Q4_MTP_MAX_SNAPS];
@@ -3497,9 +3605,35 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 }
 
                 if (!used_sam) {
+                    /* Lazy seed_q computation: reuse cached mtp->seed_x (no double hc_collapse!) */
+                    if (use_rej && !has_seed_q && !g_srv.mtp.sam_only) {
+                        if (g_srv.mtp.has_seed || g_srv.mtp.has_seed_x) {
+                            q4_top_ent_t dt0[Q4_LM_TOPK];
+                            if (g_srv.mtp.has_seed_x) {
+                                mtp_draft_top48(m, &g_srv.mtp, g_srv.mtp.seed_x, g_srv.logits, dt0);
+                            } else {
+                                float Hn_s0[Q4_CD], x_s0[Q4_D];
+                                hc_collapse(m, &g_srv.mtp.final_hc, g_srv.mtp.seed_H, Hn_s0, x_s0, NULL);
+                                mtp_draft_top48(m, &g_srv.mtp, x_s0, g_srv.logits, dt0);
+                            }
+                            srv_build_dist_top48(dt0, temp, recent, n_recent, &seed_q);
+                            if (seed_q.n > 0) {
+                                g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q, &rng);
+                                g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
+                                g_srv.mtp.has_seed    = 1;
+                                has_seed_q = 1;
+                            }
+                        }
+                        if (!has_seed_q) {
+                            seed_q.ids[0] = g_srv.mtp.seed_tok;
+                            seed_q.probs[0] = 1.0f;
+                            seed_q.n = 1;
+                            has_seed_q = 1;
+                        }
+                    }
                     /* K=0 gate: greedy uses logit margin; stochastic Leviathan uses top-2 probability mass */
                     int skip_to_k0 = 0;
-                    if (!g_srv.mtp.has_seed) {
+                    if (g_srv.mtp.sam_only || !g_srv.mtp.has_seed) {
                         skip_to_k0 = 1;
                     } else if (use_rej) {
                         float q_top2 = (seed_q.n > 0 ? seed_q.probs[0] : 0.0f)
@@ -3522,22 +3656,28 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                         SRV_EMIT_TOKEN(next_t);
                         tok = next_t;
                         int n_next_sam = 0;
+                        int can_cont = (!stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)
+                                        && !(in_think && atomic_load(&g_srv.force_answer)));
+                        int need_seed = (can_cont && !g_srv.mtp.sam_only);
                         if (g_srv.mtp.sam.enabled) {
                             q4_sam_push(&g_srv.mtp.sam, next_t);
-                            if (g_srv.mtp.sam.streak >= 1 && !stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
+                            if ((g_srv.mtp.sam_only || g_srv.mtp.sam.streak >= 1) && can_cont) {
                                 n_next_sam = q4_sam_draft(&g_srv.mtp.sam, g_srv.mtp.sam_drafts, g_srv.mtp.snaps.n_snaps);
                             }
                         }
-                        if (n_next_sam > 0) {
+                        if (n_next_sam > 0 || g_srv.mtp.sam_only) {
                             mtp_forward_tokens(m, &g_srv.mtp, &next_t, g_srv.verify_H, 1, NULL, NULL);
                             g_srv.mtp.sam_pending = n_next_sam;
                             g_srv.mtp.has_seed = 0;
                             has_seed_q = 0;
                         } else {
                             float x_seed[Q4_D];
-                            mtp_forward_tokens(m, &g_srv.mtp, &next_t, g_srv.verify_H, 1, x_seed, g_srv.mtp.seed_H);
+                            mtp_forward_tokens(m, &g_srv.mtp, &next_t, g_srv.verify_H, 1,
+                                               need_seed ? x_seed : NULL, g_srv.mtp.seed_H);
                             g_srv.mtp.sam_pending = 0;
-                            if (!stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
+                            g_srv.mtp.has_seed = 0;
+                            has_seed_q = 0;
+                            if (need_seed) {
                                 if (use_rej) {
                                     q4_top_ent_t dt0[Q4_LM_TOPK];
                                     mtp_draft_top48(m, &g_srv.mtp, x_seed, g_srv.logits, dt0);
@@ -3545,6 +3685,10 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                                     if (seed_q.n > 0) {
                                         g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q, &rng);
                                         g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
+                                    } else if (dt0[0].id >= 0) {
+                                        g_srv.mtp.seed_tok    = dt0[0].id;
+                                        g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
+                                        seed_q.ids[0] = dt0[0].id; seed_q.probs[0] = 1.0f; seed_q.n = 1;
                                     } else {
                                         mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
                                         seed_q.ids[0] = g_srv.mtp.seed_tok; seed_q.probs[0] = 1.0f; seed_q.n = 1;
@@ -3713,7 +3857,8 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                     if (used_sam) q4_sam_feedback(&g_srv.mtp.sam, K, accepted);
                     if (accepted > 0) q4_sam_push_batch(&g_srv.mtp.sam, drafts, accepted);
                     q4_sam_push(&g_srv.mtp.sam, bonus_tok);
-                    if (g_srv.mtp.sam.streak >= 1 && !stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
+                    if ((g_srv.mtp.sam_only || g_srv.mtp.sam.streak >= 1) && !stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)
+                        && !(in_think && atomic_load(&g_srv.force_answer))) {
                         n_next_sam = q4_sam_draft(&g_srv.mtp.sam, g_srv.mtp.sam_drafts, g_srv.mtp.snaps.n_snaps);
                     }
                 }
@@ -3739,18 +3884,24 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                 memcpy(sync_H + (size_t)n_sync * Q4_CD, g_srv.verify_H + (size_t)accepted * Q4_CD, Q4_CD * sizeof(float));
                 n_sync++;
 
-                if (n_next_sam > 0) {
+                int can_cont_post = (!stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)
+                                     && !(in_think && atomic_load(&g_srv.force_answer)));
+                int need_seed_post = (can_cont_post && !g_srv.mtp.sam_only);
+                if ((n_next_sam > 0 && can_cont_post) || g_srv.mtp.sam_only) {
                     mtp_forward_tokens(m, &g_srv.mtp, sync_toks, sync_H, n_sync, NULL, NULL);
                     g_srv.mtp.round_appended = 0;
-                    g_srv.mtp.sam_pending = n_next_sam;
+                    g_srv.mtp.sam_pending = can_cont_post ? n_next_sam : 0;
                     g_srv.mtp.has_seed = 0;
                     has_seed_q = 0;
                 } else {
                     float x_seed[Q4_D];
-                    mtp_forward_tokens(m, &g_srv.mtp, sync_toks, sync_H, n_sync, x_seed, g_srv.mtp.seed_H);
+                    mtp_forward_tokens(m, &g_srv.mtp, sync_toks, sync_H, n_sync,
+                                       need_seed_post ? x_seed : NULL, g_srv.mtp.seed_H);
                     g_srv.mtp.round_appended = 0;
                     g_srv.mtp.sam_pending = 0;
-                    if (!stop_gen && generated < max_tokens && !atomic_load(&g_srv.abort_gen)) {
+                    g_srv.mtp.has_seed = 0;
+                    has_seed_q = 0;
+                    if (need_seed_post) {
                         if (use_rej) {
                             q4_top_ent_t dt0[Q4_LM_TOPK];
                             mtp_draft_top48(m, &g_srv.mtp, x_seed, g_srv.logits, dt0);
@@ -3758,6 +3909,10 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
                             if (seed_q.n > 0) {
                                 g_srv.mtp.seed_tok    = srv_dist_sample(&seed_q, &rng);
                                 g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
+                            } else if (dt0[0].id >= 0) {
+                                g_srv.mtp.seed_tok    = dt0[0].id;
+                                g_srv.mtp.seed_margin = dt0[0].val - dt0[1].val;
+                                seed_q.ids[0] = dt0[0].id; seed_q.probs[0] = 1.0f; seed_q.n = 1;
                             } else {
                                 mtp_draft_argmax(m, &g_srv.mtp, x_seed, g_srv.logits, &g_srv.mtp.seed_tok, &g_srv.mtp.seed_margin);
                                 seed_q.ids[0] = g_srv.mtp.seed_tok; seed_q.probs[0] = 1.0f; seed_q.n = 1;
@@ -3784,6 +3939,16 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         } else {
             while (!stop_gen && generated < max_tokens) {
                 if (atomic_load(&g_srv.abort_gen) || m->state.pos + 2 >= m->state.max_seq) break;
+                if (generated - last_pwr_gen >= 16) {
+                    last_pwr_gen = generated;
+                    srv_q4_cdsp_power_mode(m, srv_q4_pick_decode_pwr());
+                }
+                if (in_think && atomic_exchange(&g_srv.force_answer, 0) != 0) {
+                    q4_forward_token(m, tok, g_srv.logits, 0);
+                    tok = Q4_TOK_THINK_E;
+                    SRV_EMIT_TOKEN(tok);
+                    continue;
+                }
                 q4_forward_token(m, tok, g_srv.logits, 0);
                 tok = srv_sample_token_m(m, 0, g_srv.logits, temp, recent, n_recent);
                 SRV_EMIT_TOKEN(tok);
@@ -3807,6 +3972,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     if (discard_deleted) {
         /* Session was deleted while generating: wipe RAM KV/MTP and any disk state rather than resurrecting it */
         q4_state_reset(&m->state, m->layers);
+        q4_gdn_mark_host_dirty(m);
         q4_mtp_reset(&g_srv.mtp);
         if (session_id[0]) {
             char sp[512], kvp[540], prev_sp[540];
@@ -3834,6 +4000,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     if (!discard_deleted && g_srv.discard_running_state) {
         /* /v1/state/delete arrived during the unlocked checkpoint write window: scrub RAM + newly written files */
         q4_state_reset(&m->state, m->layers);
+        q4_gdn_mark_host_dirty(m);
         q4_mtp_reset(&g_srv.mtp);
         if (session_id[0]) {
             char sp[512], kvp[540], prev_sp[540];
@@ -3855,7 +4022,8 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     g_srv.running_state_id[0] = 0;
     g_srv.discard_running_state = 0;
     cpu_pool_set_active(&m->pool, 0);
-    srv_q4_cdsp_power(m, 0);
+    srv_q4_cdsp_power_mode(m, Q4_PWR_IDLE);
+    if (!discard_deleted && generated > 0) g_srv.q4_hot_dirty = 1;
     g_srv.last_tok_s = tok_s;
     g_srv.last_active_s = now_s();
     g_srv.busy = 0;
@@ -3866,6 +4034,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     uint64_t lp_p1 = m->loop.stat_p1, lp_p2 = m->loop.stat_p2, lp_p3 = m->loop.stat_p3;
     double lp_t_avg = (lp_toks > 0) ? ((double)(lp_p1 + 2 * lp_p2 + 3 * lp_p3) / (double)lp_toks) : 1.0;
     if (m->loop.loaded) m->loop.mode = g_srv.loop_mode;
+    srv_q4_apply_profile_tunables_locked();
     pthread_mutex_unlock(&g_srv.mu);
 
     char done_ev[384];
@@ -3982,7 +4151,7 @@ static void handle_title_req(int cfd, const char *body) {
         send_json_resp(cfd, 200, "{\"ok\":false,\"error\":\"unsupported_for_alt_arch\"}");
         return;
     }
-    if (g_srv.is_nemo5 || srv_is_nemo5_dir(g_srv.dir)) {
+    if (!g_srv.is_inkling2 && !srv_is_inkling2_dir(g_srv.dir)) {
         pthread_mutex_unlock(&g_srv.mu);
         double t0 = now_s();
         char title[256] = {0};
@@ -4123,6 +4292,7 @@ static void handle_title_req(int cfd, const char *body) {
     if (m->loop.loaded) m->loop.mode = g_srv.loop_mode;
     if (g_srv.discard_saved_state) {
         q4_state_reset(&m->state, m->layers);
+        q4_gdn_mark_host_dirty(m);
         q4_mtp_reset(&g_srv.mtp);
         g_srv.active_state_id[0] = 0;
         g_srv.has_autosave = 0;
@@ -4296,7 +4466,7 @@ static void *client_thread(void *arg) {
             else if (!is_alt && g_srv.model.spec_launched > 0)
                 spec_hit_rate = 100.0 * (double)g_srv.model.spec_hits / (double)g_srv.model.spec_launched;
         }
-        double expert_mb = 1.48;
+        double expert_mb = 1.6875;
         if (is_n5) {
             if (loaded) expert_mb = g_srv.n5_model.exp_stride / (1024.0 * 1024.0);
             else {
@@ -4305,6 +4475,15 @@ static void *client_thread(void *arg) {
                 expert_mb = (access(q2p, R_OK) == 0) ? 1.891 : 3.188;
             }
         }
+        int t1_mb = (loaded && t1_slots > 0) ? (int)(t1_slots * expert_mb + 0.5) : 0;
+        int t2_mb = (loaded && t2_slots > 0) ? (int)(t2_slots * expert_mb + 0.5) : 0;
+        int mtp_active = loaded ? (is_n5 ? (g_srv.n5_mtp_wanted && g_srv.n5_mtp.loaded) : (is_ik ? 0 : (g_srv.mtp.enabled && !g_srv.mtp.sam_only))) : 0;
+        int therm_st = g_q4_thermal_status;
+        float bat_c = g_q4_battery_c;
+        int hr_pct = g_q4_thermal_headroom_pct;
+        const char *prof_str = srv_q4_profile_str(g_q4_perf_profile);
+        double eng_hit_pct = (g_engram_cache_lookups > 0)
+            ? (100.0 * (double)g_engram_cache_hits / (double)g_engram_cache_lookups) : 0.0;
         double relu2_zero = (loaded && g_srv.is_nemo5 && g_srv.n5_model.tot_w2_calls > 0)
             ? (100.0 * (1.0 - (double)g_srv.n5_model.tot_w2_nz / (g_srv.n5_model.tot_w2_calls * 4096.0))) : 0.0;
         const char *arch_str = is_n5 ? "nemo5" : (is_ik ? "inkling2" : "qwen4");
@@ -4341,26 +4520,28 @@ static void *client_thread(void *arg) {
 
         char dir_esc[512];
         json_escape_str(cur_dir, dir_esc, sizeof(dir_esc));
-        char js[2048];
+        char js[2560];
         snprintf(js, sizeof(js),
             "{\"ok\":true,\"loaded\":%s,\"loading\":%s,\"busy\":%s,\"arch\":\"%s\",\"effort\":\"%s\","
-            "\"expert_mb\":%.3f,\"relu2_zero_pct\":%.1f,\"mode\":\"%s\",\"mtp\":%s,"
+            "\"expert_mb\":%.4f,\"relu2_zero_pct\":%.1f,\"mode\":\"%s\",\"mtp\":%s,\"mtp_active\":%s,"
             "\"mtp_accept\":%.1f,\"npu_ready\":%s,\"standalone_npu\":%s,\"qsa_active\":%s,\"vision_ready\":%s,"
-            "\"embed_bf16\":%s,\"engram_bf16\":%s,"
+            "\"embed_bf16\":%s,\"engram_bf16\":%s,\"engram_hit_pct\":%.1f,"
+            "\"thermal_status\":%d,\"battery_c\":%.1f,\"headroom_pct\":%d,\"perf_profile\":\"%s\","
             "\"loop_available\":%s,\"loop_mode\":\"%s\","
             "\"model_dir\":\"%s\",\"model_fp\":\"%08x\","
             "\"state_id\":\"%s\",\"tok_s\":%.2f,\"pos\":%d,\"max_seq\":%d,\"cache_hit\":%.1f,\"mem_avail_mb\":%ld,"
-            "\"t1_slots\":%d,\"t2_slots\":%d,\"npu_exp_cnt\":%llu,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\",\"fused_gdp\":%s}",
+            "\"t1_slots\":%d,\"t2_slots\":%d,\"t1_mb\":%d,\"t2_mb\":%d,\"npu_exp_cnt\":%llu,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\",\"fused_gdp\":%s}",
             loaded ? "true" : "false", loading ? "true" : "false", busy ? "true" : "false",
             arch_str, eff_str, expert_mb, relu2_zero,
-            is_q4 ? "4bit" : "8bit", mtp_on ? "true" : "false",
+            is_q4 ? "4bit" : "8bit", mtp_on ? "true" : "false", mtp_active ? "true" : "false",
             mtp_acc, npu_ready ? "true" : "false", standalone ? "true" : "false",
             qsa_active ? "true" : "false", vision_ready ? "true" : "false",
-            emb_bf16 ? "true" : "false", eng_bf16 ? "true" : "false",
+            emb_bf16 ? "true" : "false", eng_bf16 ? "true" : "false", eng_hit_pct,
+            therm_st, bat_c, hr_pct, prof_str,
             loop_available ? "true" : "false", q4_loop_mode_str(loop_mode),
             dir_esc, cur_fp,
             st_id, lts, pos, eff_max_seq, hit_pct, get_mem_avail_mb(),
-            t1_slots, t2_slots, (unsigned long long)npu_exp_cnt, kvswap_pages, spec_hit_rate, adp_str,
+            t1_slots, t2_slots, t1_mb, t2_mb, (unsigned long long)npu_exp_cnt, kvswap_pages, spec_hit_rate, adp_str,
             fused_gdp ? "true" : "false");
         send_json_resp(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/effort", 15) == 0) {
@@ -4379,6 +4560,47 @@ static void *client_thread(void *arg) {
     } else if (strncmp(req, "POST /v1/think_stop", 19) == 0) {
         atomic_store(&g_srv.force_answer, 1);
         send_json_resp(cfd, 200, "{\"ok\":true}");
+    } else if (strncmp(req, "POST /v1/thermal", 16) == 0 && (req[16] == ' ' || req[16] == '\r' || req[16] == '\n')) {
+        int has_ts = (json_find_top_val(body, "thermal_status") != NULL);
+        int has_bc = (json_find_top_val(body, "battery_c") != NULL);
+        int has_hr = (json_find_top_val(body, "headroom_pct") != NULL);
+        char prof[24] = {0};
+        int has_pr = (json_get_string(body, "profile", prof, sizeof(prof)) > 0);
+        pthread_mutex_lock(&g_srv.mu);
+        if (has_ts) {
+            int ts = (int)json_get_num(body, "thermal_status", g_q4_thermal_status);
+            if (ts < 0) ts = 0;
+            if (ts > 6) ts = 6;
+            g_q4_thermal_status = ts;
+        }
+        if (has_bc) {
+            float bc = (float)json_get_num(body, "battery_c", g_q4_battery_c);
+            if (bc >= 0.0f && bc <= 90.0f) g_q4_battery_c = bc;
+        }
+        if (has_hr) {
+            int hr = (int)json_get_num(body, "headroom_pct", g_q4_thermal_headroom_pct);
+            if (hr < 0) hr = 0;
+            if (hr > 100) hr = 100;
+            g_q4_thermal_headroom_pct = hr;
+        }
+        if (has_pr) {
+            if (strcmp(prof, "cool") == 0) g_q4_perf_profile = 0;
+            else if (strcmp(prof, "turbo") == 0) g_q4_perf_profile = 2;
+            else if (strcmp(prof, "balanced") == 0) g_q4_perf_profile = 1;
+        }
+        srv_q4_apply_profile_tunables_locked();
+        int ts_o = g_q4_thermal_status;
+        float bc_o = g_q4_battery_c;
+        int hr_o = g_q4_thermal_headroom_pct;
+        const char *pr_o = srv_q4_profile_str(g_q4_perf_profile);
+        float rb_o = g_moe_router_bias;
+        pthread_mutex_unlock(&g_srv.mu);
+        char js[256];
+        snprintf(js, sizeof(js),
+                 "{\"ok\":true,\"thermal_status\":%d,\"battery_c\":%.1f,\"headroom_pct\":%d,"
+                 "\"perf_profile\":\"%s\",\"router_bias\":%.2f}",
+                 ts_o, bc_o, hr_o, pr_o, rb_o);
+        send_json_resp(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/stop", 13) == 0) {
         atomic_store(&g_srv.abort_gen, 1);
         send_json_resp(cfd, 200, "{\"stopped\":true}");
@@ -4395,6 +4617,7 @@ static void *client_thread(void *arg) {
                 ik_state_reset(&g_srv.ik_model);
             } else {
                 q4_state_reset(&g_srv.model.state, g_srv.model.layers);
+                q4_gdn_mark_host_dirty(&g_srv.model);
                 q4_mtp_reset(&g_srv.mtp);
             }
         }
@@ -4521,6 +4744,7 @@ static void *client_thread(void *arg) {
                         ik_state_reset(&g_srv.ik_model);
                     } else {
                         q4_state_reset(&g_srv.model.state, g_srv.model.layers);
+                        q4_gdn_mark_host_dirty(&g_srv.model);
                         q4_mtp_reset(&g_srv.mtp);
                     }
                     g_srv.oai_n_ids = 0;
@@ -4614,6 +4838,7 @@ static void *client_thread(void *arg) {
                             ik_state_reset(&g_srv.ik_model);
                         } else {
                             q4_state_reset(&g_srv.model.state, g_srv.model.layers);
+                            q4_gdn_mark_host_dirty(&g_srv.model);
                             q4_mtp_reset(&g_srv.mtp);
                         }
                     }
@@ -4766,12 +4991,18 @@ static void *client_thread(void *arg) {
         }
     } else if (strncmp(req, "POST /v1/trim", 13) == 0 && (req[13] == ' ' || req[13] == '\r' || req[13] == '\n')) {
         int drop = (int)json_get_num(body, "drop_slots", 0);
-        int freed = 0, rem_t2 = 0, was_busy = 0;
+        int freed = 0, rem_t1 = 0, rem_t2 = 0, was_busy = 0;
+        size_t trimmed_mb = 0;
         pthread_mutex_lock(&g_srv.mu);
         if (g_srv.busy) {
             was_busy = 1;
             if (g_srv.loaded && g_srv.is_nemo5) {
+                rem_t1 = g_srv.n5_model.ecache.n_t1;
                 rem_t2 = g_srv.n5_model.ecache.n_slots - g_srv.n5_model.ecache.n_t1;
+                if (rem_t2 < 0) rem_t2 = 0;
+            } else if (g_srv.loaded && !g_srv.is_inkling2) {
+                rem_t1 = g_srv.model.experts.n_tier1;
+                rem_t2 = g_srv.model.experts.n_slots - g_srv.model.experts.n_tier1;
                 if (rem_t2 < 0) rem_t2 = 0;
             }
         } else if (g_srv.loaded && g_srv.is_nemo5) {
@@ -4780,17 +5011,67 @@ static void *client_thread(void *arg) {
             if (drop <= 0) drop = cur_t2 / 2;
             if (drop > cur_t2) drop = cur_t2;
             if (drop > 0) freed = n5_ecache_shrink_t2(&g_srv.n5_model, drop);
+            rem_t1 = g_srv.n5_model.ecache.n_t1;
             rem_t2 = g_srv.n5_model.ecache.n_slots - g_srv.n5_model.ecache.n_t1;
+            if (rem_t2 < 0) rem_t2 = 0;
+            trimmed_mb = (size_t)((double)freed * (g_srv.n5_model.exp_stride / (1024.0 * 1024.0)) + 0.5);
+        } else if (g_srv.loaded && !g_srv.is_inkling2) {
+            expert_cache_t *ec = &g_srv.model.experts;
+            int t1_before = ec->n_tier1;
+            int t2_before = ec->n_slots - ec->n_tier1;
+            if (t2_before < 0) t2_before = 0;
+            if (drop <= 0) {
+                if (ec->n_t2_chunks > 0) {
+                    int keep_c = ec->n_t2_chunks / 2;
+                    expert_cache_shrink_tier2(ec, keep_c);
+                    int t2_after = ec->n_slots - ec->n_tier1;
+                    if (t2_after < 0) t2_after = 0;
+                    freed = t2_before - t2_after;
+                    trimmed_mb = (size_t)((double)freed * 1.6875 + 0.5);
+                } else if (g_srv.mtp.enabled && !g_srv.mtp.sam_only) {
+                    size_t mb_m = q4_mtp_unload_weights_keep_sam(&g_srv.mtp);
+                    trimmed_mb += mb_m;
+                    freed = (mb_m > 0) ? (int)((mb_m * 1048576ULL + 1769471ULL) / 1769472ULL) : 0;
+                } else if (ec->n_tier1 > 0) {
+                    size_t mb = expert_cache_shrink_t1(ec, 1u);
+                    trimmed_mb += mb;
+                    freed = t1_before - ec->n_tier1;
+                }
+            } else {
+                while (ec->n_t2_chunks > 0 && freed < drop) {
+                    int prev_slots = ec->n_slots;
+                    expert_cache_shrink_tier2(ec, ec->n_t2_chunks - 1);
+                    freed += (prev_slots - ec->n_slots);
+                }
+                trimmed_mb = (size_t)((double)freed * 1.6875 + 0.5);
+                if (freed < drop && g_srv.mtp.enabled && !g_srv.mtp.sam_only) {
+                    size_t mb_m = q4_mtp_unload_weights_keep_sam(&g_srv.mtp);
+                    trimmed_mb += mb_m;
+                    freed += (mb_m > 0) ? (int)((mb_m * 1048576ULL + 1769471ULL) / 1769472ULL) : 0;
+                }
+                if (freed < drop && ec->n_tier1 > 0) {
+                    int need_slots = drop - freed;
+                    size_t target_mb = ((size_t)need_slots * 1769472ULL + 1048575ULL) / 1048576ULL;
+                    if (target_mb < 1u) target_mb = 1u;
+                    size_t mb = expert_cache_shrink_t1(ec, target_mb);
+                    trimmed_mb += mb;
+                    freed += (t1_before - ec->n_tier1);
+                }
+            }
+            rem_t1 = ec->n_tier1;
+            rem_t2 = ec->n_slots - ec->n_tier1;
             if (rem_t2 < 0) rem_t2 = 0;
         }
         pthread_mutex_unlock(&g_srv.mu);
-        char js[160];
+        char js[224];
         if (was_busy) {
-            snprintf(js, sizeof(js), "{\"trimmed\":0,\"busy\":true,\"t2_slots\":%d,\"mem_avail_mb\":%ld}",
-                     rem_t2, get_mem_avail_mb());
+            snprintf(js, sizeof(js),
+                     "{\"trimmed\":0,\"trimmed_mb\":0,\"busy\":true,\"t1_slots\":%d,\"t2_slots\":%d,\"mem_avail_mb\":%ld}",
+                     rem_t1, rem_t2, get_mem_avail_mb());
         } else {
-            snprintf(js, sizeof(js), "{\"trimmed\":%d,\"t2_slots\":%d,\"mem_avail_mb\":%ld}",
-                     freed, rem_t2, get_mem_avail_mb());
+            snprintf(js, sizeof(js),
+                     "{\"trimmed\":%d,\"trimmed_mb\":%zu,\"t1_slots\":%d,\"t2_slots\":%d,\"mem_avail_mb\":%ld}",
+                     freed, trimmed_mb, rem_t1, rem_t2, get_mem_avail_mb());
         }
         send_json_resp(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/mode", 13) == 0 && (req[13] == ' ' || req[13] == '\r' || req[13] == '\n')) {
@@ -5002,6 +5283,15 @@ static void *idle_watchdog_thread(void *arg) {
                 HEXA_LOG("[HEXA-SRV] Deferred idle flush of Nemo5 hot-expert profile");
             }
             g_srv.n5_hot_dirty = 0;
+        } else if (g_srv.loaded && !g_srv.busy && !g_srv.is_nemo5 && !g_srv.is_inkling2 && g_srv.q4_hot_dirty &&
+                   (now_s() - g_srv.last_active_s) > 45.0) {
+            if ((g_ec_save_hot || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u) {
+                char hpath[512];
+                snprintf(hpath, sizeof(hpath), "%s/hot_%08x.bin", g_srv.state_dir, g_srv.model_fp);
+                ec_save_hot_experts_path(&g_srv.model.experts, hpath, 512);
+                HEXA_LOG("[HEXA-SRV] Deferred idle flush of Qwen4 hot-expert profile");
+            }
+            g_srv.q4_hot_dirty = 0;
         }
         pthread_mutex_unlock(&g_srv.mu);
     }
@@ -5012,7 +5302,9 @@ static int run_http_server_ex(int port, const char *dir, const char *dense_name,
                               int nthreads, int cache_mb, int max_seq, int use_npu, int npu_moe_only, int standalone) {
     signal(SIGPIPE, SIG_IGN);
     srand((unsigned)time(NULL));
+    float orig_router_bias = g_moe_router_bias;
     memset(&g_srv, 0, sizeof(g_srv));
+    g_srv.base_router_bias = orig_router_bias;
     snprintf(g_srv.dir, sizeof(g_srv.dir), "%s", dir);
     snprintf(g_srv.dense_name, sizeof(g_srv.dense_name), "%s", dense_name);
     g_srv.cache_mb = cache_mb;

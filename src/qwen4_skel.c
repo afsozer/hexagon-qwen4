@@ -510,6 +510,7 @@ enum {
     JOB_PARK          = 46,
     JOB_N5_Q233_W2_B4 = 47,
     JOB_N5_GDP        = 48,
+    JOB_Q4_GDN        = 49,
 #ifdef Q4_EXPERIMENTAL_HMX
     JOB_HMX_PACK, JOB_HMX_PIPE,
     JOB_HMX_F16_XSCALE, JOB_HMX_F16_PACKX, JOB_HMX_F16_PIPE,
@@ -4839,10 +4840,19 @@ static void exec_moe_b_down(int tid) {
     const HVX_Vector mask0f = Q6_V_vsplat_R(0x0f0f0f0f);
 
     float y_acc[4][Q4_MOE_DOWN_MAX_ROWS] __attribute__((aligned(128)));
-    for (int b = 0; b < B; b++) {
-        int i = 0;
-        for (; i + 31 < nrows; i += 32) *(HVX_Vector *)(y_acc[b] + i) = Q6_V_vzero();
-        for (; i < nrows; i++) y_acc[b][i] = 0.0f;
+    if (g_cur_moe_b.accumulate) {
+        for (int b = 0; b < B; b++) {
+            const float *Yb = Y_all + (size_t)b * Q4_D;
+            int i = 0;
+            for (; i + 31 < nrows; i += 32) *(HVX_Vector *)(y_acc[b] + i) = *(const hvx_u32i *)(Yb + r0 + i);
+            for (; i < nrows; i++) y_acc[b][i] = Yb[r0 + i];
+        }
+    } else {
+        for (int b = 0; b < B; b++) {
+            int i = 0;
+            for (; i + 31 < nrows; i += 32) *(HVX_Vector *)(y_acc[b] + i) = Q6_V_vzero();
+            for (; i < nrows; i++) y_acc[b][i] = 0.0f;
+        }
     }
 
     for (int e = 0; e < n_exp; e++) {
@@ -5401,6 +5411,7 @@ static void exec_n5_q233_w1(int tid);
 static void exec_n5_q233_w2(int tid);
 static void exec_n5_q233_w2_b4(int tid);
 static void exec_n5_gdp(int tid);
+static void exec_q4_gdn(int tid);
 
 static void run_job_slice(int tid) {
     switch (g_job_type) {
@@ -5449,6 +5460,7 @@ static void run_job_slice(int tid) {
         case JOB_N5_Q233_W2:    exec_n5_q233_w2(tid);       break;
         case JOB_N5_Q233_W2_B4: exec_n5_q233_w2_b4(tid);    break;
         case JOB_N5_GDP:        exec_n5_gdp(tid);           break;
+        case JOB_Q4_GDN:        exec_q4_gdn(tid);           break;
 #ifdef Q4_EXPERIMENTAL_HMX
         case JOB_HMX_PACK:        hmx_pack_x(tid);            break;
         case JOB_HMX_PIPE:        hmx_pipeline(tid);          break;
@@ -6487,10 +6499,15 @@ static int run_q6_tile32_dma(const q4_cmd_gemv_t *cmd, uint32_t *out_flush_bytes
 
 #include "qwen4_n5_q233.h"
 #include "qwen4_n5_gdp.h"
+#include "qwen4_gdn_step.h"
 
 /* ---------------- Main dspqueue Command Dispatch Loop ---------------- */
+static uint32_t g_cur_pwr_mode = Q4_PWR_PREFILL_TURBO;
+#ifdef Q4_EXPERIMENTAL_HMX
+static int g_hmx_clk_on = 0;
+#endif
+static int set_power_mode(uint32_t mode);
 static int set_turbo_power(void);
-static int set_idle_power(void);
 
 static void dsp_queue_loop(void *arg) {
     (void)arg;
@@ -6520,13 +6537,20 @@ static void dsp_queue_loop(void *arg) {
             rc = dspqueue_read(g_dq, &fl, 32, &nb, rx_bufs, sizeof(cmd), &ml, cmd.raw, Q4_DQ_TIMEOUT_NONE);
             if (rc != 0 || atomic_load_explicit(&g_q_stop, memory_order_acquire)) break;
         }
-        active_spins = g_pool_parked ? 0 : 40000;
+        active_spins = g_pool_parked ? 0 : ((g_cur_pwr_mode == Q4_PWR_PREFILL_TURBO) ? 40000 : 12000);
         if (__builtin_expect(g_pool_parked, 0) &&
             cmd.hdr.op != Q4_OP_PWR_VOTE && cmd.hdr.op != Q4_OP_STOP && cmd.hdr.op != Q4_OP_NOP) {
-            (void)set_turbo_power();
+            (void)set_power_mode(Q4_PWR_PREFILL_TURBO);
             hvx_pool_unpark();
             active_spins = 40000;
         }
+#ifdef Q4_EXPERIMENTAL_HMX
+        if (__builtin_expect(g_hmx_mode && !g_hmx_clk_on &&
+            ((cmd.hdr.op >= Q4_OP_HMX_FP16_GEMM && cmd.hdr.op <= Q4_OP_MOE_MACRO_LIST) ||
+             (cmd.hdr.op >= Q4_OP_Q4_GEMM_LARGE && cmd.hdr.op <= Q4_OP_HC_COLLAPSE_LARGE)), 0)) {
+            (void)set_power_mode(Q4_PWR_PREFILL_TURBO);
+        }
+#endif
 
         uint64_t t0 = qurt_sysclock_get_hw_ticks ? qurt_sysclock_get_hw_ticks() : 0;
         q4_npu_resp_t resp = { cmd.hdr.seq, 0, 0, 0 };
@@ -6767,6 +6791,16 @@ static void dsp_queue_loop(void *arg) {
         } else if (cmd.hdr.op == Q4_OP_MOE_Q4 && g_io_base) {
             g_cur_moe = cmd.moe;
             if (g_cur_moe.n_exp > Q4_MOE_MAX_EXP) g_cur_moe.n_exp = Q4_MOE_MAX_EXP;
+            if (g_cur_moe.dirty_mask) {
+                for (uint32_t e = 0; e < g_cur_moe.n_exp; e++) {
+                    if ((g_cur_moe.dirty_mask >> e) & 1u) {
+                        q4_dcache_inval(g_cur_moe.exp_va[e], 3u * Q4_EXPERT_ONE);
+                    }
+                }
+            }
+            if (g_cur_moe.accumulate) {
+                q4_dcache_inval((uint32_t)(uintptr_t)(g_io_base + g_cur_moe.y_off), Q4_D * 4u);
+            }
             g_quant_x = (const float *)(g_io_base + g_cur_moe.x_off);
             g_quant_K = Q4_D;
             dispatch_hvx(JOB_QUANT_Q4);
@@ -6826,8 +6860,19 @@ static void dsp_queue_loop(void *arg) {
             }
             g_mb_n_pairs = np;
             int sh_pre_hit = (g_sh_pre_valid && ne >= 1 && B == g_sh_pre_batch &&
+                              !(g_cur_moe_b.dirty_mask & 1u) &&
                               g_mb_exps[0].exp_va == g_sh_pre_va &&
                               g_mb_ntoks[0] == (uint8_t)B && g_mb_pair_base[0] == 0u);
+            if (g_cur_moe_b.dirty_mask) {
+                for (int e = 0; e < ne; e++) {
+                    if ((g_cur_moe_b.dirty_mask >> e) & 1u) {
+                        q4_dcache_inval(g_mb_exps[e].exp_va, 3u * Q4_EXPERT_ONE);
+                    }
+                }
+            }
+            if (g_cur_moe_b.accumulate) {
+                q4_dcache_inval((uint32_t)(uintptr_t)(g_io_base + g_cur_moe_b.y_off), (uint32_t)B * Q4_D * 4u);
+            }
             if (sh_pre_hit) {
                 const float *x_in = (const float *)(g_io_base + g_cur_moe_b.x_off);
                 for (int b = 0; b < B; b++) {
@@ -7132,19 +7177,20 @@ static void dsp_queue_loop(void *arg) {
             resp.status = -1;
 #endif
         } else if (cmd.hdr.op == Q4_OP_PWR_VOTE) {
+            uint32_t mode = cmd.pwr.mode;
             int prc;
-            if (cmd.pwr.mode & 1u) {
-                prc = set_turbo_power();
-                hvx_pool_unpark();
-                active_spins = 40000;
-            } else {
+            if (mode == Q4_PWR_IDLE) {
                 g_sh_pre_valid = 0;
                 hvx_pool_park();
-                prc = set_idle_power();
+                prc = set_power_mode(Q4_PWR_IDLE);
                 active_spins = 0;
+            } else {
+                prc = set_power_mode(mode);
+                hvx_pool_unpark();
+                active_spins = (mode == Q4_PWR_PREFILL_TURBO) ? 40000 : 12000;
             }
             resp.status   = (prc == 0) ? 0 : prc;
-            resp.reserved = cmd.pwr.mode;
+            resp.reserved = mode;
         } else if (cmd.hdr.op == Q4_OP_N5_Q233_EXPERT && g_io_base) {
             uint32_t y_bytes = 0u;
             int ok = run_n5_q233_expert(&cmd.n5_q233, &y_bytes);
@@ -7207,6 +7253,47 @@ static void dsp_queue_loop(void *arg) {
                     }
                 }
             }
+        } else if (cmd.hdr.op == Q4_OP_Q4_GDN_STEP && g_io_base) {
+            uint32_t y_bytes = 0u, rep_bytes = 0u;
+            int ok = run_q4_gdn_step(&cmd.q4_gdn, &y_bytes, &rep_bytes);
+            if (g_vtcm_pre_va) vtcm_preload_drain();
+            resp.reserved = ok ? cmd.q4_gdn.batch : 0u;
+            resp.status   = ok ? 0 : -1;
+            if (ok) {
+                if (y_bytes > 0u && n_tx_bufs < 4u) {
+                    tx_bufs[n_tx_bufs].fd      = g_io_fd;
+                    tx_bufs[n_tx_bufs].offset  = cmd.q4_gdn.y_off;
+                    tx_bufs[n_tx_bufs].size    = (y_bytes + 63u) & ~63u;
+                    tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[n_tx_bufs].address = 0;
+                    n_tx_bufs++;
+                }
+                if ((cmd.q4_gdn.flags & (Q4_GDN_F_FLUSH_STATE | Q4_GDN_F_SYNC_ONLY)) &&
+                    cmd.q4_gdn.state_fd != 0u && cmd.q4_gdn.state_fd_sz > 0u && n_tx_bufs < 4u) {
+                    tx_bufs[n_tx_bufs].fd      = cmd.q4_gdn.state_fd;
+                    tx_bufs[n_tx_bufs].offset  = cmd.q4_gdn.state_fd_off;
+                    tx_bufs[n_tx_bufs].size    = cmd.q4_gdn.state_fd_sz;
+                    tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[n_tx_bufs].address = 0;
+                    n_tx_bufs++;
+                }
+                if (rep_bytes > 0u && cmd.q4_gdn.replay_off != 0u && n_tx_bufs < 4u) {
+                    tx_bufs[n_tx_bufs].fd      = g_io_fd;
+                    tx_bufs[n_tx_bufs].offset  = cmd.q4_gdn.replay_off;
+                    tx_bufs[n_tx_bufs].size    = (rep_bytes + 63u) & ~63u;
+                    tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[n_tx_bufs].address = 0;
+                    n_tx_bufs++;
+                }
+                if (rep_bytes > 0u && cmd.q4_gdn.snap_s_off != 0u && n_tx_bufs < 4u) {
+                    tx_bufs[n_tx_bufs].fd      = g_io_fd;
+                    tx_bufs[n_tx_bufs].offset  = cmd.q4_gdn.snap_s_off;
+                    tx_bufs[n_tx_bufs].size    = Q4_GDN_S_BYTES;
+                    tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[n_tx_bufs].address = 0;
+                    n_tx_bufs++;
+                }
+            }
         } else if (cmd.hdr.op == Q4_OP_DMA_PROBE && g_io_base) {
             g_cur_dma_probe = cmd.dma_probe;
             dispatch_hvx(JOB_DMA_PROBE);
@@ -7261,87 +7348,154 @@ static void dsp_queue_loop(void *arg) {
     if (qurt_thread_exit) qurt_thread_exit(0);
 }
 
-/* ---------------- Power Lock (Verified 2.11 GHz + 37.1 GB/s) ---------------- */
-static int set_turbo_power(void) {
+/* ---------------- Dynamic CDSP Power Modes (0=Idle, 1=Prefill Turbo+, 2..4=Decode HMX-OFF) ---------------- */
+static int set_power_mode(uint32_t mode) {
     if (!HAP_power_set) return -999;
+
+    if (mode == Q4_PWR_IDLE) {
+#ifdef Q4_EXPERIMENTAL_HMX
+        if (g_hmx_mode) {
+            HAP_power_request_t hp = {0};
+            hp.type = HAP_power_set_HMX_v2;
+            hp.hmx_v2.set_clock = TRUE;
+            hp.hmx_v2.min_corner = hp.hmx_v2.target_corner = hp.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_DISABLE;
+            (void)HAP_power_set(&g_pwr_ctx, &hp);
+            g_hmx_clk_on = 0;
+        }
+#endif
+        /* Release MIPS/BW floor first, then re-enable DCVS power-saver and CDSP APCR/LPM sleep */
+        HAP_power_request_t mb = {0};
+        mb.type = HAP_power_set_mips_bw;
+        mb.mips_bw.set_mips   = TRUE;
+        mb.mips_bw.set_bus_bw = TRUE;
+        int rc2 = HAP_power_set(&g_pwr_ctx, &mb);
+
+        HAP_power_request_t dcvs = {0};
+        dcvs.type = HAP_power_set_DCVS_v3;
+        dcvs.dcvs_v3.set_dcvs_enable = TRUE;
+        dcvs.dcvs_v3.dcvs_enable     = TRUE;
+        dcvs.dcvs_v3.dcvs_option     = HAP_DCVS_V2_POWER_SAVER_AGGRESSIVE_MODE;
+        dcvs.dcvs_v3.set_latency     = TRUE;
+        dcvs.dcvs_v3.latency         = 65535u;
+        dcvs.dcvs_v3.set_core_params = TRUE;
+        dcvs.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_DISABLE;
+        dcvs.dcvs_v3.core_params.min_corner    = HAP_DCVS_VCORNER_DISABLE;
+        dcvs.dcvs_v3.core_params.max_corner    = HAP_DCVS_VCORNER_DISABLE;
+        dcvs.dcvs_v3.set_bus_params  = TRUE;
+        dcvs.dcvs_v3.bus_params.target_corner  = HAP_DCVS_VCORNER_DISABLE;
+        dcvs.dcvs_v3.bus_params.min_corner     = HAP_DCVS_VCORNER_DISABLE;
+        dcvs.dcvs_v3.bus_params.max_corner     = HAP_DCVS_VCORNER_DISABLE;
+        dcvs.dcvs_v3.set_sleep_disable = TRUE;
+        dcvs.dcvs_v3.sleep_disable     = HAP_DCVS_LPM_ENABLE_ALL;
+        int rc1 = HAP_power_set(&g_pwr_ctx, &dcvs);
+        g_cur_pwr_mode = Q4_PWR_IDLE;
+        return (rc1 == 0) ? rc2 : rc1;
+    }
 
     HAP_power_request_t dcvs = {0};
     dcvs.type = HAP_power_set_DCVS_v3;
-    dcvs.dcvs_v3.set_dcvs_enable = TRUE;
-    dcvs.dcvs_v3.dcvs_enable     = FALSE;
-    dcvs.dcvs_v3.set_core_params = TRUE;
-    dcvs.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_TURBO_PLUS;
-    dcvs.dcvs_v3.core_params.min_corner    = HAP_DCVS_VCORNER_TURBO_PLUS;
-    dcvs.dcvs_v3.core_params.max_corner    = HAP_DCVS_VCORNER_TURBO_PLUS;
-    dcvs.dcvs_v3.set_bus_params  = TRUE;
-    dcvs.dcvs_v3.bus_params.target_corner  = HAP_DCVS_VCORNER_TURBO_PLUS;
-    dcvs.dcvs_v3.bus_params.min_corner     = HAP_DCVS_VCORNER_TURBO_PLUS;
-    dcvs.dcvs_v3.bus_params.max_corner     = HAP_DCVS_VCORNER_TURBO_PLUS;
+    dcvs.dcvs_v3.set_dcvs_enable   = TRUE;
+    dcvs.dcvs_v3.set_latency       = TRUE;
+    dcvs.dcvs_v3.latency           = 100u;
+    dcvs.dcvs_v3.set_core_params   = TRUE;
+    dcvs.dcvs_v3.set_bus_params    = TRUE;
     dcvs.dcvs_v3.set_sleep_disable = TRUE;
-    dcvs.dcvs_v3.sleep_disable     = HAP_DCVS_LPM_LEVEL1;
-    int rc1 = HAP_power_set(&g_pwr_ctx, &dcvs);
 
     HAP_power_request_t mb = {0};
     mb.type = HAP_power_set_mips_bw;
     mb.mips_bw.set_mips             = TRUE;
-    mb.mips_bw.mipsPerThread        = 2000u;
-    mb.mips_bw.mipsTotal            = 2000u;
     mb.mips_bw.set_bus_bw           = TRUE;
-    mb.mips_bw.bwBytePerSec         = 60000000000ULL;
     mb.mips_bw.busbwUsagePercentage = 100u;
+
+    int want_hmx = 0;
+    (void)want_hmx;
+    if (mode == Q4_PWR_DECODE_BALANCED) {
+        dcvs.dcvs_v3.dcvs_enable              = TRUE;
+        dcvs.dcvs_v3.dcvs_option              = HAP_DCVS_V2_PERFORMANCE_MODE;
+        dcvs.dcvs_v3.core_params.min_corner   = HAP_DCVS_VCORNER_NOM_PLUS;
+        dcvs.dcvs_v3.core_params.target_corner= HAP_DCVS_VCORNER_TURBO;
+        dcvs.dcvs_v3.core_params.max_corner   = HAP_DCVS_VCORNER_TURBO;
+        dcvs.dcvs_v3.bus_params.min_corner    = HAP_DCVS_VCORNER_NOM_PLUS;
+        dcvs.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_TURBO;
+        dcvs.dcvs_v3.bus_params.max_corner    = HAP_DCVS_VCORNER_TURBO;
+        dcvs.dcvs_v3.sleep_disable            = HAP_DCVS_LPM_LEVEL2;
+        mb.mips_bw.mipsPerThread              = 1600u;
+        mb.mips_bw.mipsTotal                  = 1600u;
+        mb.mips_bw.bwBytePerSec               = 40000000000ULL;
+    } else if (mode == Q4_PWR_DECODE_COOL) {
+        dcvs.dcvs_v3.dcvs_enable              = TRUE;
+        dcvs.dcvs_v3.dcvs_option              = HAP_DCVS_V2_ADJUST_UP_DOWN;
+        dcvs.dcvs_v3.core_params.min_corner   = HAP_DCVS_VCORNER_NOM;
+        dcvs.dcvs_v3.core_params.target_corner= HAP_DCVS_VCORNER_NOM_PLUS;
+        dcvs.dcvs_v3.core_params.max_corner   = HAP_DCVS_VCORNER_NOM_PLUS;
+        dcvs.dcvs_v3.bus_params.min_corner    = HAP_DCVS_VCORNER_NOM;
+        dcvs.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_NOM_PLUS;
+        dcvs.dcvs_v3.bus_params.max_corner    = HAP_DCVS_VCORNER_NOM_PLUS;
+        dcvs.dcvs_v3.sleep_disable            = HAP_DCVS_LPM_LEVEL2;
+        mb.mips_bw.mipsPerThread              = 1200u;
+        mb.mips_bw.mipsTotal                  = 1200u;
+        mb.mips_bw.bwBytePerSec               = 28000000000ULL;
+    } else if (mode == Q4_PWR_DECODE_ECO) {
+        dcvs.dcvs_v3.dcvs_enable              = TRUE;
+        dcvs.dcvs_v3.dcvs_option              = HAP_DCVS_V2_POWER_SAVER_MODE;
+        dcvs.dcvs_v3.core_params.min_corner   = HAP_DCVS_VCORNER_SVS_PLUS;
+        dcvs.dcvs_v3.core_params.target_corner= HAP_DCVS_VCORNER_NOM;
+        dcvs.dcvs_v3.core_params.max_corner   = HAP_DCVS_VCORNER_NOM;
+        dcvs.dcvs_v3.bus_params.min_corner    = HAP_DCVS_VCORNER_SVS_PLUS;
+        dcvs.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_NOM;
+        dcvs.dcvs_v3.bus_params.max_corner    = HAP_DCVS_VCORNER_NOM;
+        dcvs.dcvs_v3.sleep_disable            = HAP_DCVS_LPM_LEVEL2;
+        mb.mips_bw.mipsPerThread              = 900u;
+        mb.mips_bw.mipsTotal                  = 900u;
+        mb.mips_bw.bwBytePerSec               = 20000000000ULL;
+    } else {
+        /* Q4_PWR_PREFILL_TURBO (1) or default: full Turbo+ + HMX TURBO */
+        mode = Q4_PWR_PREFILL_TURBO;
+        want_hmx = 1;
+        dcvs.dcvs_v3.dcvs_enable              = FALSE;
+        dcvs.dcvs_v3.core_params.min_corner   = HAP_DCVS_VCORNER_TURBO_PLUS;
+        dcvs.dcvs_v3.core_params.target_corner= HAP_DCVS_VCORNER_TURBO_PLUS;
+        dcvs.dcvs_v3.core_params.max_corner   = HAP_DCVS_VCORNER_TURBO_PLUS;
+        dcvs.dcvs_v3.bus_params.min_corner    = HAP_DCVS_VCORNER_TURBO_PLUS;
+        dcvs.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_TURBO_PLUS;
+        dcvs.dcvs_v3.bus_params.max_corner    = HAP_DCVS_VCORNER_TURBO_PLUS;
+        dcvs.dcvs_v3.sleep_disable            = HAP_DCVS_LPM_LEVEL1;
+        mb.mips_bw.mipsPerThread              = 2000u;
+        mb.mips_bw.mipsTotal                  = 2000u;
+        mb.mips_bw.bwBytePerSec               = 60000000000ULL;
+    }
+
+#ifdef Q4_EXPERIMENTAL_HMX
+    if (g_hmx_mode && !want_hmx) {
+        HAP_power_request_t hp = {0};
+        hp.type = HAP_power_set_HMX_v2;
+        hp.hmx_v2.set_clock = TRUE;
+        hp.hmx_v2.min_corner = hp.hmx_v2.target_corner = hp.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_DISABLE;
+        (void)HAP_power_set(&g_pwr_ctx, &hp);
+        g_hmx_clk_on = 0;
+    }
+#endif
+
+    int rc1 = HAP_power_set(&g_pwr_ctx, &dcvs);
     int rc2 = HAP_power_set(&g_pwr_ctx, &mb);
 
 #ifdef Q4_EXPERIMENTAL_HMX
-    if (g_hmx_mode) {
+    if (g_hmx_mode && want_hmx) {
         HAP_power_request_t hp = {0};
         hp.type = HAP_power_set_HMX_v2;
         hp.hmx_v2.set_clock = TRUE;
         hp.hmx_v2.min_corner = hp.hmx_v2.target_corner = hp.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_TUR;
         hp.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
         (void)HAP_power_set(&g_pwr_ctx, &hp);
+        g_hmx_clk_on = 1;
     }
 #endif
+    g_cur_pwr_mode = mode;
     return (rc2 == 0) ? rc1 : rc2;
 }
 
-static int set_idle_power(void) {
-    if (!HAP_power_set) return -999;
-#ifdef Q4_EXPERIMENTAL_HMX
-    if (g_hmx_mode) {
-        HAP_power_request_t hp = {0};
-        hp.type = HAP_power_set_HMX_v2;
-        hp.hmx_v2.set_clock = TRUE;
-        hp.hmx_v2.min_corner = hp.hmx_v2.target_corner = hp.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_DISABLE;
-        (void)HAP_power_set(&g_pwr_ctx, &hp);
-    }
-#endif
-
-    /* Release MIPS/BW floor first, then re-enable DCVS power-saver and CDSP APCR/LPM sleep */
-    HAP_power_request_t mb = {0};
-    mb.type = HAP_power_set_mips_bw;
-    mb.mips_bw.set_mips   = TRUE;
-    mb.mips_bw.set_bus_bw = TRUE;
-    int rc2 = HAP_power_set(&g_pwr_ctx, &mb);
-
-    HAP_power_request_t dcvs = {0};
-    dcvs.type = HAP_power_set_DCVS_v3;
-    dcvs.dcvs_v3.set_dcvs_enable = TRUE;
-    dcvs.dcvs_v3.dcvs_enable     = TRUE;
-    dcvs.dcvs_v3.dcvs_option     = HAP_DCVS_V2_POWER_SAVER_AGGRESSIVE_MODE;
-    dcvs.dcvs_v3.set_latency     = TRUE;
-    dcvs.dcvs_v3.latency         = 65535u;
-    dcvs.dcvs_v3.set_core_params = TRUE;
-    dcvs.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_DISABLE;
-    dcvs.dcvs_v3.core_params.min_corner    = HAP_DCVS_VCORNER_DISABLE;
-    dcvs.dcvs_v3.core_params.max_corner    = HAP_DCVS_VCORNER_DISABLE;
-    dcvs.dcvs_v3.set_bus_params  = TRUE;
-    dcvs.dcvs_v3.bus_params.target_corner  = HAP_DCVS_VCORNER_DISABLE;
-    dcvs.dcvs_v3.bus_params.min_corner     = HAP_DCVS_VCORNER_DISABLE;
-    dcvs.dcvs_v3.bus_params.max_corner     = HAP_DCVS_VCORNER_DISABLE;
-    dcvs.dcvs_v3.set_sleep_disable = TRUE;
-    dcvs.dcvs_v3.sleep_disable     = HAP_DCVS_LPM_ENABLE_ALL;
-    int rc1 = HAP_power_set(&g_pwr_ctx, &dcvs);
-    return (rc1 == 0) ? rc2 : rc1;
+static int set_turbo_power(void) {
+    return set_power_mode(Q4_PWR_PREFILL_TURBO);
 }
 
 static int do_init(uint32_t sc, remote_arg *pra) {
@@ -7377,6 +7531,7 @@ static int do_init(uint32_t sc, remote_arg *pra) {
 
 #ifdef Q4_EXPERIMENTAL_HMX
     hmx_init(io_sz);
+    g_hmx_clk_on = (g_hmx_mode != 0u) ? 1 : 0;
 #endif
     if (io_sz > 0 && HAP_mmap2 && !g_io_base) {
         void *va = HAP_mmap2(0, (size_t)io_sz, 3, 0, (int)io_fd, 0);
