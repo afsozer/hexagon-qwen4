@@ -89,6 +89,23 @@ typedef struct {
 
 static q4_server_t g_srv;
 
+/* Dalga 3A: Dynamic CDSP sleep/wake helpers (0.77 ms wake, aggressive DCVS sleep between chat turns!) */
+static inline void srv_n5_cdsp_power(n5_model_t *m, int turbo) {
+#ifdef N5_HAS_NPU
+    if (m && m->npu.enabled) n5_npu_set_power(&m->npu, turbo);
+#else
+    (void)m; (void)turbo;
+#endif
+}
+
+static inline void srv_q4_cdsp_power(q4_model_t *m, int turbo) {
+#ifdef Q4_HAS_HEXAGON_NPU
+    if (m && m->npu.enabled) q4_npu_set_power(&m->npu, turbo);
+#else
+    (void)m; (void)turbo;
+#endif
+}
+
 /* ---------------- Q4ST v4 Split Mutable State + Append-Only .kvlog ---------------- */
 #define Q4ST_MAGIC 0x54533451u /* "Q4ST" */
 #define Q4ST_VER   4u
@@ -1071,9 +1088,12 @@ static int srv_ensure_loaded_locked(void) {
         if (!g_srv.n5_effort[0]) snprintf(g_srv.n5_effort, sizeof(g_srv.n5_effort), "low");
         g_srv.loaded = 1;
         g_srv.last_active_s = now_s();
-        HEXA_LOG("[HEXA-SRV] Mistral 5 Nano ready: fmt=%s slots=%d max_seq=%d mtp=%d MemAvail=%ld MB",
+        srv_n5_cdsp_power(&g_srv.n5_model, 0);
+        HEXA_LOG("[HEXA-SRV] Mistral 5 Nano ready: fmt=%s slots=%d (t1_ion=%d t2_ram=%d) max_seq=%d mtp=%d MemAvail=%ld MB",
                  g_srv.n5_model.exp_fmt == N5_EXP_FMT_Q233_5L ? "Q2.33_5L" : "MXFP4",
-                 g_srv.n5_model.ecache.n_slots, g_srv.n5_model.max_seq, g_srv.n5_mtp.loaded, get_mem_avail_mb());
+                 g_srv.n5_model.ecache.n_slots, g_srv.n5_model.ecache.n_t1,
+                 g_srv.n5_model.ecache.n_slots - g_srv.n5_model.ecache.n_t1,
+                 g_srv.n5_model.max_seq, g_srv.n5_mtp.loaded, get_mem_avail_mb());
         return 0;
     }
     if (srv_is_inkling2_dir(g_srv.dir)) {
@@ -1179,6 +1199,7 @@ static int srv_ensure_loaded_locked(void) {
     g_srv.loaded = 1;
     g_srv.last_active_s = now_s();
     cpu_pool_set_active(&g_srv.model.pool, 0);
+    srv_q4_cdsp_power(&g_srv.model, 0);
     return 0;
 }
 
@@ -2112,6 +2133,7 @@ static void srv_handle_chat_sse_nemo5(int cfd, const char *body, char *msg, char
 
     n5_pool_repin(&m->pool, 0);
     n5_pool_set_active(&m->pool, 1);
+    srv_n5_cdsp_power(m, 1);
     /* Dalga 2B: Effort-coupled adaptive tail skip ("none" skips <2.5% cold UFS tail; others stay 100% lossless!) */
     m->tail_skip_eps = (strcmp(effort, "none") == 0) ? 0.025f : 0.0f;
 
@@ -2128,6 +2150,7 @@ static void srv_handle_chat_sse_nemo5(int cfd, const char *body, char *msg, char
     int32_t *ids = (int32_t *)malloc((size_t)ids_cap * sizeof(int32_t));
     if (!ids) {
         free(msg); free(sys_prompt); free(tools_json); free(mem_ctx); N5_FREE_RAW_IMGS();
+        srv_n5_cdsp_power(m, 0);
         atomic_store_explicit(&m->pool.active, 0, memory_order_relaxed);
         pthread_mutex_lock(&g_srv.mu);
         g_srv.running_state_id[0] = 0;
@@ -2548,6 +2571,7 @@ n5_sse_end: ;
             }
         }
     }
+    srv_n5_cdsp_power(m, 0);
     atomic_store_explicit(&m->pool.active, 0, memory_order_relaxed);
 
     if ((g_ec_save_hot || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u &&
@@ -2884,6 +2908,7 @@ static void handle_vision_prewarm(int cfd, const char *body) {
     int encoded = 0, hits = 0;
     if (access(vpath, R_OK) == 0) {
         n5_pool_set_active(&m->pool, 1);
+        srv_n5_cdsp_power(m, 1);
         for (int i = 0; i < n_raw && !atomic_load(&g_srv.abort_gen); i++) {
             float *embs = NULL; int hm = 0, wm = 0, vhit = 0;
             if (srv_n5_vis_encode_cached(m, vpath, raw_imgs[i], raw_w[i], raw_h[i], &g_srv.abort_gen, &embs, &hm, &wm, &vhit) == 0) {
@@ -2892,6 +2917,7 @@ static void handle_vision_prewarm(int cfd, const char *body) {
                 free(embs);
             }
         }
+        srv_n5_cdsp_power(m, 0);
         atomic_store_explicit(&m->pool.active, 0, memory_order_relaxed);
     }
     for (int i = 0; i < n_raw; i++) free(raw_imgs[i]);
@@ -3116,6 +3142,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         m->loop.stat_sidecar_s = 0.0;
     }
     pthread_mutex_unlock(&g_srv.mu);
+    srv_q4_cdsp_power(m, 1);
 
     /* Ensure pre-turn checkpoint exists on disk for Turn 2+ (before mutating KV), and clear stale .prev on Turn 1.
      * Actual rotation happens atomically via rename(sp, prev_sp) inside srv_state_save_file_ex (SELinux-safe, 0 B copy). */
@@ -3797,6 +3824,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     g_srv.running_state_id[0] = 0;
     g_srv.discard_running_state = 0;
     cpu_pool_set_active(&m->pool, 0);
+    srv_q4_cdsp_power(m, 0);
     g_srv.last_tok_s = tok_s;
     g_srv.last_active_s = now_s();
     g_srv.busy = 0;
@@ -3886,6 +3914,7 @@ static void handle_title_req(int cfd, const char *body) {
 
         n5_pool_repin(&nm->pool, 0);
         n5_pool_set_active(&nm->pool, 1);
+        srv_n5_cdsp_power(nm, 1);
 
         size_t ulen = strlen(user_snip);
         if (ulen > 220) ulen = utf8_complete_prefix((const uint8_t *)user_snip, 220);
@@ -3932,6 +3961,7 @@ static void handle_title_req(int cfd, const char *body) {
                 tok = n5_sample(nm, nm->logits_ptr, 0.0f, 0.0f);
             }
         }
+        srv_n5_cdsp_power(nm, 0);
         atomic_store_explicit(&nm->pool.active, 0, memory_order_relaxed);
         raw_len = utf8_complete_prefix(raw, raw_len);
         raw[raw_len] = 0;
@@ -4041,6 +4071,7 @@ static void handle_title_req(int cfd, const char *body) {
     ids[n_ids++] = Q4_TOK_THINK_E;
 
     double t0 = now_s();
+    srv_q4_cdsp_power(m, 1);
     q4_prefill_chunked_vis(m, ids, n_ids, NULL, g_srv.logits, NULL, &g_srv.abort_gen, NULL, NULL);
 
     uint8_t raw[160];
@@ -4064,6 +4095,7 @@ static void handle_title_req(int cfd, const char *body) {
             tok = q4_model_argmax(m, 0, g_srv.logits, NULL);
         }
     }
+    srv_q4_cdsp_power(m, 0);
     raw_len = utf8_complete_prefix(raw, raw_len);
     raw[raw_len] = 0;
 
@@ -4241,9 +4273,10 @@ static void *client_thread(void *arg) {
         int loop_available = is_alt ? 0 : (loaded ? g_srv.model.loop.loaded : (access(lpath, R_OK) == 0));
         int loop_mode = loop_available ? g_srv.loop_mode : Q4_LOOP_OFF;
         double lts = g_srv.last_tok_s;
-        int t1_slots = loaded ? (g_srv.is_nemo5 ? g_srv.n5_model.ecache.n_slots : (g_srv.is_inkling2 ? g_srv.ik_model.ec.n_slots : g_srv.model.experts.n_tier1)) : 0;
-        int t2_slots = (!is_alt && loaded) ? (g_srv.model.experts.n_slots - g_srv.model.experts.n_tier1) : 0;
+        int t1_slots = loaded ? (g_srv.is_nemo5 ? g_srv.n5_model.ecache.n_t1 : (g_srv.is_inkling2 ? g_srv.ik_model.ec.n_slots : g_srv.model.experts.n_tier1)) : 0;
+        int t2_slots = loaded ? (g_srv.is_nemo5 ? (g_srv.n5_model.ecache.n_slots - g_srv.n5_model.ecache.n_t1) : (!is_alt ? (g_srv.model.experts.n_slots - g_srv.model.experts.n_tier1) : 0)) : 0;
         if (t2_slots < 0) t2_slots = 0;
+        uint64_t npu_exp_cnt = (loaded && g_srv.is_nemo5) ? g_srv.n5_model.npu_exp_cnt : 0ULL;
         int kvswap_pages = (!is_alt && loaded) ? g_srv.model.state.kvswap_n_evicted : 0;
         double spec_hit_rate = 0.0;
         if (loaded) {
@@ -4308,7 +4341,7 @@ static void *client_thread(void *arg) {
             "\"loop_available\":%s,\"loop_mode\":\"%s\","
             "\"model_dir\":\"%s\",\"model_fp\":\"%08x\","
             "\"state_id\":\"%s\",\"tok_s\":%.2f,\"pos\":%d,\"max_seq\":%d,\"cache_hit\":%.1f,\"mem_avail_mb\":%ld,"
-            "\"t1_slots\":%d,\"t2_slots\":%d,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\"}",
+            "\"t1_slots\":%d,\"t2_slots\":%d,\"npu_exp_cnt\":%llu,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\"}",
             loaded ? "true" : "false", loading ? "true" : "false", busy ? "true" : "false",
             arch_str, eff_str, expert_mb, relu2_zero,
             is_q4 ? "4bit" : "8bit", mtp_on ? "true" : "false",
@@ -4318,7 +4351,7 @@ static void *client_thread(void *arg) {
             loop_available ? "true" : "false", q4_loop_mode_str(loop_mode),
             dir_esc, cur_fp,
             st_id, lts, pos, eff_max_seq, hit_pct, get_mem_avail_mb(),
-            t1_slots, t2_slots, kvswap_pages, spec_hit_rate, adp_str);
+            t1_slots, t2_slots, (unsigned long long)npu_exp_cnt, kvswap_pages, spec_hit_rate, adp_str);
         send_json_resp(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/effort", 15) == 0) {
         char eff[16] = {0};

@@ -718,8 +718,8 @@ static void n5_iopool_init(n5_iopool_t *io, const n5_file_t *ef, const n5_pool_t
 #else
     pthread_mutex_init(&io->mu, NULL);
     pthread_cond_init(&io->cv, NULL);
-    /* Benchmarked on Honor Magic7 Pro f2fs O_DIRECT: 4 pread threads achieve 3.38 GB/s (2.2x faster than
-     * single-thread Linux kernel AIO @ 1.51 GB/s) and stay pinned off the 6 active compute cores. */
+    /* Benchmarked on Honor Magic7 Pro f2fs O_DIRECT: 4 pread threads achieve 2.5x lower decode ufs_wait
+     * (0.38s vs 0.95s) than 1-thread Linux kernel AIO and stay pinned off the 6 active compute cores. */
     for (int t = 0; t < N5_IO_THREADS; t++)
         pthread_create(&io->th[t], NULL, n5_io_worker, io);
 #endif
@@ -940,7 +940,8 @@ static int n5_npu_init(n5_npu_t *n, const char *skel_dir) {
     n->lib = dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW);
     if (!n->lib) n->lib = dlopen("libcdsprpc.so", RTLD_NOW);
 #endif
-    if (!n->lib) return -1;
+    int fail_step = 0;
+    if (!n->lib) { fail_step = 1; goto fail; }
     int (*sess_ctrl)(uint32_t, void *, uint32_t) = dlsym(n->lib, "remote_session_control");
     int (*h_open)(const char *, n5_handle64 *) = dlsym(n->lib, "remote_handle64_open");
     n->h_invoke = dlsym(n->lib, "remote_handle64_invoke");
@@ -959,22 +960,22 @@ static int n5_npu_init(n5_npu_t *n, const char *skel_dir) {
     n->dq_read = dlsym(n->lib, "dspqueue_read");
     n->dq_read_nb = dlsym(n->lib, "dspqueue_read_noblock");
     if (!sess_ctrl || !h_open || !n->h_invoke || !rpcmem_init || !n->dq_create || !n->dq_write || !n->dq_read)
-        goto fail;
+        { fail_step = 2; goto fail; }
 
     struct n5_umod umod = { N5_CDSP_DOMAIN, 1 };
-    if (sess_ctrl(N5_DSPRPC_UNSIGNED, &umod, sizeof(umod)) != 0) goto fail;
-    if (h_open("file:///libqwen4_skel.so?qwen4_skel_handle_invoke&_modver=1.0&_dom=cdsp", &n->handle) != 0) goto fail;
+    if (sess_ctrl(N5_DSPRPC_UNSIGNED, &umod, sizeof(umod)) != 0) { fail_step = 3; goto fail; }
+    if (h_open("file:///libqwen4_skel.so?qwen4_skel_handle_invoke&_modver=1.0&_dom=cdsp", &n->handle) != 0) { fail_step = 4; goto fail; }
     rpcmem_init();
     n->ctrl_in  = (uint32_t *)n->rpcmem_alloc(25, 1, 64);
     n->ctrl_out = (uint32_t *)n->rpcmem_alloc(25, 1, 64);
     n->io_buf   = (uint8_t  *)n->rpcmem_alloc(25, 1, Q4_NPU_IO_TOTAL);
-    if (!n->ctrl_in || !n->ctrl_out || !n->io_buf) goto fail;
+    if (!n->ctrl_in || !n->ctrl_out || !n->io_buf) { fail_step = 5; goto fail; }
     n->io_fd = n->rpcmem_to_fd(n->io_buf);
-    if (n->fastrpc_mmap(N5_CDSP_DOMAIN, n->io_fd, n->io_buf, 0, Q4_NPU_IO_TOTAL, 3) != 0) goto fail;
+    if (n->fastrpc_mmap(N5_CDSP_DOMAIN, n->io_fd, n->io_buf, 0, Q4_NPU_IO_TOTAL, 3) != 0) { fail_step = 6; goto fail; }
     n->io_mapped = 1;
     uint64_t qid = 0;
-    if (n->dq_create(N5_CDSP_DOMAIN, 0, 16384, 16384, NULL, NULL, NULL, &n->dq) != 0) goto fail;
-    if (n->dq_export(n->dq, &qid) != 0) goto fail;
+    if (n->dq_create(N5_CDSP_DOMAIN, 0, 16384, 16384, NULL, NULL, NULL, &n->dq) != 0) { fail_step = 7; goto fail; }
+    if (n->dq_export(n->dq, &qid) != 0) { fail_step = 8; goto fail; }
 
     /* Enable Direct FP16 HMX (0x484d5803u): preserves 4.6875 MiB VTCM for ALL 32x gdp_wo (2.53 MiB)
      * preloads AND unlocks Q4_OP_HMX_FP16_GEMM directly on Tile32 weights for B=16..64 prefill! */
@@ -984,7 +985,12 @@ static int n5_npu_init(n5_npu_t *n, const char *skel_dir) {
     n->ctrl_in[3] = Q4_NPU_IO_TOTAL;
     n->ctrl_in[4] = Q4_HMX_FP16;
     n5_rarg pa[2] = { {.buf={n->ctrl_in, 32}}, {.buf={n->ctrl_out, 32}} };
-    if (n->h_invoke(n->handle, N5_SCALARS(2, 1, 1), pa) != 0 || n->ctrl_out[3] != 0 || n->ctrl_out[4] == 0) goto fail;
+    int inv_rc = n->h_invoke(n->handle, N5_SCALARS(2, 1, 1), pa);
+    if (inv_rc != 0 || n->ctrl_out[3] != 0 || n->ctrl_out[4] == 0) {
+        fprintf(stderr, "[N5-NPU] init invoke fail: rc=%d out=[%u,%u,%u,%u,0x%x,0x%x]\n",
+                inv_rc, n->ctrl_out[0], n->ctrl_out[1], n->ctrl_out[2], n->ctrl_out[3], n->ctrl_out[4], n->ctrl_out[5]);
+        fail_step = 9; goto fail;
+    }
     n->io_va = n->ctrl_out[4];
     n->hmx_enabled = (n->ctrl_out[5] == Q4_HMX_FP16) ? 1 : 0;
     n->enabled = 1;
@@ -993,6 +999,7 @@ static int n5_npu_init(n5_npu_t *n, const char *skel_dir) {
             n->dq_read_nb ? 1 : 0, n->io_va);
     return 0;
 fail:
+    fprintf(stderr, "[N5-NPU] init failed at step=%d (skel_dir=%s)\n", fail_step, skel_dir ? skel_dir : "(null)");
     n5_npu_shutdown(n);
     return -1;
 }
@@ -1027,6 +1034,14 @@ static uint32_t n5_npu_stage_tile32_rows(n5_npu_t *n, const uint8_t *w_bytes, co
     q4_tile32_pack_matrix(w_bytes, s, b, (uint32_t)M, (uint32_t)K, dst);
     n->chunk_used[best_i] = uoff + aligned;
     return va;
+}
+
+static inline int n5_npu_set_power(n5_npu_t *n, int turbo) {
+    if (!n || !n->enabled) return 0;
+    q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.pwr.op = Q4_OP_PWR_VOTE;
+    cmd.pwr.mode = turbo ? 1u : 0u;
+    return n5_npu_dq_call(n, &cmd, NULL, 0);
 }
 
 static int n5_npu_preload_vtcm(n5_npu_t *n, uint32_t w_va, uint32_t bytes) {
@@ -1297,31 +1312,86 @@ static int n5_npu_q4_linear_hmx(void *ctx, const n5_q4_t *mat, int B, const floa
 
 typedef struct {
     int       n_slots;
+    int       n_t1;                                /* Dalga 3B: Tier-1 ION slots [0..n_t1-1] accessible by Hexagon v79 + CPU! */
+    int       t1_used;
+    int       t2_used;
     int       used_slots;
     uint32_t  exp_stride;
     int       slot_exp[N5_MAX_CACHE_SLOTS];
     uint8_t  *slot_ptrs[N5_MAX_CACHE_SLOTS];
+    uint32_t  slot_va[N5_MAX_CACHE_SLOTS];         /* 32-bit DSP VA for [0..n_t1-1], 0 for Tier-2 Host-RAM */
+    int       slot_fd[N5_MAX_CACHE_SLOTS];         /* ION dmabuf fd for [0..n_t1-1] */
+    uint32_t  slot_fd_off[N5_MAX_CACHE_SLOTS];     /* byte offset inside ION chunk */
+    uint8_t   slot_dirty[N5_MAX_CACHE_SLOTS];      /* 1 = CPU wrote to Tier-1 ION slot; flush to DDR before DSP! */
     uint8_t   pinned[N5_MAX_CACHE_SLOTS];
     int16_t   exp_to_slot[N5_TOTAL_EXPERTS];
     uint8_t   freq[N5_TOTAL_EXPERTS];
     uint32_t  last_use[N5_MAX_CACHE_SLOTS];
     uint8_t  *backing_pool; /* contiguous pool split into n_slots pointers for clean free */
+    int       t1_chunk_fds[8];
+    size_t    t1_chunk_szs[8];
+    int       t1_n_chunks;
+    void     *npu_ref;      /* optional n5_npu_t* for bulk Tier-1 flush after prewarm */
     uint32_t  tick;
     uint64_t  hits;
     uint64_t  misses;
 } n5_ecache_t;
 
-static int n5_ecache_init(n5_ecache_t *ec, int cache_mb, uint32_t exp_stride) {
+static int n5_ecache_init_ex(n5_ecache_t *ec, int cache_mb, uint32_t exp_stride, void *npu_ptr, int enable_t1_ion) {
     memset(ec, 0, sizeof(*ec));
     ec->exp_stride = exp_stride;
+    ec->npu_ref    = npu_ptr;
     int slots = (int)(((uint64_t)cache_mb * 1024ULL * 1024ULL) / (uint64_t)exp_stride);
     if (slots > N5_MAX_CACHE_SLOTS) slots = N5_MAX_CACHE_SLOTS;
     if (slots < 16) slots = 16;
     ec->n_slots = slots;
     for (int i = 0; i < N5_TOTAL_EXPERTS; i++) ec->exp_to_slot[i] = -1;
     for (int i = 0; i < slots; i++) ec->slot_exp[i] = -1;
-    /* Allocate each slot individually 4096B-aligned so O(1) pointer swap with cold_ptrs is 100% leak-free! */
-    for (int i = 0; i < slots; i++) {
+
+    int t1_built = 0;
+#ifdef N5_HAS_NPU
+    n5_npu_t *npu = (n5_npu_t *)npu_ptr;
+    if (enable_t1_ion && npu && npu->enabled && slots >= 128) {
+        /* Place ~50% of cache (up to 675 slots = 5 x 256 MiB ION chunks) in Tier-1 ION -> 0 extra RAM! */
+        int t1_cap = 675;
+        const char *env_t1 = getenv("N5_T1_MAX");
+        if (env_t1 && env_t1[0]) {
+            int v = atoi(env_t1);
+            if (v >= 0 && v <= 945) t1_cap = v;
+        }
+        int t1_target = (slots * 50) / 100;
+        if (t1_target > t1_cap) t1_target = t1_cap;
+        int per_chunk = (int)((256ULL * 1024ULL * 1024ULL) / (uint64_t)exp_stride);
+        if (per_chunk < 16) per_chunk = 16;
+        while (t1_built < t1_target && ec->t1_n_chunks < 8 && npu->n_chunks < 26) {
+            int want = t1_target - t1_built;
+            if (want > per_chunk) want = per_chunk;
+            size_t cbytes = (size_t)want * (size_t)exp_stride;
+            n5_chunk_t c; memset(&c, 0, sizeof(c));
+            if (n5_npu_map_chunk(npu, cbytes, &c) != 0) break;
+            /* Mark entire chunk used so Tile32 staging never overwrites Tier-1 expert slots! */
+            if (npu->n_chunks > 0) npu->chunk_used[npu->n_chunks - 1] = c.size;
+            ec->t1_chunk_fds[ec->t1_n_chunks] = c.fd;
+            ec->t1_chunk_szs[ec->t1_n_chunks] = c.size;
+            ec->t1_n_chunks++;
+            for (int k = 0; k < want; k++) {
+                uint32_t off = (uint32_t)((size_t)k * (size_t)exp_stride);
+                ec->slot_ptrs[t1_built]   = c.host + off;
+                ec->slot_va[t1_built]     = c.dsp_va + off;
+                ec->slot_fd[t1_built]     = c.fd;
+                ec->slot_fd_off[t1_built] = off;
+                ec->slot_dirty[t1_built]  = 0;
+                t1_built++;
+            }
+        }
+    }
+#else
+    (void)enable_t1_ion;
+#endif
+    ec->n_t1 = t1_built;
+
+    /* Allocate Tier-2 Host-RAM slots individually 4096B-aligned for 0-copy O(1) O_DIRECT pointer swaps! */
+    for (int i = t1_built; i < slots; i++) {
         ec->slot_ptrs[i] = (uint8_t *)n5_aligned_alloc(4096, exp_stride);
         if (!ec->slot_ptrs[i]) {
             ec->n_slots = i;
@@ -1331,12 +1401,22 @@ static int n5_ecache_init(n5_ecache_t *ec, int cache_mb, uint32_t exp_stride) {
     return (ec->n_slots >= 16) ? 0 : -1;
 }
 
+static inline int n5_ecache_init(n5_ecache_t *ec, int cache_mb, uint32_t exp_stride) {
+    return n5_ecache_init_ex(ec, cache_mb, exp_stride, NULL, 0);
+}
+
 static void n5_ecache_free(n5_ecache_t *ec) {
-    for (int i = 0; i < ec->n_slots; i++) {
+    /* Only free Tier-2 Host-RAM slots; Tier-1 ION chunks belong to m->npu.chunks[]! */
+    for (int i = ec->n_t1; i < ec->n_slots; i++) {
         n5_aligned_free(ec->slot_ptrs[i]);
         ec->slot_ptrs[i] = NULL;
     }
+    for (int i = 0; i < ec->n_t1; i++) ec->slot_ptrs[i] = NULL;
     ec->n_slots = 0;
+    ec->n_t1    = 0;
+    ec->t1_used = 0;
+    ec->t2_used = 0;
+    ec->used_slots = 0;
 }
 
 static inline void n5_ecache_touch(n5_ecache_t *ec, int gexp) {
@@ -1346,18 +1426,40 @@ static inline void n5_ecache_touch(n5_ecache_t *ec, int gexp) {
     }
 }
 
-/* Zero-copy O(1) pointer-swap admission (0 bytes copied vs 3.34 MB memcpy!) */
+/* Zero-copy O(1) pointer-swap admission for Tier-2 Host-RAM + safe memcpy admission/promotion for Tier-1 ION! */
 static void n5_ecache_maybe_admit_swap(n5_ecache_t *ec, int gexp, uint8_t **src_ptr_io) {
     if (ec->exp_to_slot[gexp] >= 0) return;
-    int victim = -1;
-    if (ec->used_slots < ec->n_slots) {
-        victim = ec->used_slots++;
-    } else {
-        if (ec->freq[gexp] < 2) return; /* 2-hit admission filter */
+    if (ec->t1_used < ec->n_t1 || ec->t2_used < (ec->n_slots - ec->n_t1)) {
+        int victim;
+        int t2_cap = ec->n_slots - ec->n_t1;
+        /* Keep ~45/55 balance across layers while filling cold cache from scratch */
+        int pick_t1 = (ec->t1_used < ec->n_t1) &&
+                      (ec->t2_used >= t2_cap || ((ec->used_slots & 1) == 0));
+        if (pick_t1) {
+            victim = ec->t1_used++;
+            /* Tier-1 ION slot: copy so *src_ptr_io stays posix_memalign (O_DIRECT safe!) */
+            memcpy(ec->slot_ptrs[victim], *src_ptr_io, ec->exp_stride);
+            ec->slot_dirty[victim] = 1;
+        } else {
+            victim = ec->n_t1 + ec->t2_used++;
+            uint8_t *old_buf = ec->slot_ptrs[victim];
+            ec->slot_ptrs[victim] = *src_ptr_io;
+            *src_ptr_io = old_buf;
+        }
+        ec->used_slots++;
+        ec->slot_exp[victim] = gexp;
+        ec->exp_to_slot[gexp] = (int16_t)victim;
+        ec->last_use[victim] = ec->tick;
+        return;
+    }
+    if (ec->freq[gexp] < 2) return; /* 2-hit admission filter */
+    int t2_n = ec->n_slots - ec->n_t1;
+    if (t2_n > 0) {
+        int victim = -1;
         uint32_t oldest = 0xFFFFFFFFu;
-        int base = (int)(ec->tick % (uint32_t)ec->n_slots);
+        int base = (int)(ec->tick % (uint32_t)t2_n);
         for (int k = 0; k < 12; k++) {
-            int s = (base + k * 97) % ec->n_slots;
+            int s = ec->n_t1 + ((base + k * 97) % t2_n);
             if (ec->pinned[s]) continue;
             if (ec->last_use[s] < oldest) { oldest = ec->last_use[s]; victim = s; }
         }
@@ -1365,20 +1467,69 @@ static void n5_ecache_maybe_admit_swap(n5_ecache_t *ec, int gexp, uint8_t **src_
         int old_e = ec->slot_exp[victim];
         if (old_e >= 0 && ec->freq[gexp] < ec->freq[old_e]) return;
         if (old_e >= 0) ec->exp_to_slot[old_e] = -1;
+        /* Optional Tier-1 promotion: if gexp is very hot (>= 6) and beats a cold Tier-1 slot by +3,
+         * demote that Tier-1 slot into Tier-2 victim and copy gexp straight into Tier-1 ION! */
+        if (ec->n_t1 > 0 && ec->freq[gexp] >= 6) {
+            int t1v = -1;
+            uint32_t t1_old = 0xFFFFFFFFu;
+            int t1b = (int)(ec->tick % (uint32_t)ec->n_t1);
+            for (int k = 0; k < 4; k++) {
+                int s = (t1b + k * 37) % ec->n_t1;
+                if (ec->pinned[s]) continue;
+                if (ec->last_use[s] < t1_old) { t1_old = ec->last_use[s]; t1v = s; }
+            }
+            if (t1v >= 0) {
+                int t1_e = ec->slot_exp[t1v];
+                if (t1_e < 0 || ec->freq[gexp] >= (int)ec->freq[t1_e] + 3) {
+                    if (t1_e >= 0) {
+                        memcpy(ec->slot_ptrs[victim], ec->slot_ptrs[t1v], ec->exp_stride);
+                        ec->slot_exp[victim] = t1_e;
+                        ec->exp_to_slot[t1_e] = (int16_t)victim;
+                        ec->last_use[victim] = ec->last_use[t1v];
+                    } else {
+                        ec->slot_exp[victim] = -1;
+                    }
+                    memcpy(ec->slot_ptrs[t1v], *src_ptr_io, ec->exp_stride);
+                    ec->slot_dirty[t1v] = 1;
+                    ec->slot_exp[t1v] = gexp;
+                    ec->exp_to_slot[gexp] = (int16_t)t1v;
+                    ec->last_use[t1v] = ec->tick;
+                    return;
+                }
+            }
+        }
+        /* Standard Tier-2 O(1) pointer swap! */
+        uint8_t *old_buf = ec->slot_ptrs[victim];
+        ec->slot_ptrs[victim] = *src_ptr_io;
+        *src_ptr_io = old_buf;
+        ec->slot_exp[victim] = gexp;
+        ec->exp_to_slot[gexp] = (int16_t)victim;
+        ec->last_use[victim] = ec->tick;
+    } else if (ec->n_t1 > 0) {
+        int victim = -1;
+        uint32_t oldest = 0xFFFFFFFFu;
+        int base = (int)(ec->tick % (uint32_t)ec->n_t1);
+        for (int k = 0; k < 12; k++) {
+            int s = (base + k * 97) % ec->n_t1;
+            if (ec->pinned[s]) continue;
+            if (ec->last_use[s] < oldest) { oldest = ec->last_use[s]; victim = s; }
+        }
+        if (victim < 0) return;
+        int old_e = ec->slot_exp[victim];
+        if (old_e >= 0 && ec->freq[gexp] < ec->freq[old_e]) return;
+        if (old_e >= 0) ec->exp_to_slot[old_e] = -1;
+        memcpy(ec->slot_ptrs[victim], *src_ptr_io, ec->exp_stride);
+        ec->slot_dirty[victim] = 1;
+        ec->slot_exp[victim] = gexp;
+        ec->exp_to_slot[gexp] = (int16_t)victim;
+        ec->last_use[victim] = ec->tick;
     }
-    /* O(1) pointer swap! */
-    uint8_t *old_buf = ec->slot_ptrs[victim];
-    ec->slot_ptrs[victim] = *src_ptr_io;
-    *src_ptr_io = old_buf;
-    ec->slot_exp[victim] = gexp;
-    ec->exp_to_slot[gexp] = (int16_t)victim;
-    ec->last_use[victim] = ec->tick;
 }
 
 static int n5_ec_save_hot(const n5_ecache_t *ec, const char *path) {
     int32_t ids[N5_MAX_CACHE_SLOTS];
     int cnt = 0;
-    for (int i = 0; i < ec->used_slots && cnt < N5_MAX_CACHE_SLOTS; i++) {
+    for (int i = 0; i < ec->n_slots && cnt < N5_MAX_CACHE_SLOTS; i++) {
         if (ec->slot_exp[i] >= 0) ids[cnt++] = ec->slot_exp[i];
     }
     if (cnt == 0) return 0;
@@ -1409,36 +1560,301 @@ static int n5_ec_prewarm(n5_ecache_t *ec, n5_iopool_t *io, const char *path) {
     int got = (int)fread(ids, sizeof(int32_t), (size_t)n, f);
     fclose(f);
 
+    /* Temporary 16-slot posix_memalign bounce ring for O_DIRECT -> Tier-1 ION prewarm (avoids DMA-BUF EFAULT!) */
+    uint8_t *t1_bounce[16];
+    int n_bounce = 0;
+    if (ec->n_t1 > 0) {
+        for (int i = 0; i < 16; i++) {
+            t1_bounce[i] = (uint8_t *)n5_aligned_alloc(4096, ec->exp_stride);
+            if (!t1_bounce[i]) break;
+            n_bounce++;
+        }
+    }
+
     double t0 = n5_now_s();
     int loaded = 0;
-    atomic_int done_flags[128];
-    for (int base = 0; base < got; base += 128) {
-        int nb = (got - base > 128) ? 128 : (got - base);
+    int t1_loaded = 0;
+    atomic_int done_flags[64];
+    int idx_pos = 0;
+    int t1_acc = 0;
+    int t2_cap = ec->n_slots - ec->n_t1;
+    /* Uniform Bresenham stride across all 28 MoE layers while reading ascending LBA at >3 GB/s! */
+    while (idx_pos < got && ((n_bounce > 0 && ec->t1_used < ec->n_t1) || ec->t2_used < t2_cap)) {
+        int b_slots[16];
+        int b_cnt = 0;
         int jc = 0;
-        for (int i = 0; i < nb; i++) {
-            int gexp = ids[base + i];
-            if (gexp < 0 || gexp >= N5_TOTAL_EXPERTS || ec->exp_to_slot[gexp] >= 0) continue;
-            if (ec->used_slots >= ec->n_slots) break;
-            int slot = ec->used_slots++;
+        while (idx_pos < got && ((n_bounce > 0 && ec->t1_used < ec->n_t1) || ec->t2_used < t2_cap) && jc < 64) {
+            int gexp = ids[idx_pos];
+            if (gexp < 0 || gexp >= N5_TOTAL_EXPERTS || ec->exp_to_slot[gexp] >= 0) {
+                idx_pos++;
+                continue;
+            }
+            int want_t1 = 0;
+            if (n_bounce > 0 && ec->t1_used < ec->n_t1) {
+                if (ec->t2_used >= t2_cap) {
+                    want_t1 = 1;
+                } else {
+                    int next_acc = t1_acc + ec->n_t1;
+                    if (next_acc >= got) want_t1 = 1;
+                }
+            }
+            if (!want_t1 && ec->t2_used >= t2_cap) break;
+            if (want_t1 && b_cnt >= n_bounce) break; /* flush bounce ring before next Tier-1 batch */
+            idx_pos++;
+            if (ec->t2_used < t2_cap && n_bounce > 0 && ec->t1_used < ec->n_t1) {
+                t1_acc += ec->n_t1;
+                if (t1_acc >= got) t1_acc -= got;
+            }
+            int slot;
+            uint8_t *dst;
+            if (want_t1) {
+                slot = ec->t1_used++;
+                dst = t1_bounce[b_cnt];
+                b_slots[b_cnt++] = slot;
+                t1_loaded++;
+            } else {
+                slot = ec->n_t1 + ec->t2_used++;
+                dst = ec->slot_ptrs[slot];
+            }
+            ec->used_slots++;
             ec->slot_exp[slot] = gexp;
             ec->exp_to_slot[gexp] = (int16_t)slot;
             ec->freq[gexp] = 4;
             ec->last_use[slot] = ++ec->tick;
             atomic_store_explicit(&done_flags[jc], 0, memory_order_relaxed);
-            n5_iopool_enqueue(io, gexp, 1, 0, ec->slot_ptrs[slot], &done_flags[jc], NULL);
+            n5_iopool_enqueue(io, gexp, 1, 0, dst, &done_flags[jc], NULL);
             jc++;
             loaded++;
             if ((jc & 7) == 4) n5_iopool_wake(io);
         }
-        if (jc > 0) { n5_iopool_wake(io); n5_iopool_wait_all(io); }
+        if (jc > 0) {
+            n5_iopool_wake(io);
+            n5_iopool_wait_all(io);
+            for (int i = 0; i < b_cnt; i++) {
+                memcpy(ec->slot_ptrs[b_slots[i]], t1_bounce[i], ec->exp_stride);
+                ec->slot_dirty[b_slots[i]] = 1;
+            }
+        }
     }
+    for (int i = 0; i < n_bounce; i++) n5_aligned_free(t1_bounce[i]);
     free(ids);
+
+#ifdef N5_HAS_NPU
+    /* Flush Tier-1 ION chunks ONCE to DDR after prewarm -> 0 dirty flushes during decode! */
+    if (t1_loaded > 0 && ec->npu_ref) {
+        n5_npu_t *npu = (n5_npu_t *)ec->npu_ref;
+        if (npu->enabled) {
+            int all_ok = 1;
+            for (int c = 0; c < ec->t1_n_chunks; c++) {
+                q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+                cmd.hdr.op = Q4_OP_NOP;
+                struct q4_dq_buffer b = { (uint32_t)ec->t1_chunk_fds[c], (uint32_t)ec->t1_chunk_szs[c], 0,
+                                          Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP, {0} };
+                if (n5_npu_dq_call(npu, &cmd, &b, 1) != 0) all_ok = 0;
+            }
+            if (all_ok) {
+                for (int i = 0; i < ec->n_t1; i++) ec->slot_dirty[i] = 0;
+            }
+        }
+    }
+#endif
     double dt = n5_now_s() - t0;
-    fprintf(stderr, "[N5] Prewarmed %d hot experts (%.2f GiB) in %.2fs (%.2f GB/s)\n",
-            loaded, (loaded * (double)ec->exp_stride) / (1024.0 * 1024.0 * 1024.0),
+    fprintf(stderr, "[N5] Prewarmed %d hot experts (T1-ION=%d, T2-RAM=%d, %.2f GiB) in %.2fs (%.2f GB/s)\n",
+            loaded, t1_loaded, loaded - t1_loaded,
+            (loaded * (double)ec->exp_stride) / (1024.0 * 1024.0 * 1024.0),
             dt, (loaded * (double)ec->exp_stride) / (1e9 * (dt > 1e-6 ? dt : 1e-6)));
     return loaded;
 }
+
+#ifdef N5_HAS_NPU
+/* Async start B=1 multi-expert Q2.33_5L (1..10 Tier-1 ION experts) on Hexagon v79! */
+static int n5_npu_q233_start(n5_npu_t *n, n5_ecache_t *ec, const int *slots, const float *rws,
+                             int n_exp, const float *z_in) {
+    if (!n || !n->enabled || n_exp < 1 || n_exp > (int)Q4_N5_Q233_MAX_EXP) return -1;
+    memcpy(n->io_buf + Q4_NPU_IO_X_OFF, z_in, N5_LATENT_DIM * sizeof(float));
+    q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.n5_q233.op    = Q4_OP_N5_Q233_EXPERT;
+    cmd.n5_q233.seq   = ++n->seq;
+    cmd.n5_q233.x_off = Q4_NPU_IO_X_OFF;
+    cmd.n5_q233.y_off = Q4_NPU_IO_Y_OFF;
+    cmd.n5_q233.n_exp = (uint32_t)n_exp;
+    cmd.n5_q233.batch = 1u;
+    struct q4_dq_buffer txb[1 + Q4_N5_Q233_MAX_EXP];
+    txb[0].fd      = (uint32_t)n->io_fd;
+    txb[0].size    = N5_LATENT_DIM * 4u;
+    txb[0].offset  = Q4_NPU_IO_X_OFF;
+    txb[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+    txb[0].address = 0;
+    uint32_t n_txb = 1u;
+    int dirty_slots[Q4_N5_Q233_MAX_EXP];
+    int n_dirty = 0;
+    for (int i = 0; i < n_exp; i++) {
+        int s = slots[i];
+        if (s < 0 || s >= ec->n_t1 || !ec->slot_va[s]) return -2;
+        cmd.n5_q233.exp_va[i]  = ec->slot_va[s];
+        cmd.n5_q233.route_w[i] = rws[i];
+        if (ec->slot_dirty[s]) {
+            txb[n_txb].fd      = (uint32_t)ec->slot_fd[s];
+            txb[n_txb].size    = ec->exp_stride;
+            txb[n_txb].offset  = ec->slot_fd_off[s];
+            txb[n_txb].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+            txb[n_txb].address = 0;
+            n_txb++;
+            dirty_slots[n_dirty++] = s;
+        }
+    }
+    int wrc = n->dq_write(n->dq, Q4_DQ_PKT_MESSAGE | Q4_DQ_PKT_BUFFERS, n_txb, txb,
+                          sizeof(cmd), (const uint8_t *)&cmd, Q4_DQ_TIMEOUT_NONE);
+    if (wrc == 0) {
+        for (int i = 0; i < n_dirty; i++) ec->slot_dirty[dirty_slots[i]] = 0;
+    }
+    return wrc;
+}
+
+static int n5_npu_q233_finish_add(n5_npu_t *n, float *z_acc) {
+    q4_npu_resp_t resp;
+    if (n5_npu_dq_read_fast(n, &resp) != 0 || resp.status != 0) return -1;
+    const float *zy = (const float *)(n->io_buf + Q4_NPU_IO_Y_OFF);
+    for (int i = 0; i < N5_LATENT_DIM; i++) z_acc[i] += zy[i];
+    return 0;
+}
+
+/* Dalga 3B: Dual-Chip Prefill MoE async Hexagon v79 pipeline (supports both fixed-2D & CSR token lists!) */
+typedef struct {
+    n5_npu_t    *npu;
+    n5_ecache_t *ec;
+    int          is_csr;
+    const uint8_t  *cnt_u8;
+    const uint8_t (*toks_u8)[N5_PREFILL_MAX_C];
+    const float   (*ws_2d)[N5_PREFILL_MAX_C];
+    const int      *cnt_i32;
+    const int      *off_i32;
+    const uint16_t *csr_toks;
+    const float    *csr_ws;
+    const float    *z_in_all;
+    float          *tzacc0;
+    int          t1_ids[N5_N_EXPERTS];
+    int          t1_slots[N5_N_EXPERTS];
+    int          n_t1;
+    int          front;
+    int          back;
+    int          cur_idx;
+    int          cur_c0;
+    int          cur_nb;
+    int          cur_toks[16];
+    float        cur_ws[16];
+    int          in_flight;
+    int          failed;
+    uint64_t     exp_done;
+    uint64_t     tok_done;
+} n5_pf_npu_t;
+
+static inline int n5_pf_npu_exp_cnt(const n5_pf_npu_t *st, int e) {
+    return st->is_csr ? st->cnt_i32[e] : (int)st->cnt_u8[e];
+}
+
+static void n5_pf_npu_launch(n5_pf_npu_t *st) {
+    if (st->in_flight || st->failed) return;
+    while (1) {
+        if (st->cur_idx < 0) {
+            if (st->front >= st->back) return;
+            st->cur_idx = st->front++;
+            st->cur_c0  = 0;
+        }
+        int e = st->t1_ids[st->cur_idx];
+        int cnt = n5_pf_npu_exp_cnt(st, e);
+        if (st->cur_c0 >= cnt) {
+            st->exp_done++;
+            st->cur_idx = -1;
+            continue;
+        }
+        int nb = cnt - st->cur_c0;
+        if (nb > 16) nb = 16;
+        float *xb = (float *)(st->npu->io_buf + Q4_NPU_IO_X_OFF);
+        for (int k = 0; k < nb; k++) {
+            int t; float w;
+            if (st->is_csr) {
+                int p = st->off_i32[e] + st->cur_c0 + k;
+                t = (int)st->csr_toks[p];
+                w = st->csr_ws[p];
+            } else {
+                t = (int)st->toks_u8[e][st->cur_c0 + k];
+                w = st->ws_2d[e][st->cur_c0 + k];
+            }
+            st->cur_toks[k] = t;
+            st->cur_ws[k]   = w;
+            memcpy(xb + (size_t)k * N5_LATENT_DIM, st->z_in_all + (size_t)t * N5_LATENT_DIM,
+                   N5_LATENT_DIM * sizeof(float));
+        }
+        int slot = st->t1_slots[st->cur_idx];
+        uint32_t xbytes = (uint32_t)((size_t)nb * N5_LATENT_DIM * sizeof(float));
+        q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+        cmd.n5_q233.op         = Q4_OP_N5_Q233_EXPERT;
+        cmd.n5_q233.seq        = ++st->npu->seq;
+        cmd.n5_q233.x_off      = Q4_NPU_IO_X_OFF;
+        cmd.n5_q233.y_off      = Q4_NPU_IO_Y_OFF;
+        cmd.n5_q233.n_exp      = 1u;
+        cmd.n5_q233.batch      = (uint32_t)nb;
+        cmd.n5_q233.exp_va[0]  = st->ec->slot_va[slot];
+        cmd.n5_q233.route_w[0] = 1.0f;
+        struct q4_dq_buffer txb[2];
+        txb[0].fd      = (uint32_t)st->npu->io_fd;
+        txb[0].size    = xbytes;
+        txb[0].offset  = Q4_NPU_IO_X_OFF;
+        txb[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+        txb[0].address = 0;
+        uint32_t n_txb = 1u;
+        int was_dirty = st->ec->slot_dirty[slot] ? 1 : 0;
+        if (was_dirty) {
+            txb[1].fd      = (uint32_t)st->ec->slot_fd[slot];
+            txb[1].size    = st->ec->exp_stride;
+            txb[1].offset  = st->ec->slot_fd_off[slot];
+            txb[1].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+            txb[1].address = 0;
+            n_txb = 2u;
+        }
+        if (st->npu->dq_write(st->npu->dq, Q4_DQ_PKT_MESSAGE | Q4_DQ_PKT_BUFFERS, n_txb, txb,
+                              sizeof(cmd), (const uint8_t *)&cmd, Q4_DQ_TIMEOUT_NONE) != 0) {
+            st->failed = 1;
+            return;
+        }
+        if (was_dirty) st->ec->slot_dirty[slot] = 0;
+        st->cur_nb    = nb;
+        st->in_flight = 1;
+        return;
+    }
+}
+
+static void n5_pf_npu_poll(n5_pf_npu_t *st, int wait_blocking) {
+    if (!st->in_flight) {
+        if (!st->failed) n5_pf_npu_launch(st);
+        return;
+    }
+    q4_npu_resp_t resp;
+    int got = 0;
+    if (wait_blocking) {
+        got = (n5_npu_dq_read_fast(st->npu, &resp) == 0) ? 1 : -1;
+    } else {
+        got = n5_npu_dq_try_read(st->npu, &resp);
+    }
+    if (got == 0) return;
+    st->in_flight = 0;
+    if (got < 0 || resp.status != 0) {
+        st->failed = 1;
+        return;
+    }
+    const float *yout = (const float *)(st->npu->io_buf + Q4_NPU_IO_Y_OFF);
+    for (int k = 0; k < st->cur_nb; k++) {
+        float *dst = st->tzacc0 + (size_t)st->cur_toks[k] * N5_LATENT_DIM;
+        const float *src = yout + (size_t)k * N5_LATENT_DIM;
+        float w = st->cur_ws[k];
+        for (int i = 0; i < N5_LATENT_DIM; i++) dst[i] += src[i] * w;
+    }
+    st->cur_c0   += st->cur_nb;
+    st->tok_done += (uint64_t)st->cur_nb;
+    if (!wait_blocking) n5_pf_npu_launch(st);
+}
+#endif
 
 /* ---------------- Block, Scratch & Model Structures ---------------- */
 typedef struct {
@@ -1540,6 +1956,7 @@ typedef struct {
     float      cs_margin;
     int        disable_sparse_w2;
     int        disable_lm_cs;
+    int        no_npu_moe;
 
     n5_file_t  embed_file;
     n5_file_t  exp_file;
@@ -1591,7 +2008,8 @@ typedef struct {
     uint64_t   rng;
     uint64_t   tot_w2_nz, tot_w2_calls;
     uint64_t   la_hits, la_launched;
-    double     t_npu_dense, t_ufs_wait, t_moe_cpu, t_gdp_dsa, t_lm_head;
+    uint64_t   npu_exp_cnt;
+    double     t_npu_dense, t_ufs_wait, t_moe_cpu, t_moe_npu, t_gdp_dsa, t_lm_head;
     float      tail_skip_eps;
     int        prefill_chunk;
     int        repin_toks;
@@ -2859,12 +3277,21 @@ static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_overrid
         eff_cache_mb = 2048;
     }
 
+    const char *env_nomoe = getenv("N5_NO_NPU_MOE");
+    if (env_nomoe && atoi(env_nomoe) != 0) m->no_npu_moe = 1;
+    int want_t1_ion = (m->exp_fmt == N5_EXP_FMT_Q233_5L && !m->no_npu_moe) ? 1 : 0;
+#ifdef N5_HAS_NPU
+    if (n5_ecache_init_ex(&m->ecache, eff_cache_mb, m->exp_stride, &m->npu, want_t1_ion) != 0) goto fail;
+#else
+    (void)want_t1_ion;
     if (n5_ecache_init(&m->ecache, eff_cache_mb, m->exp_stride) != 0) goto fail;
+#endif
     n5_pool_init(&m->pool, nthreads);
     n5_iopool_init(&m->iopool, &m->exp_file, &m->pool, m->slice_bytes, m->exp_stride);
-    fprintf(stderr, "[N5] Ready: %s (%.2f MiB/exp), %d CPU threads, %d Host-RAM slots (%.2f GiB), max_seq=%d\n",
+    fprintf(stderr, "[N5] Ready: %s (%.2f MiB/exp), %d CPU threads, %d slots (T1-ION=%d, T2-RAM=%d, %.2f GiB), max_seq=%d\n",
             m->exp_fmt == N5_EXP_FMT_Q233_5L ? "Profil B Q2.33_5L" : "Profil A MXFP4",
             m->exp_stride / (1024.0 * 1024.0), m->pool.nt, m->ecache.n_slots,
+            m->ecache.n_t1, m->ecache.n_slots - m->ecache.n_t1,
             (m->ecache.n_slots * (double)m->exp_stride) / (1024.0 * 1024.0 * 1024.0), m->max_seq);
     return 0;
 fail:
@@ -3039,7 +3466,7 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
 #endif
         int top_ids[N5_TOP_K];
         float top_w[N5_TOP_K];
-        int hit_slots[N5_TOP_K], n_hits = 0, hit_done = 0;
+        int hit_slots[N5_TOP_K], n_hits = 0, hit_done = 0, n_t2_hits = 0;
         float hit_rw[N5_TOP_K];
         int cold_la_slot[N5_TOP_K], cold_la_gexp[N5_TOP_K];
         float cold_la_rw[N5_TOP_K];
@@ -3178,6 +3605,21 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
                 }
                 n5_iopool_wake(&m->iopool);
             }
+            /* Dalga 3B: Partition hit_slots so Tier-2 Host-RAM hits come FIRST (for CPU overlap during
+             * NPU dense) and Tier-1 ION hits come LAST (for async Dual-Chip Q4_OP_N5_Q233_EXPERT)! */
+            n_t2_hits = 0;
+            if (m->ecache.n_t1 > 0 && n_hits > 1) {
+                int t2_s[N5_TOP_K], t1_s[N5_TOP_K], n1 = 0;
+                float t2_w[N5_TOP_K], t1_w[N5_TOP_K];
+                for (int i = 0; i < n_hits; i++) {
+                    if (hit_slots[i] >= m->ecache.n_t1) { t2_s[n_t2_hits] = hit_slots[i]; t2_w[n_t2_hits] = hit_rw[i]; n_t2_hits++; }
+                    else { t1_s[n1] = hit_slots[i]; t1_w[n1] = hit_rw[i]; n1++; }
+                }
+                for (int i = 0; i < n_t2_hits; i++) { hit_slots[i] = t2_s[i]; hit_rw[i] = t2_w[i]; }
+                for (int i = 0; i < n1; i++) { hit_slots[n_t2_hits + i] = t1_s[i]; hit_rw[n_t2_hits + i] = t1_w[i]; }
+            } else {
+                for (int i = 0; i < n_hits; i++) if (hit_slots[i] >= m->ecache.n_t1) n_t2_hits++;
+            }
             /* Now compute b->down + quantize_z768 while UFS 4.0 is already seeking! */
             n5_q8_gemv(m, &b->down, sc->x_sc, sc->z_in);
             n5_quantize_z768(sc->z_in, m->exp_fmt == N5_EXP_FMT_Q233_5L, &zq);
@@ -3261,13 +3703,22 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
         }
 #endif
         if (npu_wo_async && b->fkind == 'E' && hit_done < n_hits) {
-            double tc0 = n5_now_s();
-            int rem_h = n_hits - hit_done;
-            const uint8_t *ptrs[N5_TOP_K]; float rws[N5_TOP_K];
-            for (int i = 0; i < rem_h; i++) { ptrs[i] = m->ecache.slot_ptrs[hit_slots[hit_done + i]]; rws[i] = hit_rw[hit_done + i]; }
-            n5_run_expert_wave(m, ptrs, rws, rem_h, sc->z_in, &zq, sc->z_acc);
-            hit_done = n_hits;
-            m->t_moe_cpu += n5_now_s() - tc0;
+            int wo_lim = n_hits;
+#ifdef N5_HAS_NPU
+            if (m->npu.enabled && !m->no_npu_moe && m->exp_fmt == N5_EXP_FMT_Q233_5L && m->ecache.n_t1 > 0 && !b->sh_w2.tile32_va) {
+                wo_lim = n_t2_hits;
+            }
+#endif
+            if (hit_done < wo_lim) {
+                double tc0 = n5_now_s();
+                int rem_h = wo_lim - hit_done;
+                if (rem_h > 2) rem_h = 2; /* keep wo_finish crisp so sh_w1 + Dual-Chip MoE fire ASAP! */
+                const uint8_t *ptrs[N5_TOP_K]; float rws[N5_TOP_K];
+                for (int i = 0; i < rem_h; i++) { ptrs[i] = m->ecache.slot_ptrs[hit_slots[hit_done + i]]; rws[i] = hit_rw[hit_done + i]; }
+                n5_run_expert_wave(m, ptrs, rws, rem_h, sc->z_in, &zq, sc->z_acc);
+                hit_done += rem_h;
+                m->t_moe_cpu += n5_now_s() - tc0;
+            }
         }
         tm_wait = n5_now_s();
 #ifdef N5_HAS_NPU
@@ -3365,7 +3816,12 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
         } else if (b->fkind == 'E') {
             n5_wide_read_norm(streams, b->ffn_r, b->ffn_norm, sc->x_ffn);
 
-            /* Fire sh_w1 async on NPU while Oryon runs any remaining hits! */
+            /* Fire sh_w1 async on NPU while Oryon runs remaining Tier-2 hits (preserve Tier-1 ION for Dual-Chip!) */
+            int npu_q233_avail = 0;
+#ifdef N5_HAS_NPU
+            npu_q233_avail = (m->npu.enabled && !m->no_npu_moe && m->exp_fmt == N5_EXP_FMT_Q233_5L &&
+                              m->ecache.n_t1 > 0 && !b->sh_w2.tile32_va) ? 1 : 0;
+#endif
             int sh1_async = 0;
             (void)sh1_async;
 #ifdef N5_HAS_NPU
@@ -3375,13 +3831,14 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
                 sh1_async = 1;
             }
 #endif
-            if (hit_done < n_hits) {
+            int sh1_lim = npu_q233_avail ? n_t2_hits : n_hits;
+            if (hit_done < sh1_lim) {
                 double tc0 = n5_now_s();
-                int rem_h = n_hits - hit_done;
+                int rem_h = sh1_lim - hit_done;
                 const uint8_t *ptrs[N5_TOP_K]; float rws[N5_TOP_K];
                 for (int i = 0; i < rem_h; i++) { ptrs[i] = m->ecache.slot_ptrs[hit_slots[hit_done + i]]; rws[i] = hit_rw[hit_done + i]; }
                 n5_run_expert_wave(m, ptrs, rws, rem_h, sc->z_in, &zq, sc->z_acc);
-                hit_done = n_hits;
+                hit_done = sh1_lim;
                 m->t_moe_cpu += n5_now_s() - tc0;
             }
 
@@ -3412,8 +3869,61 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
 #endif
             m->t_npu_dense += n5_now_s() - tm_wait;
 
-            /* Unified non-blocking drain over BOTH matched lookahead slots AND new cold slots! */
+            /* Dalga 3B: Dual-Chip Heterogeneous MoE! Launch remaining Tier-1 ION hits ASYNC on Hexagon v79
+             * (Q4_OP_N5_Q233_EXPERT) while 6 Oryon cores run CPU hits + sh_w2_col + all cold UFS waves! */
+            int npu_moe_async = 0, n_npu_moe = 0;
+            int npu_slots[N5_TOP_K];
+            float npu_rws[N5_TOP_K];
+            (void)npu_moe_async; (void)n_npu_moe; (void)npu_rws;
             int tot_pending = n_cold_la + n_cold_new;
+#ifdef N5_HAS_NPU
+            if (npu_q233_avail && !sh2_async && hit_done < n_hits) {
+                int rem_t1 = 0;
+                int t1_s[N5_TOP_K]; float t1_w[N5_TOP_K];
+                for (int i = hit_done; i < n_hits; i++) {
+                    if (hit_slots[i] < m->ecache.n_t1) {
+                        t1_s[rem_t1] = hit_slots[i];
+                        t1_w[rem_t1] = hit_rw[i];
+                        rem_t1++;
+                    }
+                }
+                if (rem_t1 > 0) {
+                    int cpu_pending = tot_pending + (sh2_defer_sp ? 1 : 0);
+                    int want_npu = rem_t1;
+                    if (cpu_pending < rem_t1) {
+                        /* Hexagon v79 runs Q2.33 ~1.8-2.3x faster than Oryon -> assign 3/4 of excess to NPU! */
+                        want_npu = cpu_pending + ((rem_t1 - cpu_pending) * 3 + 3) / 4;
+                    }
+                    if (want_npu > (int)Q4_N5_Q233_MAX_EXP) want_npu = (int)Q4_N5_Q233_MAX_EXP;
+                    if (want_npu > rem_t1) want_npu = rem_t1;
+                    if (want_npu > 0) {
+                        for (int i = 0; i < want_npu; i++) { npu_slots[i] = t1_s[i]; npu_rws[i] = t1_w[i]; }
+                        if (n5_npu_q233_start(&m->npu, &m->ecache, npu_slots, npu_rws, want_npu, sc->z_in) == 0) {
+                            npu_moe_async = 1;
+                            n_npu_moe = want_npu;
+                        }
+                    }
+                }
+            }
+#endif
+            /* Run any leftover hits NOT dispatched to Hexagon v79 right here on Oryon CPU IN PARALLEL! */
+            if (hit_done < n_hits) {
+                const uint8_t *ptrs[N5_TOP_K]; float rws[N5_TOP_K];
+                int cn = 0;
+                for (int i = hit_done; i < n_hits; i++) {
+                    int s = hit_slots[i], on_npu = 0;
+                    for (int j = 0; j < n_npu_moe; j++) { if (npu_slots[j] == s) { on_npu = 1; break; } }
+                    if (!on_npu) { ptrs[cn] = m->ecache.slot_ptrs[s]; rws[cn] = hit_rw[i]; cn++; }
+                }
+                if (cn > 0) {
+                    double tc0 = n5_now_s();
+                    n5_run_expert_wave(m, ptrs, rws, cn, sc->z_in, &zq, sc->z_acc);
+                    m->t_moe_cpu += n5_now_s() - tc0;
+                }
+                hit_done = n_hits;
+            }
+
+            /* Unified non-blocking drain over BOTH matched lookahead slots AND new cold slots! */
             if (tot_pending > 0) {
                 uint8_t done_la[N5_TOP_K], done_new[N5_TOP_K];
                 memset(done_la, 0, sizeof(done_la));
@@ -3483,6 +3993,28 @@ static int n5_forward_token_emb(n5_model_t *m, int32_t tok_id, const float *opt_
                 }
             }
 
+            /* Overlap CPU sh_w2_col BEFORE waiting on async Hexagon v79 Dual-Chip MoE! */
+            if (!sh2_done && sh2_defer_sp) {
+                double ts2 = n5_now_s();
+                n5_q4_col_sparse_gemv(m, &b->sh_w2_col, sc->sh_h, sc->sh_out);
+                sh2_done = 1;
+                m->t_npu_dense += n5_now_s() - ts2;
+            }
+
+#ifdef N5_HAS_NPU
+            if (npu_moe_async) {
+                double tmn = n5_now_s();
+                int nrc = n5_npu_q233_finish_add(&m->npu, sc->z_acc);
+                m->t_moe_npu += n5_now_s() - tmn;
+                if (nrc != 0) {
+                    const uint8_t *fb_p[N5_TOP_K];
+                    for (int i = 0; i < n_npu_moe; i++) fb_p[i] = m->ecache.slot_ptrs[npu_slots[i]];
+                    n5_run_expert_wave(m, fb_p, npu_rws, n_npu_moe, sc->z_in, &zq, sc->z_acc);
+                } else {
+                    m->npu_exp_cnt += (uint64_t)n_npu_moe;
+                }
+            }
+#endif
             for (int i = 0; i < n_hits; i++) m->ecache.pinned[hit_slots[i]] = 0;
 
             /* Overlap rmsnorm(z_acc) + b->up Q8 GEMV behind NPU sh_w2 BEFORE calling tile32_finish! */
@@ -3671,7 +4203,7 @@ static int n5_prefill_layer_outer_vis(n5_model_t *m, const int32_t *toks, int n_
 
     int rc_all = 0;
     double pf_t_npu = 0.0, pf_t_gdp = 0.0, pf_t_moe = 0.0, pf_t_ufs = 0.0;
-    uint64_t pf_n_hits = 0, pf_n_cold = 0;
+    uint64_t pf_n_hits = 0, pf_n_cold = 0, pf_npu_exp = 0;
 #ifdef N5_HAS_NPU
     uint64_t hmx_ok0 = m->npu.hmx_ok, hmx_fb0 = m->npu.hmx_fb;
 #endif
@@ -3911,15 +4443,48 @@ static int n5_prefill_layer_outer_vis(n5_model_t *m, const int32_t *toks, int n_
                 }
             } else if (b->fkind == 'E') {
                 memset(L_tzacc, 0, (size_t)nt * (size_t)N * N5_LATENT_DIM * sizeof(float));
-                if (n_hits > 0) {
+                /* Dalga 3B: Dual-Chip Prefill MoE — pipeline Tier-1 ION hits on Hexagon v79 concurrently
+                 * with Oryon CPU running Tier-2 hits + all cold UFS waves! */
+                int t2_ids[N5_N_EXPERTS], n_t2 = 0;
+                const uint8_t *t2_ptrs[N5_N_EXPERTS];
+#ifdef N5_HAS_NPU
+                n5_pf_npu_t pf_npu; memset(&pf_npu, 0, sizeof(pf_npu));
+                pf_npu.npu = &m->npu; pf_npu.ec = &m->ecache; pf_npu.is_csr = 1;
+                pf_npu.cnt_i32 = exp_cnt; pf_npu.off_i32 = exp_off;
+                pf_npu.csr_toks = csr_toks; pf_npu.csr_ws = csr_ws;
+                pf_npu.z_in_all = L_zin; pf_npu.tzacc0 = L_tzacc; pf_npu.cur_idx = -1;
+                int use_pf_npu = (m->npu.enabled && !m->no_npu_moe && m->exp_fmt == N5_EXP_FMT_Q233_5L && m->ecache.n_t1 > 0);
+                for (int i = 0; i < n_hits; i++) {
+                    if (use_pf_npu && hit_slots[i] < m->ecache.n_t1) {
+                        pf_npu.t1_ids[pf_npu.n_t1]   = hit_ids[i];
+                        pf_npu.t1_slots[pf_npu.n_t1] = hit_slots[i];
+                        pf_npu.n_t1++;
+                    } else {
+                        t2_ids[n_t2]  = hit_ids[i];
+                        t2_ptrs[n_t2] = hit_ptrs[i];
+                        n_t2++;
+                    }
+                }
+                pf_npu.back = pf_npu.n_t1;
+                if (pf_npu.n_t1 > 0) n5_pf_npu_launch(&pf_npu);
+#else
+                for (int i = 0; i < n_hits; i++) { t2_ids[n_t2] = hit_ids[i]; t2_ptrs[n_t2] = hit_ptrs[i]; n_t2++; }
+#endif
+                if (n_t2 > 0) {
                     double tm0 = n5_now_s();
-                    n5_lo_wave_t lw = { m->exp_fmt == N5_EXP_FMT_Q233_5L, N, n_hits, hit_ptrs, hit_ids,
+                    n5_lo_wave_t lw = { m->exp_fmt == N5_EXP_FMT_Q233_5L, N, n_t2, t2_ptrs, t2_ids,
                                         exp_off, exp_cnt, csr_toks, csr_ws, L_zin, L_zq, L_tzacc, 0 };
                     n5_pool_run(&m->pool, n5_lo_wave_worker, &lw);
                     pf_t_moe += n5_now_s() - tm0;
+#ifdef N5_HAS_NPU
+                    if (pf_npu.n_t1 > 0) n5_pf_npu_poll(&pf_npu, 0);
+#endif
                 }
                 int cold_rem = n_cold;
                 while (cold_rem > 0) {
+#ifdef N5_HAS_NPU
+                    if (pf_npu.n_t1 > 0) n5_pf_npu_poll(&pf_npu, 0);
+#endif
                     const uint8_t *w_ptrs[N5_PF_RING];
                     int w_ids[N5_PF_RING], w_slots[N5_PF_RING];
                     int wn = 0;
@@ -3985,6 +4550,9 @@ static int n5_prefill_layer_outer_vis(n5_model_t *m, const int32_t *toks, int n_
                     } else {
                         double tw0 = n5_now_s();
                         while (1) {
+#ifdef N5_HAS_NPU
+                            if (pf_npu.n_t1 > 0) n5_pf_npu_poll(&pf_npu, 0);
+#endif
                             int ready_now = 0;
                             for (int s = 0; s < N5_PF_RING; s++)
                                 if (ring_exp[s] >= 0 && atomic_load_explicit(&ring_done[s], memory_order_acquire) != 0) ready_now++;
@@ -3994,6 +4562,57 @@ static int n5_prefill_layer_outer_vis(n5_model_t *m, const int32_t *toks, int n_
                         pf_t_ufs += n5_now_s() - tw0;
                     }
                 }
+#ifdef N5_HAS_NPU
+                if (pf_npu.n_t1 > 0) {
+                    /* Work-steal remaining Tier-1 hits from back on Oryon CPU while Hexagon v79 finishes front! */
+                    while (pf_npu.front < pf_npu.back) {
+                        n5_pf_npu_poll(&pf_npu, 0);
+                        if (pf_npu.front >= pf_npu.back) break;
+                        int st_i = --pf_npu.back;
+                        int e = pf_npu.t1_ids[st_i];
+                        const uint8_t *ep = m->ecache.slot_ptrs[pf_npu.t1_slots[st_i]];
+                        int base = exp_off[e], cnt = exp_cnt[e];
+                        double tm0 = n5_now_s();
+                        for (int c0 = 0; c0 < cnt; c0 += 4) {
+                            int nb = (cnt - c0 < 4) ? (cnt - c0) : 4;
+                            const float *zf[4]; const n5_zquant_t *zq[4]; float rw[4]; float *zd[4];
+                            for (int k = 0; k < nb; k++) {
+                                int t = (int)csr_toks[base + c0 + k];
+                                zf[k] = L_zin + (size_t)t * N5_LATENT_DIM;
+                                zq[k] = &L_zq[t];
+                                rw[k] = csr_ws[base + c0 + k];
+                                zd[k] = L_tzacc + (size_t)t * N5_LATENT_DIM;
+                            }
+                            n5_run_expert_multi_parallel(m, ep, nb, zf, zq, rw, zd);
+                        }
+                        pf_t_moe += n5_now_s() - tm0;
+                    }
+                    while (pf_npu.in_flight || (!pf_npu.failed && pf_npu.cur_idx >= 0)) {
+                        n5_pf_npu_poll(&pf_npu, 1);
+                        if (!pf_npu.in_flight && !pf_npu.failed) n5_pf_npu_launch(&pf_npu);
+                        if (pf_npu.failed) break;
+                    }
+                    if (pf_npu.failed && pf_npu.cur_idx >= 0) {
+                        int e = pf_npu.t1_ids[pf_npu.cur_idx];
+                        const uint8_t *ep = m->ecache.slot_ptrs[pf_npu.t1_slots[pf_npu.cur_idx]];
+                        int base = exp_off[e], cnt = exp_cnt[e];
+                        for (int c0 = pf_npu.cur_c0; c0 < cnt; c0 += 4) {
+                            int nb = (cnt - c0 < 4) ? (cnt - c0) : 4;
+                            const float *zf[4]; const n5_zquant_t *zq[4]; float rw[4]; float *zd[4];
+                            for (int k = 0; k < nb; k++) {
+                                int t = (int)csr_toks[base + c0 + k];
+                                zf[k] = L_zin + (size_t)t * N5_LATENT_DIM;
+                                zq[k] = &L_zq[t];
+                                rw[k] = csr_ws[base + c0 + k];
+                                zd[k] = L_tzacc + (size_t)t * N5_LATENT_DIM;
+                            }
+                            n5_run_expert_multi_parallel(m, ep, nb, zf, zq, rw, zd);
+                        }
+                    }
+                    pf_npu_exp += pf_npu.exp_done;
+                    m->npu_exp_cnt += pf_npu.exp_done;
+                }
+#endif
                 for (int i = 0; i < n_hits; i++) m->ecache.pinned[hit_slots[i]] = 0;
 
                 /* Reduce thread-local z_acc -> L_zacc */
@@ -4060,12 +4679,13 @@ lo_done:
     n5_iopool_wait_all(&m->iopool);
     for (int i = 0; i < N5_LA_TOTAL; i++) atomic_store_explicit(&m->la_done[i], 1, memory_order_relaxed);
 #ifdef N5_HAS_NPU
-    fprintf(stderr, "[N5-PF-LO] N=%d npu=%.2fs gdp_dsa=%.2fs moe_cpu=%.2fs ufs_wait=%.2fs | uniq_hits=%llu uniq_cold=%llu | hmx=%llu/%llu\n",
+    fprintf(stderr, "[N5-PF-LO] N=%d npu=%.2fs gdp_dsa=%.2fs moe_cpu=%.2fs ufs_wait=%.2fs | uniq_hits=%llu(npu=%llu) uniq_cold=%llu | hmx=%llu/%llu\n",
             n_toks, pf_t_npu, pf_t_gdp, pf_t_moe, pf_t_ufs,
-            (unsigned long long)pf_n_hits, (unsigned long long)pf_n_cold,
+            (unsigned long long)pf_n_hits, (unsigned long long)pf_npu_exp, (unsigned long long)pf_n_cold,
             (unsigned long long)(m->npu.hmx_ok - hmx_ok0),
             (unsigned long long)((m->npu.hmx_ok - hmx_ok0) + (m->npu.hmx_fb - hmx_fb0)));
 #else
+    (void)pf_npu_exp;
     fprintf(stderr, "[N5-PF-LO] N=%d npu=%.2fs gdp_dsa=%.2fs moe_cpu=%.2fs ufs_wait=%.2fs | uniq_hits=%llu uniq_cold=%llu\n",
             n_toks, pf_t_npu, pf_t_gdp, pf_t_moe, pf_t_ufs,
             (unsigned long long)pf_n_hits, (unsigned long long)pf_n_cold);
@@ -4136,7 +4756,7 @@ static int n5_prefill_batch_vis(n5_model_t *m, const int32_t *toks, int n_toks,
 
     int rc_all = 0;
     double pf_t_npu = 0.0, pf_t_gdp = 0.0, pf_t_moe = 0.0, pf_t_ufs = 0.0;
-    uint64_t pf_n_hits = 0, pf_n_cold = 0;
+    uint64_t pf_n_hits = 0, pf_n_cold = 0, pf_npu_exp = 0;
 #ifdef N5_HAS_NPU
     uint64_t hmx_ok0 = m->npu.hmx_ok, hmx_fb0 = m->npu.hmx_fb;
 #endif
@@ -4376,20 +4996,53 @@ static int n5_prefill_batch_vis(n5_model_t *m, const int32_t *toks, int n_toks,
 
                 memset(B_tzacc, 0, (size_t)nt * (size_t)B * N5_LATENT_DIM * sizeof(float));
 
-                /* 1. Whole-Expert Multi-Token Wave over ALL RAM-hit experts (1 single barrier!) */
-                if (n_hits > 0) {
+                /* Dalga 3B: Dual-Chip Prefill MoE — pipeline Tier-1 ION hits on Hexagon v79 concurrently
+                 * with Oryon CPU running Tier-2 hits + all cold UFS waves! */
+                int t2_ids[N5_N_EXPERTS], n_t2 = 0;
+                const uint8_t *t2_ptrs[N5_N_EXPERTS];
+#ifdef N5_HAS_NPU
+                n5_pf_npu_t pf_npu; memset(&pf_npu, 0, sizeof(pf_npu));
+                pf_npu.npu = &m->npu; pf_npu.ec = &m->ecache; pf_npu.is_csr = 0;
+                pf_npu.cnt_u8 = exp_cnt; pf_npu.toks_u8 = exp_toks; pf_npu.ws_2d = exp_ws;
+                pf_npu.z_in_all = B_zin; pf_npu.tzacc0 = B_tzacc; pf_npu.cur_idx = -1;
+                int use_pf_npu = (m->npu.enabled && !m->no_npu_moe && m->exp_fmt == N5_EXP_FMT_Q233_5L && m->ecache.n_t1 > 0);
+                for (int i = 0; i < n_hits; i++) {
+                    if (use_pf_npu && hit_slots[i] < m->ecache.n_t1) {
+                        pf_npu.t1_ids[pf_npu.n_t1]   = hit_ids[i];
+                        pf_npu.t1_slots[pf_npu.n_t1] = hit_slots[i];
+                        pf_npu.n_t1++;
+                    } else {
+                        t2_ids[n_t2]  = hit_ids[i];
+                        t2_ptrs[n_t2] = hit_ptrs[i];
+                        n_t2++;
+                    }
+                }
+                pf_npu.back = pf_npu.n_t1;
+                if (pf_npu.n_t1 > 0) n5_pf_npu_launch(&pf_npu);
+#else
+                for (int i = 0; i < n_hits; i++) { t2_ids[n_t2] = hit_ids[i]; t2_ptrs[n_t2] = hit_ptrs[i]; n_t2++; }
+#endif
+
+                /* 1. Whole-Expert Multi-Token Wave over Tier-2 RAM-hit experts (1 single barrier!) */
+                if (n_t2 > 0) {
                     double tm0 = n5_now_s();
                     n5_pf_wave_t pw = {
-                        m->exp_fmt == N5_EXP_FMT_Q233_5L, B, n_hits, hit_ptrs, exp_cnt,
-                        exp_toks, exp_ws, hit_ids, B_zin, B_zq, B_tzacc, 0
+                        m->exp_fmt == N5_EXP_FMT_Q233_5L, B, n_t2, t2_ptrs, exp_cnt,
+                        exp_toks, exp_ws, t2_ids, B_zin, B_zq, B_tzacc, 0
                     };
                     n5_pool_run(&m->pool, n5_pf_wave_worker, &pw);
                     pf_t_moe += n5_now_s() - tm0;
+#ifdef N5_HAS_NPU
+                    if (pf_npu.n_t1 > 0) n5_pf_npu_poll(&pf_npu, 0);
+#endif
                 }
 
                 /* 2. Continuous 16-Slot Streaming Cold Wave (6-core parallel for small waves, zero idle cores!) */
                 int cold_rem = n_cold;
                 while (cold_rem > 0) {
+#ifdef N5_HAS_NPU
+                    if (pf_npu.n_t1 > 0) n5_pf_npu_poll(&pf_npu, 0);
+#endif
                     const uint8_t *w_ptrs[N5_PF_RING];
                     int w_ids[N5_PF_RING], w_slots[N5_PF_RING];
                     int wn = 0;
@@ -4466,6 +5119,9 @@ static int n5_prefill_batch_vis(n5_model_t *m, const int32_t *toks, int n_toks,
                     } else {
                         double tw0 = n5_now_s();
                         while (1) {
+#ifdef N5_HAS_NPU
+                            if (pf_npu.n_t1 > 0) n5_pf_npu_poll(&pf_npu, 0);
+#endif
                             int ready_now = 0;
                             for (int s = 0; s < N5_PF_RING; s++) {
                                 if (ring_exp[s] >= 0 && atomic_load_explicit(&ring_done[s], memory_order_acquire) != 0) ready_now++;
@@ -4476,6 +5132,56 @@ static int n5_prefill_batch_vis(n5_model_t *m, const int32_t *toks, int n_toks,
                         pf_t_ufs += n5_now_s() - tw0;
                     }
                 }
+#ifdef N5_HAS_NPU
+                if (pf_npu.n_t1 > 0) {
+                    while (pf_npu.front < pf_npu.back) {
+                        n5_pf_npu_poll(&pf_npu, 0);
+                        if (pf_npu.front >= pf_npu.back) break;
+                        int st_i = --pf_npu.back;
+                        int e = pf_npu.t1_ids[st_i];
+                        const uint8_t *ep = m->ecache.slot_ptrs[pf_npu.t1_slots[st_i]];
+                        int cnt = exp_cnt[e];
+                        double tm0 = n5_now_s();
+                        for (int c0 = 0; c0 < cnt; c0 += 4) {
+                            int nb = (cnt - c0 < 4) ? (cnt - c0) : 4;
+                            const float *zf[4]; const n5_zquant_t *zq[4]; float rw[4]; float *zd[4];
+                            for (int k = 0; k < nb; k++) {
+                                int t = exp_toks[e][c0 + k];
+                                zf[k] = B_zin + (size_t)t * N5_LATENT_DIM;
+                                zq[k] = &B_zq[t];
+                                rw[k] = exp_ws[e][c0 + k];
+                                zd[k] = B_tzacc + (size_t)t * N5_LATENT_DIM;
+                            }
+                            n5_run_expert_multi_parallel(m, ep, nb, zf, zq, rw, zd);
+                        }
+                        pf_t_moe += n5_now_s() - tm0;
+                    }
+                    while (pf_npu.in_flight || (!pf_npu.failed && pf_npu.cur_idx >= 0)) {
+                        n5_pf_npu_poll(&pf_npu, 1);
+                        if (!pf_npu.in_flight && !pf_npu.failed) n5_pf_npu_launch(&pf_npu);
+                        if (pf_npu.failed) break;
+                    }
+                    if (pf_npu.failed && pf_npu.cur_idx >= 0) {
+                        int e = pf_npu.t1_ids[pf_npu.cur_idx];
+                        const uint8_t *ep = m->ecache.slot_ptrs[pf_npu.t1_slots[pf_npu.cur_idx]];
+                        int cnt = exp_cnt[e];
+                        for (int c0 = pf_npu.cur_c0; c0 < cnt; c0 += 4) {
+                            int nb = (cnt - c0 < 4) ? (cnt - c0) : 4;
+                            const float *zf[4]; const n5_zquant_t *zq[4]; float rw[4]; float *zd[4];
+                            for (int k = 0; k < nb; k++) {
+                                int t = exp_toks[e][c0 + k];
+                                zf[k] = B_zin + (size_t)t * N5_LATENT_DIM;
+                                zq[k] = &B_zq[t];
+                                rw[k] = exp_ws[e][c0 + k];
+                                zd[k] = B_tzacc + (size_t)t * N5_LATENT_DIM;
+                            }
+                            n5_run_expert_multi_parallel(m, ep, nb, zf, zq, rw, zd);
+                        }
+                    }
+                    pf_npu_exp += pf_npu.exp_done;
+                    m->npu_exp_cnt += pf_npu.exp_done;
+                }
+#endif
                 for (int i = 0; i < n_hits; i++) m->ecache.pinned[hit_slots[i]] = 0;
 
                 /* Reduce thread-local z_acc -> B_zacc -> RMSNorm -> Batched Q8 up GEMM! */
@@ -4526,12 +5232,13 @@ done:
     n5_iopool_wait_all(&m->iopool);
     for (int i = 0; i < N5_LA_TOTAL; i++) atomic_store_explicit(&m->la_done[i], 1, memory_order_relaxed);
 #ifdef N5_HAS_NPU
-    fprintf(stderr, "[N5-PF] npu=%.2fs gdp_dsa=%.2fs moe_cpu=%.2fs ufs_wait=%.2fs | uniq_hits=%llu uniq_cold=%llu | hmx=%llu/%llu\n",
+    fprintf(stderr, "[N5-PF] npu=%.2fs gdp_dsa=%.2fs moe_cpu=%.2fs ufs_wait=%.2fs | uniq_hits=%llu(npu=%llu) uniq_cold=%llu | hmx=%llu/%llu\n",
             pf_t_npu, pf_t_gdp, pf_t_moe, pf_t_ufs,
-            (unsigned long long)pf_n_hits, (unsigned long long)pf_n_cold,
+            (unsigned long long)pf_n_hits, (unsigned long long)pf_npu_exp, (unsigned long long)pf_n_cold,
             (unsigned long long)(m->npu.hmx_ok - hmx_ok0),
             (unsigned long long)((m->npu.hmx_ok - hmx_ok0) + (m->npu.hmx_fb - hmx_fb0)));
 #else
+    (void)pf_npu_exp;
     fprintf(stderr, "[N5-PF] npu=%.2fs gdp_dsa=%.2fs moe_cpu=%.2fs ufs_wait=%.2fs | uniq_hits=%llu uniq_cold=%llu\n",
             pf_t_npu, pf_t_gdp, pf_t_moe, pf_t_ufs,
             (unsigned long long)pf_n_hits, (unsigned long long)pf_n_cold);
@@ -5423,11 +6130,12 @@ gen_done: ;
     double la_pct = model.la_launched ? (100.0 * model.la_hits / (double)model.la_launched) : 0.0;
     fprintf(stderr,
         "[N5] Decode %d tok in %.2fs = %.2f tok/s | Cache hit=%.1f%% (%llu/%llu) | ReLU^2 zeros=%.1f%% | Lookahead=%.1f%% (%llu/%llu)\n"
-        "[N5] Breakdown: npu_dense=%.2fs ufs_wait=%.2fs moe_cpu=%.2fs gdp_dsa=%.2fs lm_head=%.2fs\n",
+        "[N5] Breakdown: npu_dense=%.2fs ufs_wait=%.2fs moe_cpu=%.2fs moe_npu=%.2fs(%llu exp) gdp_dsa=%.2fs lm_head=%.2fs\n",
         generated, dt_d, generated / (dt_d > 1e-6 ? dt_d : 1e-6),
         hit_pct, (unsigned long long)model.ecache.hits, (unsigned long long)tot_e, zero_pct,
         la_pct, (unsigned long long)model.la_hits, (unsigned long long)model.la_launched,
-        model.t_npu_dense, model.t_ufs_wait, model.t_moe_cpu, model.t_gdp_dsa, model.t_lm_head);
+        model.t_npu_dense, model.t_ufs_wait, model.t_moe_cpu, model.t_moe_npu,
+        (unsigned long long)model.npu_exp_cnt, model.t_gdp_dsa, model.t_lm_head);
     if (model.lm_cs.loaded && model.lm_cs.calls > 0) {
         double pr_pct = 100.0 * (1.0 - (double)model.lm_cs.clusters_eval / (double)(model.lm_cs.clusters_total > 0 ? model.lm_cs.clusters_total : 1));
         double avg_rows = (double)model.lm_cs.rows_eval / (double)model.lm_cs.calls;

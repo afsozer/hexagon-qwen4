@@ -544,6 +544,15 @@ static void npu_flush_chunk_to_dsp(npu_ctx_t *npu, const npu_chunk_t *c) {
     npu_dq_call(npu, &cmd, &b, 1);
 }
 
+/* Dalga 3A: Dynamic CDSP power vote (0=idle DCVS/sleep between turns, 1=Turbo+ lock; ~0.77 ms) */
+static void q4_npu_set_power(npu_ctx_t *npu, int turbo) {
+    if (!npu || !npu->enabled) return;
+    q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.pwr.op   = Q4_OP_PWR_VOTE;
+    cmd.pwr.mode = turbo ? 1u : 0u;
+    (void)npu_dq_call(npu, &cmd, NULL, 0);
+}
+
 #ifdef __ANDROID__
 static char g_npu_skel_dir[512] = "/data/local/tmp";
 #else

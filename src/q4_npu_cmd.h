@@ -41,7 +41,9 @@ enum q4_npu_op {
     Q4_OP_HC_TILE32_DMA    = 26, /* Fused mHC (B=1..4) using 32-row lane-parallel VTCM DMA down/up + inject + collapse */
     Q4_OP_PRELOAD_VTCM     = 27, /* Async non-blocking DMA preload of a contiguous tile32 matrix into VTCM scratch */
     Q4_OP_Q6_TILE32_DMA    = 28, /* Exact 6-bit g64 32-row lane-parallel VTCM DMA + Top-K (lm_head & 65K shortlist) */
-    Q4_OP_STOP              = 99
+    Q4_OP_PWR_VOTE         = 29, /* Dynamic CDSP DCVS/MIPS/BW power vote (mode: 0=idle/sleep, 1=Turbo+) */
+    Q4_OP_N5_Q233_EXPERT   = 30, /* Native Hexagon v79 HVX + User DMA Q2.33_5L MoE (B=1 multi-exp OR B=2..16 single-exp) */
+    Q4_OP_STOP             = 99
 };
 
 #define Q4_GEMM_L_MAX_B    64
@@ -267,6 +269,25 @@ typedef struct {
     uint32_t bytes;      /* byte length (<= vtcm_dma_scratch size, e.g. 4.5 MiB la_out/fa_o) */
 } q4_cmd_preload_t;
 
+typedef struct {
+    uint32_t op;         /* Q4_OP_PWR_VOTE */
+    uint32_t seq;
+    uint32_t mode;       /* 0=idle DCVS release, 1=Turbo+ lock */
+} q4_cmd_pwr_t;
+
+#define Q4_N5_Q233_MAX_EXP 10u
+
+typedef struct {
+    uint32_t op;                          /* Q4_OP_N5_Q233_EXPERT */
+    uint32_t seq;
+    uint32_t x_off;                       /* g_io_base offset: float z_in[B][768] */
+    uint32_t y_off;                       /* g_io_base offset: float z_out[B][768] (or [768] if B==1) */
+    uint32_t n_exp;                       /* 1..10 experts (B==1) OR 1 expert (B>1) */
+    uint32_t batch;                       /* 1..16 tokens */
+    uint32_t exp_va[Q4_N5_Q233_MAX_EXP];  /* 32-bit DSP VA of each Q2.33_5L expert (1,982,464 B) */
+    float    route_w[Q4_N5_Q233_MAX_EXP]; /* routing weights (used when B==1) */
+} q4_cmd_n5_q233_t;
+
 typedef union {
     struct { uint32_t op; uint32_t seq; } hdr;
     q4_cmd_gemv_t      gemv;
@@ -280,6 +301,8 @@ typedef union {
     q4_cmd_hmx_dn_t    dn;
     q4_cmd_hmx_fa_t    fa;
     q4_cmd_preload_t   preload;
+    q4_cmd_pwr_t       pwr;
+    q4_cmd_n5_q233_t   n5_q233;
     uint8_t            raw[128];
 } q4_npu_cmd_t;
 _Static_assert(sizeof(q4_npu_cmd_t) == 128, "FastRPC command packet size");

@@ -467,6 +467,8 @@ enum {
     JOB_QUANT_T32    = 41,
     JOB_HC_INJ_T32   = 42,
     JOB_Q6_TILE32    = 43,
+    JOB_N5_Q233_W1   = 44,
+    JOB_N5_Q233_W2   = 45,
 #ifdef Q4_EXPERIMENTAL_HMX
     JOB_HMX_PACK, JOB_HMX_PIPE,
     JOB_HMX_F16_XSCALE, JOB_HMX_F16_PACKX, JOB_HMX_F16_PIPE,
@@ -5354,6 +5356,8 @@ static void exec_q4_tile32(int tid);
 static void exec_quant_t32(int tid);
 static void exec_hc_inj_t32(int tid);
 static void exec_q6_tile32(int tid);
+static void exec_n5_q233_w1(int tid);
+static void exec_n5_q233_w2(int tid);
 
 static void run_job_slice(int tid) {
     switch (g_job_type) {
@@ -5398,6 +5402,8 @@ static void run_job_slice(int tid) {
         case JOB_QUANT_T32:    exec_quant_t32(tid);        break;
         case JOB_HC_INJ_T32:   exec_hc_inj_t32(tid);       break;
         case JOB_Q6_TILE32:    exec_q6_tile32(tid);        break;
+        case JOB_N5_Q233_W1:   exec_n5_q233_w1(tid);       break;
+        case JOB_N5_Q233_W2:   exec_n5_q233_w2(tid);       break;
 #ifdef Q4_EXPERIMENTAL_HMX
         case JOB_HMX_PACK:        hmx_pack_x(tid);            break;
         case JOB_HMX_PIPE:        hmx_pipeline(tid);          break;
@@ -5819,12 +5825,12 @@ static int run_q4_tile32_dma(const q4_cmd_gemv_t *original) {
     vtcm_preload_drain();
 
     uint32_t max_slab_tiles = (uint32_t)((scratch_size / 2u) / tile_bytes);
-    max_slab_tiles &= ~(uint32_t)(N_HVX_THREADS - 1u);
+    max_slab_tiles = (max_slab_tiles / (uint32_t)N_HVX_THREADS) * (uint32_t)N_HVX_THREADS;
     if (!scratch || max_slab_tiles < (uint32_t)N_HVX_THREADS) return 0;
 
-    /* Target ~576 KiB per slab (16 tiles @ K=2048) for minimal tail drain bubble + full DMA BW */
+    /* Target ~576 KiB per slab (12-18 tiles, exact multiple of N_HVX_THREADS=6!) for balanced 6-thread DMA */
     uint32_t slab_tiles = (576u * 1024u) / tile_bytes;
-    slab_tiles = (slab_tiles + (uint32_t)(N_HVX_THREADS - 1u)) & ~(uint32_t)(N_HVX_THREADS - 1u);
+    slab_tiles = ((slab_tiles + (uint32_t)N_HVX_THREADS - 1u) / (uint32_t)N_HVX_THREADS) * (uint32_t)N_HVX_THREADS;
     if (slab_tiles < (uint32_t)N_HVX_THREADS) slab_tiles = (uint32_t)N_HVX_THREADS;
     if (slab_tiles > max_slab_tiles) slab_tiles = max_slab_tiles;
     const uint32_t slab_stride = (slab_tiles * tile_bytes + 127u) & ~127u;
@@ -6238,8 +6244,8 @@ static int run_q6_tile32_dma(const q4_cmd_gemv_t *cmd, uint32_t *out_flush_bytes
 
     const uint32_t tile_bytes = 32u * Q6_T32_GRP_BYTES; /* K=2048 -> 53,248 B/tile */
     uint32_t max_slab_tiles = (uint32_t)((scratch_size / 2u) / tile_bytes);
-    max_slab_tiles &= ~(uint32_t)(N_HVX_THREADS - 1u);
-    uint32_t slab_tiles = 16u; /* 16 tiles = 512 rows = 832 KiB per ping-pong slab (1.66 MiB total) */
+    max_slab_tiles = (max_slab_tiles / (uint32_t)N_HVX_THREADS) * (uint32_t)N_HVX_THREADS;
+    uint32_t slab_tiles = ((16u + (uint32_t)N_HVX_THREADS - 1u) / (uint32_t)N_HVX_THREADS) * (uint32_t)N_HVX_THREADS; /* 18 tiles on v79 (6x3), 16 on v75 (4x4) */
     if (slab_tiles > max_slab_tiles) slab_tiles = max_slab_tiles;
     if (slab_tiles < (uint32_t)N_HVX_THREADS) return 0;
     const uint32_t slab_stride = (slab_tiles * tile_bytes + 127u) & ~127u;
@@ -6358,7 +6364,12 @@ static int run_q6_tile32_dma(const q4_cmd_gemv_t *cmd, uint32_t *out_flush_bytes
     return 1;
 }
 
+#include "qwen4_n5_q233.h"
+
 /* ---------------- Main dspqueue Command Dispatch Loop ---------------- */
+static int set_turbo_power(void);
+static int set_idle_power(void);
+
 static void dsp_queue_loop(void *arg) {
     (void)arg;
     if (qurt_hvx_lock) qurt_hvx_lock(2);
@@ -6989,6 +7000,23 @@ static void dsp_queue_loop(void *arg) {
 #else
             resp.status = -1;
 #endif
+        } else if (cmd.hdr.op == Q4_OP_PWR_VOTE) {
+            int prc = (cmd.pwr.mode & 1u) ? set_turbo_power() : set_idle_power();
+            resp.status   = (prc == 0) ? 0 : prc;
+            resp.reserved = cmd.pwr.mode;
+        } else if (cmd.hdr.op == Q4_OP_N5_Q233_EXPERT && g_io_base) {
+            uint32_t y_bytes = 0u;
+            int ok = run_n5_q233_expert(&cmd.n5_q233, &y_bytes);
+            resp.reserved = ok ? cmd.n5_q233.n_exp : 0u;
+            resp.status   = ok ? 0 : -1;
+            if (ok && y_bytes > 0u) {
+                tx_bufs[0].fd      = g_io_fd;
+                tx_bufs[0].offset  = cmd.n5_q233.y_off;
+                tx_bufs[0].size    = (y_bytes + 63u) & ~63u;
+                tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                tx_bufs[0].address = 0;
+                n_tx_bufs = 1;
+            }
         } else if (cmd.hdr.op == Q4_OP_DMA_PROBE && g_io_base) {
             g_cur_dma_probe = cmd.dma_probe;
             dispatch_hvx(JOB_DMA_PROBE);
@@ -7063,7 +7091,48 @@ static int set_turbo_power(void) {
     *(uint64_t *)(req + 0x18) = 60000000000ULL;
     *(uint16_t *)(req + 0x20) = 100u;
     int rc2 = HAP_power_set(&g_pwr_ctx, (void *)req);
+#ifdef Q4_EXPERIMENTAL_HMX
+    if (g_hmx_mode) {
+        HAP_power_request_t hp = {0};
+        hp.type = HAP_power_set_HMX_v2;
+        hp.hmx_v2.set_clock = 1;
+        hp.hmx_v2.min_corner = hp.hmx_v2.target_corner = hp.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_TUR;
+        hp.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
+        (void)HAP_power_set(&g_pwr_ctx, &hp);
+    }
+#endif
     return (rc2 == 0) ? rc1 : rc2;
+}
+
+static int set_idle_power(void) {
+    if (!HAP_power_set) return -999;
+#ifdef Q4_EXPERIMENTAL_HMX
+    if (g_hmx_mode) {
+        HAP_power_request_t hp = {0};
+        hp.type = HAP_power_set_HMX_v2;
+        hp.hmx_v2.set_clock = 1;
+        hp.hmx_v2.min_corner = hp.hmx_v2.target_corner = hp.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_DISABLE;
+        (void)HAP_power_set(&g_pwr_ctx, &hp);
+    }
+#endif
+    uint8_t req[128] __attribute__((aligned(8)));
+
+    /* Release MIPS/BW floor first, then re-enable DCVS power-saver and CDSP sleep */
+    for (int i = 0; i < 128; i++) req[i] = 0;
+    req[0x00] = 0x01;
+    req[0x08] = 1;
+    req[0x14] = 1;
+    int rc2 = HAP_power_set(&g_pwr_ctx, (void *)req);
+
+    for (int i = 0; i < 128; i++) req[i] = 0;
+    req[0x00] = 0x0c;                                 /* HAP_power_set_DCVS_v3 */
+    req[0x08] = 1; req[0x09] = 1; req[0x0a] = 0x08u;  /* set_dcvs_enable=1, dcvs_enable=1, POWER_SAVER_AGGRESSIVE */
+    req[0x0b] = 1; *(uint32_t *)(req + 0x0c) = 65535u;/* set_latency=1, max latency tolerance (us) */
+    req[0x10] = 1;                                    /* core corner = 0 (HAP_DCVS_EXP_VCORNER_DISABLE) */
+    req[0x24] = 1;                                    /* bus corner = 0 (HAP_DCVS_EXP_VCORNER_DISABLE) */
+    req[0x54] = 1; req[0x55] = 0;                     /* set_sleep_disable=1, sleep_disable=0 (allow sleep!) */
+    int rc1 = HAP_power_set(&g_pwr_ctx, (void *)req);
+    return (rc1 == 0) ? rc2 : rc1;
 }
 
 static int do_init(uint32_t sc, remote_arg *pra) {
@@ -7154,6 +7223,35 @@ static int do_map_chunk(uint32_t sc, remote_arg *pra) {
     return 0;
 }
 
+static int do_unmap_chunk(uint32_t sc, remote_arg *pra) {
+    if (((sc >> 16) & 0xffu) < 1u || ((sc >> 8) & 0xffu) < 1u ||
+        !pra[0].buf.pv || !pra[1].buf.pv || pra[0].buf.nLen < 4u || pra[1].buf.nLen < 4u)
+        return -1;
+    const uint32_t *in = (const uint32_t *)pra[0].buf.pv;
+    uint32_t *out = (uint32_t *)pra[1].buf.pv;
+    uint32_t target_va = in[0];
+    if (!target_va || target_va == (uint32_t)(uintptr_t)g_io_base) { out[0] = 0xffffffffu; return 0; }
+    for (int i = 0; i < g_nmaps; i++) {
+        if ((uint32_t)(uintptr_t)g_maps[i] == target_va) {
+            uint32_t end_va = target_va + (uint32_t)g_map_szs[i];
+            if (g_vtcm_pre_va >= target_va && g_vtcm_pre_va < end_va) vtcm_preload_drain();
+            if (g_sh_pre_va >= target_va && g_sh_pre_va < end_va) { g_sh_pre_valid = 0; g_sh_pre_va = 0u; }
+            if (HAP_munmap2) HAP_munmap2(g_maps[i], g_map_szs[i]);
+            for (int j = i + 1; j < g_nmaps; j++) {
+                g_maps[j - 1] = g_maps[j];
+                g_map_szs[j - 1] = g_map_szs[j];
+            }
+            g_nmaps--;
+            g_maps[g_nmaps] = 0;
+            g_map_szs[g_nmaps] = 0;
+            out[0] = 0u;
+            return 0;
+        }
+    }
+    out[0] = 0xffffffffu;
+    return 0;
+}
+
 static void shutdown_all(void) {
     /* Signal stop & close dspqueue FIRST so dsp_queue_loop wakes up even on host SIGKILL! */
     atomic_store_explicit(&g_q_stop, 1, memory_order_release);
@@ -7192,6 +7290,7 @@ int qwen4_skel_handle_invoke(remote_handle64 _h, uint32_t _sc, remote_arg *_pra)
         case 2: return do_init(_sc, _pra);
         case 3: return do_map_chunk(_sc, _pra);
         case 4: shutdown_all(); return 0;
+        case 5: return do_unmap_chunk(_sc, _pra);
         default: return -1;
     }
 }

@@ -394,12 +394,14 @@ static void handle_oai_chat_completions_nemo5(int cfd, const char *body, const c
 
     n5_pool_repin(&m->pool, 0);
     n5_pool_set_active(&m->pool, 1);
+    srv_n5_cdsp_power(m, 1);
     m->tail_skip_eps = (strcmp(effort, "none") == 0) ? 0.025f : 0.0f;
 
     int ids_cap = (m->max_seq > 64) ? (m->max_seq - 64) : m->max_seq;
     int32_t *ids = (int32_t *)malloc((size_t)ids_cap * sizeof(int32_t));
     if (!ids) {
         free(tools_json);
+        srv_n5_cdsp_power(m, 0);
         atomic_store_explicit(&m->pool.active, 0, memory_order_relaxed);
         pthread_mutex_lock(&g_srv.mu);
         g_srv.busy = 0; g_srv.busy_kind = 0;
@@ -764,6 +766,7 @@ n5_oai_end: ;
     #undef N5_OAI_FLUSH_TC
     free(tc_args);
 
+    srv_n5_cdsp_power(m, 0);
     atomic_store_explicit(&m->pool.active, 0, memory_order_relaxed);
     double dt = now_s() - td0;
     double tok_s = (generated > 1 && dt > 0.001) ? ((generated - 1) / dt) : (dt > 0.001 ? generated / dt : 0.0);
@@ -1158,6 +1161,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
     }
 
     cpu_pool_set_active(&m->pool, 1);
+    srv_q4_cdsp_power(m, 1);
 
     double tpf0 = now_s();
     int sys_split_saved = 0;
@@ -1773,6 +1777,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
         }
     }
     cpu_pool_set_active(&m->pool, 0);
+    srv_q4_cdsp_power(m, 0);
 
     pthread_mutex_lock(&g_srv.mu);
     g_srv.last_tok_s = tok_s;
