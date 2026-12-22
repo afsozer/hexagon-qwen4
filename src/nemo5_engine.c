@@ -97,6 +97,12 @@
 #define N5_IO_THREADS       4
 #define N5_IO_MAX_JOBS      512
 
+#ifdef __ANDROID__
+#define N5_SHARED_BASE_DIR  "/data/local/tmp/nemo5"
+#else
+#define N5_SHARED_BASE_DIR  ""
+#endif
+
 /* ---------------- Portable Timing, Alignment & File I/O ---------------- */
 static double n5_now_s(void) {
 #ifdef _WIN32
@@ -130,6 +136,43 @@ static void n5_aligned_free(void *p) {
 #else
     free(p);
 #endif
+}
+
+static int n5_file_readable(const char *path) {
+#ifdef _WIN32
+    return (path && path[0] && _access(path, 4) == 0);
+#else
+    return (path && path[0] && access(path, R_OK) == 0);
+#endif
+}
+
+static void n5_resolve_asset(const char *dir, const char *name, char *out, size_t cap) {
+    if (!dir || !name || !out || cap == 0) {
+        if (out && cap > 0) out[0] = 0;
+        return;
+    }
+    snprintf(out, cap, "%s/%s", dir, name);
+    if (n5_file_readable(out)) return;
+    if (N5_SHARED_BASE_DIR[0] && strcmp(N5_SHARED_BASE_DIR, dir) != 0) {
+        char fb[512];
+        snprintf(fb, sizeof(fb), "%s/%s", N5_SHARED_BASE_DIR, name);
+        if (n5_file_readable(fb)) {
+            snprintf(out, cap, "%s", fb);
+            return;
+        }
+    }
+}
+
+static const char *n5_resolve_asset_dir(const char *dir, const char *name) {
+    if (!dir || !name) return dir;
+    char p[512];
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    if (n5_file_readable(p)) return dir;
+    if (N5_SHARED_BASE_DIR[0] && strcmp(N5_SHARED_BASE_DIR, dir) != 0) {
+        snprintf(p, sizeof(p), "%s/%s", N5_SHARED_BASE_DIR, name);
+        if (n5_file_readable(p)) return N5_SHARED_BASE_DIR;
+    }
+    return dir;
 }
 
 typedef struct {
@@ -3519,11 +3562,16 @@ static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_overrid
     m->prefill_chunk = 96;
 
     char p_tok[512], p_emb[512], p_den[512], p_exp[512];
-    snprintf(p_tok, sizeof(p_tok), "%s/nemo5_tok.bin", dir);
-    snprintf(p_emb, sizeof(p_emb), "%s/nemo5_embed_bf16.bin", dir);
-    snprintf(p_den, sizeof(p_den), "%s/nemo5_dense_q4.bin", dir);
-    if (exp_override && exp_override[0]) snprintf(p_exp, sizeof(p_exp), "%s", exp_override);
-    else snprintf(p_exp, sizeof(p_exp), "%s/nemo5_experts.bin", dir);
+    n5_resolve_asset(dir, "nemo5_tok.bin", p_tok, sizeof(p_tok));
+    n5_resolve_asset(dir, "nemo5_embed_bf16.bin", p_emb, sizeof(p_emb));
+    snprintf(p_den, sizeof(p_den), "%s/nemo5_dense_q4.bin", dir); /* local mandatory: no fallback */
+    if (exp_override && exp_override[0]) {
+        snprintf(p_exp, sizeof(p_exp), "%s", exp_override);
+    } else {
+        n5_resolve_asset(dir, "nemo5_experts.bin", p_exp, sizeof(p_exp));
+        if (!n5_file_readable(p_exp))
+            n5_resolve_asset(dir, "nemo5_experts_q233.bin", p_exp, sizeof(p_exp));
+    }
 
     if (n5_tok_load(&m->tok, p_tok) != 0) goto fail;
     if (n5_file_open(&m->embed_file, p_emb, 0) != 0) { perror("open embed"); goto fail; }
@@ -3537,7 +3585,7 @@ static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_overrid
     /* Dalga 1A: Auto-detect optional Column-Sparse Q4_g64 W2 sidecar (frees 262.5 MiB ION RAM!) */
     if (!m->disable_sparse_w2) {
         char p_sp[512];
-        snprintf(p_sp, sizeof(p_sp), "%s/nemo5_sparse_w2.bin", dir);
+        n5_resolve_asset(dir, "nemo5_sparse_w2.bin", p_sp, sizeof(p_sp));
         if (n5_mmap_open(&m->sparse_map, p_sp) == 0) {
             if (m->sparse_map.size >= 16 && memcmp(m->sparse_map.base, "Q4DENSE1", 8) == 0) {
                 uint32_t scnt = 0;
@@ -3566,7 +3614,7 @@ static int n5_model_load(n5_model_t *m, const char *dir, const char *exp_overrid
     /* Dalga 1B: Auto-detect optional Cauchy-Schwarz Hierarchical lm_head sidecar (frees 270 MiB ION RAM!) */
     if (!m->disable_lm_cs) {
         char p_cs[512];
-        snprintf(p_cs, sizeof(p_cs), "%s/nemo5_lm_cs.bin", dir);
+        n5_resolve_asset(dir, "nemo5_lm_cs.bin", p_cs, sizeof(p_cs));
         if (n5_lm_cs_load(&m->lm_cs, p_cs) == 0) {
             fprintf(stderr, "[N5-CS] Loaded Cauchy-Schwarz lm_head sidecar: hot=%u tail=%u clusters=%u (0 B tail ION!)\n",
                     m->lm_cs.n_hot, m->lm_cs.n_tail, m->lm_cs.n_clusters);
@@ -7292,7 +7340,7 @@ int main(int argc, char **argv) {
     n5_spec_bufs_t sbuf; memset(&sbuf, 0, sizeof(sbuf));
     if (use_sam) n5_sam_init(&sam, 3);
     if (use_mtp) {
-        if (n5_mtp_load(&model, &mtp, dir, mtp_pin) != 0) {
+        if (n5_mtp_load(&model, &mtp, n5_resolve_asset_dir(dir, "nemo5_mtp_dense_q4.bin"), mtp_pin) != 0) {
             fprintf(stderr, "[N5] MTP load failed, continuing with SAM only\n");
             use_mtp = 0;
         }
@@ -7305,7 +7353,7 @@ int main(int argc, char **argv) {
         uint8_t *rgb = n5_load_ppm_rgb(image_ppm, &iw, &ih);
         if (!rgb) { fprintf(stderr, "[N5-VIS] Failed to load PPM %s\n", image_ppm); n5_model_free(&model); return 2; }
         char vpath[512];
-        snprintf(vpath, sizeof(vpath), "%s/nemo5_vision_q4.bin", dir);
+        n5_resolve_asset(dir, "nemo5_vision_q4.bin", vpath, sizeof(vpath));
         if (n5_vision_encode_model(&model, vpath, rgb, iw, ih, &vis_embs, &vis_hm, &vis_wm) != 0) {
             fprintf(stderr, "[N5-VIS] Vision encode failed (%s)\n", vpath);
             free(rgb); n5_model_free(&model); return 2;

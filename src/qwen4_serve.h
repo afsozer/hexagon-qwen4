@@ -202,11 +202,11 @@ static int srv_is_inkling2_dir(const char *dir) {
 static int srv_is_nemo5_dir(const char *dir) {
     if (!dir || dir[0] != '/') return 0;
     char p1[320], p2[320], p2b[320], p3[320], p4[320];
-    snprintf(p1, sizeof(p1), "%s/nemo5_dense_q4.bin", dir);
-    snprintf(p2, sizeof(p2), "%s/nemo5_experts.bin", dir);
-    snprintf(p2b, sizeof(p2b), "%s/nemo5_experts_q233.bin", dir);
-    snprintf(p3, sizeof(p3), "%s/nemo5_embed_bf16.bin", dir);
-    snprintf(p4, sizeof(p4), "%s/nemo5_tok.bin", dir);
+    snprintf(p1, sizeof(p1), "%s/nemo5_dense_q4.bin", dir); /* local mandatory: no fallback */
+    n5_resolve_asset(dir, "nemo5_experts.bin", p2, sizeof(p2));
+    n5_resolve_asset(dir, "nemo5_experts_q233.bin", p2b, sizeof(p2b));
+    n5_resolve_asset(dir, "nemo5_embed_bf16.bin", p3, sizeof(p3));
+    n5_resolve_asset(dir, "nemo5_tok.bin", p4, sizeof(p4));
     return (access(p1, R_OK) == 0 && (access(p2, R_OK) == 0 || access(p2b, R_OK) == 0) &&
             access(p3, R_OK) == 0 && access(p4, R_OK) == 0);
 }
@@ -248,14 +248,24 @@ static uint32_t srv_hash_file_head(uint32_t h, const char *path) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return h;
     struct stat st;
+    uint64_t sz = 0;
     if (fstat(fd, &st) == 0) {
-        uint64_t sz = (uint64_t)st.st_size;
+        sz = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
         h = srv_fnv1a_bytes(h, &sz, sizeof(sz));
     }
     uint8_t buf[65536];
     ssize_t r = read(fd, buf, sizeof(buf));
-    close(fd);
     if (r > 0) h = srv_fnv1a_bytes(h, buf, (size_t)r);
+    if (sz > sizeof(buf)) {
+        uint64_t offs[2] = { sz / 2ULL, (sz / 4ULL) * 3ULL };
+        for (int i = 0; i < 2; i++) {
+            if (offs[i] > 0 && offs[i] < sz) {
+                ssize_t r2 = pread(fd, buf, sizeof(buf), (off_t)offs[i]);
+                if (r2 > 0) h = srv_fnv1a_bytes(h, buf, (size_t)r2);
+            }
+        }
+    }
+    close(fd);
     return h;
 }
 
@@ -267,8 +277,8 @@ static uint32_t srv_compute_model_fp(const char *dir) {
         if (srv_is_nemo5_dir(dir)) {
             char d[384], e[384];
             snprintf(d, sizeof(d), "%s/nemo5_dense_q4.bin", dir);
-            snprintf(e, sizeof(e), "%s/nemo5_experts_q233.bin", dir);
-            if (access(e, R_OK) != 0) snprintf(e, sizeof(e), "%s/nemo5_experts.bin", dir);
+            n5_resolve_asset(dir, "nemo5_experts_q233.bin", e, sizeof(e));
+            if (access(e, R_OK) != 0) n5_resolve_asset(dir, "nemo5_experts.bin", e, sizeof(e));
             h = srv_hash_file_head(h, d);
             h = srv_hash_file_head(h, e);
             return h ? h : 1u;
@@ -1049,7 +1059,7 @@ static int srv_ensure_loaded_locked(void) {
         if (g_srv.use_npu && n5_threads > 6) n5_threads = 6;
 #endif
         char exp_p[384] = {0};
-        snprintf(exp_p, sizeof(exp_p), "%s/nemo5_experts_q233.bin", g_srv.dir);
+        n5_resolve_asset(g_srv.dir, "nemo5_experts_q233.bin", exp_p, sizeof(exp_p));
         if (access(exp_p, R_OK) != 0) exp_p[0] = 0;
         pthread_mutex_unlock(&g_srv.mu);
 #ifdef Q4_HAS_HEXAGON_NPU
@@ -1070,7 +1080,10 @@ static int srv_ensure_loaded_locked(void) {
                     HEXA_LOG("[HEXA-SRV] Loaded persistent SAM ring (%lld tok)", (long long)g_srv.n5_sam.ring_total);
                 }
             }
-            if (g_srv.n5_mtp_wanted) n5_mtp_load(&g_srv.n5_model, &g_srv.n5_mtp, g_srv.dir, 1);
+            if (g_srv.n5_mtp_wanted) {
+                n5_mtp_load(&g_srv.n5_model, &g_srv.n5_mtp,
+                            n5_resolve_asset_dir(g_srv.dir, "nemo5_mtp_dense_q4.bin"), 1);
+            }
             if ((g_ec_prewarm || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u) {
                 char hpath[512];
                 srv_n5_hot_path(hpath, sizeof(hpath));
@@ -2182,7 +2195,7 @@ static void srv_handle_chat_sse_nemo5(int cfd, const char *body, char *msg, char
     int    n_enc_imgs = 0;
     if (!aborted && raw_imgs && n_raw_imgs > 0) {
         char vpath[512];
-        snprintf(vpath, sizeof(vpath), "%s/nemo5_vision_q4.bin", m->dir_path);
+        n5_resolve_asset(m->dir_path, "nemo5_vision_q4.bin", vpath, sizeof(vpath));
         if (access(vpath, R_OK) == 0) {
             const char *vev = "data: {\"status\":\"vision\"}\n\n";
             send_all(cfd, vev, strlen(vev));
@@ -2919,7 +2932,7 @@ static void handle_vision_prewarm(int cfd, const char *body) {
     atomic_store(&g_srv.abort_gen, 0);
     n5_model_t *m = &g_srv.n5_model;
     char vpath[512];
-    snprintf(vpath, sizeof(vpath), "%s/nemo5_vision_q4.bin", m->dir_path);
+    n5_resolve_asset(m->dir_path, "nemo5_vision_q4.bin", vpath, sizeof(vpath));
     pthread_mutex_unlock(&g_srv.mu);
 
     double t0 = now_s();
@@ -4225,7 +4238,7 @@ static void *client_thread(void *arg) {
             if (loaded) mtp_on = g_srv.n5_mtp_wanted && g_srv.n5_mtp.loaded;
             else {
                 char mp[384];
-                snprintf(mp, sizeof(mp), "%s/nemo5_mtp_dense_q4.bin", g_srv.dir);
+                n5_resolve_asset(g_srv.dir, "nemo5_mtp_dense_q4.bin", mp, sizeof(mp));
                 mtp_on = g_srv.n5_mtp_wanted && (access(mp, R_OK) == 0);
             }
         } else {
@@ -4259,7 +4272,7 @@ static void *client_thread(void *arg) {
         char vpath[512], lpath[512];
         int vision_ready = 0;
         if (is_n5) {
-            snprintf(vpath, sizeof(vpath), "%s/nemo5_vision_q4.bin", g_srv.dir);
+            n5_resolve_asset(g_srv.dir, "nemo5_vision_q4.bin", vpath, sizeof(vpath));
             vision_ready = (access(vpath, R_OK) == 0);
         } else if (!is_alt) {
             q4_resolve_file(g_srv.dir, "qwen4_vision.bin", vpath, sizeof(vpath));
@@ -4288,7 +4301,7 @@ static void *client_thread(void *arg) {
             if (loaded) expert_mb = g_srv.n5_model.exp_stride / (1024.0 * 1024.0);
             else {
                 char q2p[384];
-                snprintf(q2p, sizeof(q2p), "%s/nemo5_experts_q233.bin", g_srv.dir);
+                n5_resolve_asset(g_srv.dir, "nemo5_experts_q233.bin", q2p, sizeof(q2p));
                 expert_mb = (access(q2p, R_OK) == 0) ? 1.891 : 3.188;
             }
         }
@@ -4686,7 +4699,8 @@ static void *client_thread(void *arg) {
                 char mdir[256];
                 snprintf(mdir, sizeof(mdir), "%s", g_srv.dir);
                 pthread_mutex_unlock(&g_srv.mu);
-                n5_mtp_load(&g_srv.n5_model, &g_srv.n5_mtp, mdir, 0); /* streaming on live toggle to avoid OOM */
+                n5_mtp_load(&g_srv.n5_model, &g_srv.n5_mtp,
+                            n5_resolve_asset_dir(mdir, "nemo5_mtp_dense_q4.bin"), 0); /* streaming on live toggle to avoid OOM */
                 pthread_mutex_lock(&g_srv.mu);
                 g_srv.busy = 0;
             }
@@ -4844,7 +4858,7 @@ static void *client_thread(void *arg) {
                 char vpath[512], lpath[512];
                 int vision_ready = 0;
                 if (is_n5_dir) {
-                    snprintf(vpath, sizeof(vpath), "%s/nemo5_vision_q4.bin", g_srv.dir);
+                    n5_resolve_asset(g_srv.dir, "nemo5_vision_q4.bin", vpath, sizeof(vpath));
                     vision_ready = (access(vpath, R_OK) == 0);
                 } else if (!is_alt_dir) {
                     q4_resolve_file(g_srv.dir, "qwen4_vision.bin", vpath, sizeof(vpath));
