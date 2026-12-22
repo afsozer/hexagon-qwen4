@@ -62,9 +62,6 @@ typedef struct {
     int  loop_mode; /* Q4_LOOP_OFF/AUTO/T2/T3 (persisted across idle unload/reload) */
     q4_model_t model;
     q4_mtp_t   mtp;
-    q4_council_state_t council;
-    char       council_state_id[64];
-    char       council_roles[Q4_COUNCIL_MAX_B][64];
     int        q4_hot_dirty;
     float      q4_loop_base_tau1;
     float      base_router_bias;
@@ -1375,8 +1372,6 @@ static void srv_unload_locked(void) {
             g_srv.q4_hot_dirty = 0;
         }
         g_srv.q4_loop_base_tau1 = 0.0f;
-        if (g_srv.council.active) q4_council_free(&g_srv.model, &g_srv.council);
-        g_srv.council_state_id[0] = 0;
         q4_mtp_free(&g_srv.mtp);
         q4_model_free(&g_srv.model);
     }
@@ -1788,67 +1783,6 @@ static int sse_send_text_event(int fd, const char *field, const uint8_t *bytes, 
     }
     o += (size_t)snprintf(out + o, sizeof(out) - o, "\"}\n\n");
     return send_all(fd, out, o);
-}
-
-static int sse_send_branch_text_event(int fd, int branch, const char *field, const uint8_t *bytes, size_t len) {
-    char out[2048];
-    size_t o = (size_t)snprintf(out, sizeof(out), "data: {\"branch\":%d,\"%s\":\"", branch, field);
-    for (size_t i = 0; i < len && o + 16 < sizeof(out); i++) {
-        uint8_t c = bytes[i];
-        if (c == '"')       { out[o++] = '\\'; out[o++] = '"'; }
-        else if (c == '\\') { out[o++] = '\\'; out[o++] = '\\'; }
-        else if (c == '\n') { out[o++] = '\\'; out[o++] = 'n'; }
-        else if (c == '\r') { out[o++] = '\\'; out[o++] = 'r'; }
-        else if (c == '\t') { out[o++] = '\\'; out[o++] = 't'; }
-        else if (c < 0x20)  { o += (size_t)snprintf(out + o, sizeof(out) - o, "\\u%04x", c); }
-        else                { out[o++] = (char)c; }
-    }
-    o += (size_t)snprintf(out + o, sizeof(out) - o, "\"}\n\n");
-    return send_all(fd, out, o);
-}
-
-static int json_get_str_array(const char *json, const char *key, char out[][64], int max_n) {
-    if (!json || !key || !out || max_n <= 0) return 0;
-    char pat[80];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    if (!p) return 0;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return 0;
-    p = json_skip_ws(p + 1);
-    if (*p != '[') return 0;
-    p++;
-    int n = 0;
-    while (*p && n < max_n) {
-        p = json_skip_ws(p);
-        if (*p == ']' || !*p) break;
-        if (*p == ',') { p++; continue; }
-        if (*p != '"') { p = json_skip_value(p); continue; }
-        p++;
-        size_t o = 0;
-        while (*p && *p != '"') {
-            if (*p == '\\' && p[1]) {
-                p++;
-                char c = *p++;
-                if (c == 'n') c = '\n';
-                else if (c == 'r') c = '\r';
-                else if (c == 't') c = '\t';
-                if (o + 1 < 64) out[n][o++] = c;
-            } else {
-                if (o + 1 < 64) out[n][o++] = *p;
-                p++;
-            }
-        }
-        out[n][o] = 0;
-        if (*p == '"') p++;
-        if (o > 0) n++;
-    }
-    return n;
-}
-
-static inline void srv_council_clear_locked(void) {
-    if (g_srv.council.active) q4_council_free(&g_srv.model, &g_srv.council);
-    g_srv.council_state_id[0] = 0;
 }
 
 /* Count complete UTF-8 prefix bytes so partial multi-byte Turkish chars wait for the next token */
@@ -3340,7 +3274,6 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
         return;
     }
     q4_model_t *m = &g_srv.model;
-    srv_council_clear_locked();
     m->lm_topk_hint = Q4_LM_TOPK;
     if (reset) {
         q4_state_reset(&m->state, m->layers);
@@ -4530,9 +4463,6 @@ static void handle_title_req(int cfd, const char *body) {
 
 #define Q4_HTTP_MAX_REQ (16 * 1024 * 1024 + 16384)
 
-static void handle_council_sse(int cfd, const char *body, size_t body_len);
-static void handle_council_commit(int cfd, const char *body);
-
 static void *client_thread(void *arg) {
     int cfd = (int)(intptr_t)arg;
     struct timeval tv = { 15, 0 };
@@ -4844,7 +4774,6 @@ static void *client_thread(void *arg) {
             } else if (g_srv.is_inkling2) {
                 ik_state_reset(&g_srv.ik_model);
             } else {
-                srv_council_clear_locked();
                 q4_state_reset(&g_srv.model.state, g_srv.model.layers);
                 q4_gdn_mark_host_dirty(&g_srv.model);
                 q4_mtp_reset(&g_srv.mtp);
@@ -5466,10 +5395,6 @@ static void *client_thread(void *arg) {
                      mounted > 0 ? "true" : "false", mounted > 0 ? mounted : 0, cur_pos, (now_s() - t0) * 1000.0);
             send_json_resp(cfd, mounted > 0 ? 200 : 409, js);
         }
-    } else if (strncmp(req, "POST /v1/council/commit", 23) == 0) {
-        handle_council_commit(cfd, body);
-    } else if (strncmp(req, "POST /v1/council", 16) == 0) {
-        handle_council_sse(cfd, body, body_len);
     } else if (strncmp(req, "POST /v1/chat/completions", 25) == 0) {
         handle_oai_chat_completions(cfd, body, body_len);
     } else if (strncmp(req, "POST /v1/chat", 13) == 0) {
@@ -5481,396 +5406,6 @@ static void *client_thread(void *arg) {
     free(req);
     close(cfd);
     return NULL;
-}
-
-static void handle_council_sse(int cfd, const char *body, size_t body_len) {
-    (void)body_len;
-    const size_t msg_cap = 1048576;
-    char *msg = (char *)calloc(1, msg_cap);
-    char *sys_prompt = (char *)calloc(1, 65536);
-    if (!msg || !sys_prompt) { free(msg); free(sys_prompt); send_json_resp(cfd, 500, "{\"error\":\"oom\"}"); return; }
-
-    json_get_string(body, "message", msg, msg_cap);
-    json_get_string(body, "system", sys_prompt, 65536);
-    char session_id[64] = {0};
-    if (json_get_string(body, "state_id", session_id, sizeof(session_id)) <= 0) {
-        json_get_string(body, "session_id", session_id, sizeof(session_id));
-    }
-    char req_model_dir[256] = {0};
-    int has_model_dir = (json_get_string(body, "model_dir", req_model_dir, sizeof(req_model_dir)) > 0);
-    char roles[Q4_COUNCIL_MAX_B][64];
-    memset(roles, 0, sizeof(roles));
-    int n_roles = json_get_str_array(body, "roles", roles, Q4_COUNCIL_MAX_B);
-    const char *def_roles[Q4_COUNCIL_MAX_B] = { "Davacı", "Davalı", "Hâkim" };
-    for (int i = 0; i < Q4_COUNCIL_MAX_B; i++) {
-        if (i >= n_roles || !roles[i][0]) snprintf(roles[i], sizeof(roles[i]), "%s", def_roles[i]);
-    }
-    int think = json_get_bool(body, "think", 0);
-    int reset = json_get_bool(body, "reset", 0);
-    int max_tokens = (int)json_get_num(body, "max_tokens", 256);
-    if (max_tokens < 16) max_tokens = 16;
-    if (max_tokens > 1536) max_tokens = 1536;
-    float temp = (float)json_get_num(body, "temp", 0.60);
-    if (temp < 0.0f) temp = 0.0f;
-    if (temp > 2.0f) temp = 2.0f;
-
-    const char *sse_hdr =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/event-stream; charset=utf-8\r\n"
-        "Cache-Control: no-cache\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Connection: close\r\n\r\n";
-    if (send_all(cfd, sse_hdr, strlen(sse_hdr)) != 0) { free(msg); free(sys_prompt); return; }
-
-    pthread_mutex_lock(&g_srv.mu);
-    for (int w = 0; g_srv.busy && g_srv.busy_kind == 2 && w < 100; w++) {
-        atomic_store(&g_srv.abort_gen, 1);
-        pthread_mutex_unlock(&g_srv.mu);
-        usleep(20000);
-        pthread_mutex_lock(&g_srv.mu);
-    }
-    if (g_srv.busy) {
-        pthread_mutex_unlock(&g_srv.mu);
-        free(msg); free(sys_prompt);
-        const char *eb = "data: {\"error\":\"busy\"}\n\n";
-        send_all(cfd, eb, strlen(eb));
-        return;
-    }
-    g_srv.busy = 1;
-    g_srv.busy_kind = 1;
-    g_srv.oai_n_ids = 0;
-    atomic_store(&g_srv.abort_gen, 0);
-
-    if (has_model_dir && srv_validate_model_dir(req_model_dir) && strcmp(g_srv.dir, req_model_dir) != 0) {
-        srv_unload_locked();
-        snprintf(g_srv.dir, sizeof(g_srv.dir), "%s", req_model_dir);
-        srv_pick_available_dense_locked();
-        g_srv.model_fp = srv_compute_model_fp(g_srv.dir);
-        g_srv.has_autosave = 0;
-        g_srv.active_state_id[0] = 0;
-        srv_unlink_autosave();
-    }
-    if (!g_srv.loaded) {
-        const char *ev = "data: {\"status\":\"loading\"}\n\n";
-        send_all(cfd, ev, strlen(ev));
-        if (srv_ensure_loaded_locked() != 0) {
-            g_srv.busy = 0; g_srv.busy_kind = 0;
-            pthread_mutex_unlock(&g_srv.mu);
-            free(msg); free(sys_prompt);
-            const char *eb = "data: {\"error\":\"load_failed\"}\n\n";
-            send_all(cfd, eb, strlen(eb));
-            return;
-        }
-    }
-    if (g_srv.is_nemo5 || g_srv.is_inkling2) {
-        g_srv.busy = 0; g_srv.busy_kind = 0;
-        pthread_mutex_unlock(&g_srv.mu);
-        free(msg); free(sys_prompt);
-        const char *eb = "data: {\"error\":\"swift_only\"}\n\n";
-        send_all(cfd, eb, strlen(eb));
-        return;
-    }
-
-    q4_model_t *m = &g_srv.model;
-    srv_council_clear_locked();
-    m->lm_topk_hint = Q4_LM_TOPK;
-
-    if (reset) {
-        q4_state_reset(&m->state, m->layers);
-        q4_gdn_mark_host_dirty(m);
-        q4_mtp_reset(&g_srv.mtp);
-        g_srv.has_autosave = 0;
-        g_srv.active_state_id[0] = 0;
-        srv_unlink_autosave();
-        if (session_id[0]) srv_unlink_all_session_states(session_id);
-    } else if (session_id[0] && (m->state.pos == 0 || strcmp(g_srv.active_state_id, session_id) != 0)) {
-        char sp[512];
-        if (srv_make_state_path(session_id, sp, sizeof(sp)) == 0 &&
-            srv_state_load_file(m, &g_srv.mtp, sp) == 0) {
-            snprintf(g_srv.active_state_id, sizeof(g_srv.active_state_id), "%s", session_id);
-            g_srv.has_autosave = 0;
-        } else if (m->state.pos > 0) {
-            q4_state_reset(&m->state, m->layers);
-            q4_gdn_mark_host_dirty(m);
-            q4_mtp_reset(&g_srv.mtp);
-            g_srv.active_state_id[0] = 0;
-        }
-    }
-
-    int need_turn_sep = (m->state.pos > 0);
-    int want_sys = (!need_turn_sep && sys_prompt[0] != 0);
-    const int ids_cap = (int)(strlen(msg) + strlen(sys_prompt) + 1024);
-    int32_t *ids = (int32_t *)malloc((size_t)ids_cap * sizeof(int32_t));
-    if (!ids) {
-        g_srv.busy = 0; g_srv.busy_kind = 0;
-        pthread_mutex_unlock(&g_srv.mu);
-        free(msg); free(sys_prompt);
-        const char *eb = "data: {\"error\":\"oom\"}\n\n";
-        send_all(cfd, eb, strlen(eb));
-        return;
-    }
-
-    int n_ids = 0;
-    if (want_sys) {
-        ids[n_ids++] = Q4_TOK_IM_START;
-        n_ids += q4_tok_encode(&m->tok, "system\n", ids + n_ids, ids_cap - n_ids - 128);
-        n_ids += q4_tok_encode(&m->tok, sys_prompt, ids + n_ids, ids_cap - n_ids - 128);
-        ids[n_ids++] = Q4_TOK_IM_END;
-        n_ids += q4_tok_encode(&m->tok, "\n", ids + n_ids, ids_cap - n_ids - 64);
-    }
-    if (need_turn_sep && n_ids < ids_cap - 64) {
-        ids[n_ids++] = Q4_TOK_IM_END;
-        n_ids += q4_tok_encode(&m->tok, "\n", ids + n_ids, ids_cap - n_ids - 32);
-    }
-    ids[n_ids++] = Q4_TOK_IM_START;
-    n_ids += q4_tok_encode(&m->tok, "user\n", ids + n_ids, ids_cap - n_ids - 64);
-    n_ids += q4_tok_encode(&m->tok, msg, ids + n_ids, ids_cap - n_ids - 64);
-    ids[n_ids++] = Q4_TOK_IM_END;
-    n_ids += q4_tok_encode(&m->tok, "\n", ids + n_ids, ids_cap - n_ids - 32);
-    ids[n_ids++] = Q4_TOK_IM_START;
-    n_ids += q4_tok_encode(&m->tok, "assistant\n", ids + n_ids, ids_cap - n_ids - 16);
-    free(msg); free(sys_prompt);
-
-    if (m->state.pos + n_ids + max_tokens + 64 >= m->state.max_seq) {
-        q4_state_reset(&m->state, m->layers);
-        q4_gdn_mark_host_dirty(m);
-        q4_mtp_reset(&g_srv.mtp);
-    }
-
-    int saved_loop_mode = m->loop.mode;
-    m->loop.mode = Q4_LOOP_OFF;
-    cpu_pool_set_active(&m->pool, 1);
-
-    char pev[128];
-    snprintf(pev, sizeof(pev), "data: {\"status\":\"prefill\",\"done\":0,\"total\":%d}\n\n", n_ids);
-    send_all(cfd, pev, strlen(pev));
-    q4_prefill_chunked_vis_multi_ex(m, ids, n_ids, NULL, 0,
-                                    g_srv.logits, NULL, 0,
-                                    &g_srv.abort_gen,
-                                    (n_ids > Q4_MAX_BATCH) ? srv_prefill_progress_cb : NULL,
-                                    (void *)(intptr_t)cfd);
-    free(ids);
-
-    if (!atomic_load(&g_srv.abort_gen)) {
-        int c_before = m->experts.n_t2_chunks;
-        long av_before = get_mem_avail_mb();
-        while (m->experts.n_t2_chunks > 0 && get_mem_avail_mb() < 1050L) {
-            expert_cache_shrink_tier2(&m->experts, m->experts.n_t2_chunks - 1);
-        }
-        if (m->experts.n_t2_chunks != c_before) {
-            HEXA_LOG("[COUNCIL] Auto-trimmed Tier-2 %d->%d chunks (MemAvail %ld->%ld MB)",
-                     c_before, m->experts.n_t2_chunks, av_before, get_mem_avail_mb());
-        }
-    }
-    int ok_init = (!atomic_load(&g_srv.abort_gen) && q4_council_init(m, &g_srv.council) == 0);
-    if (!ok_init) {
-        m->loop.mode = saved_loop_mode;
-        srv_q4_cdsp_power_mode(m, Q4_PWR_IDLE);
-        cpu_pool_set_active(&m->pool, 0);
-        g_srv.busy = 0; g_srv.busy_kind = 0;
-        pthread_mutex_unlock(&g_srv.mu);
-        const char *eb = atomic_load(&g_srv.abort_gen) ? "data: {\"done\":true,\"total_tok_s\":0.0}\n\n"
-                                                       : "data: {\"error\":\"oom\"}\n\n";
-        send_all(cfd, eb, strlen(eb));
-        return;
-    }
-
-    snprintf(g_srv.council_state_id, sizeof(g_srv.council_state_id), "%s", session_id);
-    memcpy(g_srv.council_roles, roles, sizeof(roles));
-
-    int32_t suf_ids[Q4_COUNCIL_MAX_B][160];
-    int     n_suf[Q4_COUNCIL_MAX_B];
-    int32_t toks[Q4_COUNCIL_MAX_B];
-    int     gen[Q4_COUNCIL_MAX_B] = {0, 0, 0};
-    int     in_think[Q4_COUNCIL_MAX_B] = {think, think, think};
-    uint8_t utf_buf[Q4_COUNCIL_MAX_B][64];
-    size_t  utf_len[Q4_COUNCIL_MAX_B] = {0, 0, 0};
-    int32_t recent[Q4_COUNCIL_MAX_B][64];
-    int     n_recent[Q4_COUNCIL_MAX_B] = {0, 0, 0};
-    double  br_tok_s[Q4_COUNCIL_MAX_B] = {0.0, 0.0, 0.0};
-    int     br_done[Q4_COUNCIL_MAX_B] = {0, 0, 0};
-    const int delta_tok_cap = Q4_COUNCIL_MAX_DELTA_PAGES * Q4_KV_PAGE_TOKENS - 4;
-
-    uint32_t active_mask = 0x7u;
-    for (int b = 0; b < Q4_COUNCIL_MAX_B; b++) {
-        char sbuf[160];
-        snprintf(sbuf, sizeof(sbuf), "[Bakış açısı: %s]\n", roles[b]);
-        int ns = q4_tok_encode(&m->tok, sbuf, suf_ids[b], 150);
-        if (ns < 0) ns = 0;
-        suf_ids[b][ns++] = Q4_TOK_THINK_S;
-        if (!think) suf_ids[b][ns++] = Q4_TOK_THINK_E;
-        n_suf[b] = ns;
-        if (ns > 1) {
-            if (q4_council_prefill_branch_suffix(m, &g_srv.council, b, suf_ids[b], ns - 1, NULL) != 0) {
-                active_mask &= ~(1u << b);
-                br_done[b] = 1;
-                continue;
-            }
-        }
-        toks[b] = suf_ids[b][ns - 1];
-    }
-
-    srv_q4_cdsp_power_mode(m, srv_q4_pick_decode_pwr());
-    double td0 = now_s();
-    float *lptrs[Q4_COUNCIL_MAX_B] = {
-        g_srv.logits,
-        g_srv.logits + (size_t)Q4_VOCAB,
-        g_srv.logits + (size_t)2 * Q4_VOCAB
-    };
-    int total_gen = 0;
-
-    while (active_mask != 0u && !atomic_load(&g_srv.abort_gen)) {
-        if (q4_forward_council_step(m, &g_srv.council, toks, active_mask, lptrs) != 0) break;
-        for (int b = 0; b < Q4_COUNCIL_MAX_B; b++) {
-            if ((active_mask & (1u << b)) == 0u) continue;
-            int32_t next_t = srv_sample_token_m(m, b, lptrs[b], temp, recent[b], n_recent[b]);
-            if (next_t == Q4_TOK_EOS || next_t == Q4_TOK_IM_END) {
-                if (utf_len[b] > 0) {
-                    sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", utf_buf[b], utf_len[b]);
-                    utf_len[b] = 0;
-                }
-                double dt = now_s() - td0;
-                br_tok_s[b] = (gen[b] > 0 && dt > 0.001) ? ((double)gen[b] / dt) : 0.0;
-                char dev[128];
-                snprintf(dev, sizeof(dev), "data: {\"branch\":%d,\"done\":true,\"tokens\":%d,\"tok_s\":%.2f}\n\n",
-                         b, gen[b], br_tok_s[b]);
-                send_all(cfd, dev, strlen(dev));
-                active_mask &= ~(1u << b);
-                br_done[b] = 1;
-                continue;
-            }
-            if (in_think[b] && next_t == Q4_TOK_THINK_E) {
-                if (utf_len[b] > 0) {
-                    sse_send_branch_text_event(cfd, b, "think", utf_buf[b], utf_len[b]);
-                    utf_len[b] = 0;
-                }
-                in_think[b] = 0;
-            } else if (next_t != Q4_TOK_THINK_S) {
-                uint16_t plen = 0;
-                const uint8_t *piece = q4_tok_decode(&m->tok, next_t, &plen);
-                if (piece && plen > 0) {
-                    size_t psz = (size_t)plen;
-                    if (utf_len[b] + psz >= sizeof(utf_buf[b])) {
-                        sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", utf_buf[b], utf_len[b]);
-                        utf_len[b] = 0;
-                    }
-                    if (psz < sizeof(utf_buf[b])) {
-                        memcpy(utf_buf[b] + utf_len[b], piece, psz);
-                        utf_len[b] += psz;
-                        size_t ok = utf8_complete_prefix(utf_buf[b], utf_len[b]);
-                        if (ok > 0) {
-                            sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", utf_buf[b], ok);
-                            if (ok < utf_len[b]) memmove(utf_buf[b], utf_buf[b] + ok, utf_len[b] - ok);
-                            utf_len[b] -= ok;
-                        }
-                    } else {
-                        sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", piece, psz);
-                    }
-                }
-            }
-            if (n_recent[b] < 64) recent[b][n_recent[b]++] = next_t;
-            else { memmove(recent[b], recent[b] + 1, 63 * sizeof(int32_t)); recent[b][63] = next_t; }
-            toks[b] = next_t;
-            gen[b]++;
-            total_gen++;
-            if (gen[b] >= max_tokens ||
-                g_srv.council.branch_pos[b] + 2 >= m->state.max_seq ||
-                g_srv.council.branch_pos[b] - g_srv.council.shared_pos >= delta_tok_cap) {
-                if (utf_len[b] > 0) {
-                    sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", utf_buf[b], utf_len[b]);
-                    utf_len[b] = 0;
-                }
-                double dt = now_s() - td0;
-                br_tok_s[b] = (gen[b] > 0 && dt > 0.001) ? ((double)gen[b] / dt) : 0.0;
-                char dev[128];
-                snprintf(dev, sizeof(dev), "data: {\"branch\":%d,\"done\":true,\"tokens\":%d,\"tok_s\":%.2f}\n\n",
-                         b, gen[b], br_tok_s[b]);
-                send_all(cfd, dev, strlen(dev));
-                active_mask &= ~(1u << b);
-                br_done[b] = 1;
-            }
-        }
-    }
-
-    double tot_dt = now_s() - td0;
-    double tot_tok_s = (total_gen > 0 && tot_dt > 0.001) ? ((double)total_gen / tot_dt) : 0.0;
-    for (int b = 0; b < Q4_COUNCIL_MAX_B; b++) {
-        if (utf_len[b] > 0) {
-            sse_send_branch_text_event(cfd, b, in_think[b] ? "think" : "t", utf_buf[b], utf_len[b]);
-            utf_len[b] = 0;
-        }
-        if (!br_done[b]) {
-            br_tok_s[b] = (gen[b] > 0 && tot_dt > 0.001) ? ((double)gen[b] / tot_dt) : 0.0;
-            char dev[128];
-            snprintf(dev, sizeof(dev), "data: {\"branch\":%d,\"done\":true,\"tokens\":%d,\"tok_s\":%.2f}\n\n",
-                     b, gen[b], br_tok_s[b]);
-            send_all(cfd, dev, strlen(dev));
-        }
-    }
-
-    if (atomic_load(&g_srv.abort_gen) || total_gen == 0) {
-        srv_council_clear_locked();
-    }
-
-    m->loop.mode = saved_loop_mode;
-    srv_q4_cdsp_power_mode(m, Q4_PWR_IDLE);
-    cpu_pool_set_active(&m->pool, 0);
-    g_srv.last_tok_s = tot_tok_s;
-    g_srv.last_active_s = now_s();
-    g_srv.busy = 0;
-    g_srv.busy_kind = 0;
-    int shared_pos = m->state.pos;
-    pthread_mutex_unlock(&g_srv.mu);
-
-    char ev[512];
-    snprintf(ev, sizeof(ev),
-             "data: {\"done\":true,\"total_tok_s\":%.2f,\"pos\":%d,\"mem_avail_mb\":%ld,"
-             "\"branches\":[{\"branch\":0,\"tokens\":%d,\"tok_s\":%.2f},"
-             "{\"branch\":1,\"tokens\":%d,\"tok_s\":%.2f},"
-             "{\"branch\":2,\"tokens\":%d,\"tok_s\":%.2f}]}\n\n",
-             tot_tok_s, shared_pos, get_mem_avail_mb(),
-             gen[0], br_tok_s[0], gen[1], br_tok_s[1], gen[2], br_tok_s[2]);
-    send_all(cfd, ev, strlen(ev));
-}
-
-static void handle_council_commit(int cfd, const char *body) {
-    int branch = (int)json_get_num(body, "branch", -1);
-    if (branch < 0 || branch >= Q4_COUNCIL_MAX_B) {
-        send_json_resp(cfd, 400, "{\"ok\":false,\"error\":\"bad_branch\"}");
-        return;
-    }
-    pthread_mutex_lock(&g_srv.mu);
-    if (!g_srv.loaded || g_srv.busy || g_srv.is_nemo5 || g_srv.is_inkling2 || !g_srv.council.active) {
-        pthread_mutex_unlock(&g_srv.mu);
-        send_json_resp(cfd, 409, "{\"ok\":false,\"error\":\"no_council\"}");
-        return;
-    }
-    int rc = q4_council_commit(&g_srv.model, &g_srv.council, branch);
-    if (rc != 0) {
-        pthread_mutex_unlock(&g_srv.mu);
-        send_json_resp(cfd, 500, "{\"ok\":false,\"error\":\"commit_failed\"}");
-        return;
-    }
-    q4_mtp_reset(&g_srv.mtp);
-    g_srv.oai_n_ids = 0;
-    int pos = g_srv.model.state.pos;
-    char sid[64];
-    snprintf(sid, sizeof(sid), "%s", g_srv.council_state_id);
-    if (sid[0]) snprintf(g_srv.active_state_id, sizeof(g_srv.active_state_id), "%s", sid);
-    g_srv.council_state_id[0] = 0;
-    g_srv.last_active_s = now_s();
-    int do_save = (sid[0] && pos > 0);
-    if (do_save) {
-        char sp[512];
-        if (srv_make_state_path(sid, sp, sizeof(sp)) == 0) {
-            size_t saved_bytes = 0;
-            (void)srv_state_save_file(&g_srv.model, &g_srv.mtp, sp, &saved_bytes);
-        }
-    }
-    pthread_mutex_unlock(&g_srv.mu);
-    char js[160];
-    snprintf(js, sizeof(js), "{\"ok\":true,\"branch\":%d,\"pos\":%d}", branch, pos);
-    send_json_resp(cfd, 200, js);
 }
 
 static void *idle_watchdog_thread(void *arg) {

@@ -364,7 +364,6 @@ typedef struct {
 #define Q4_GDN_F_SKIP_OUT_PROJ 0x10u /* write y_norm[B][4096] to y_off, skip la_out (for fused out_hc) */
 #define Q4_GDN_F_EXPORT_REPLAY 0x20u /* export replay_qkv[B-1][8192]+conv_snaps[B-1][3][8192] (+optional snap_s_off) */
 #define Q4_GDN_F_S_SEPARATE    0x40u /* write updated S to s_out_va instead of in-place s_in_va */
-#define Q4_GDN_F_MULTI_BRANCH  0x80u /* Phase 3 Council: B=1..3 shared qkv/z/out, per-slot branch_state_va[0..B-1] */
 
 /* Qwen4 GDN dimensions (30 layers, 16 K-heads x 128, 32 V-heads x 128, FP16 S = 1.0 MiB/layer) */
 #define Q4_GDN_LAYERS          30u
@@ -406,8 +405,6 @@ typedef struct {
     uint32_t state_fd;      /* ION fd of state buffer when Q4_GDN_F_FLUSH_STATE | Q4_GDN_F_SYNC_ONLY */
     uint32_t state_fd_off;  /* byte offset in state_fd to flush DSP->Host */
     uint32_t state_fd_sz;   /* byte length in state_fd to flush DSP->Host */
-    uint32_t branch_state_va[3]; /* Q4_GDN_F_MULTI_BRANCH: 128B-aligned DSP VA of [S + conv] per compact slot 0..B-1 */
-    uint32_t active_mask;        /* Q4_GDN_F_MULTI_BRANCH + INVAL_STATE: bit t=1 invalidates slot t L2 (0=all B) */
 } q4_cmd_q4_gdn_t;
 
 typedef union {
