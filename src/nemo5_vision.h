@@ -537,6 +537,236 @@ static inline float n5v_gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
 }
 
+/* Dalga 4: 6-thread NEON Vision aux workers (RMSNorm+fused residual, 2D Axial RoPE, patch merge, GELU) */
+typedef struct {
+    float       *x;        /* [N, D] (updated with res if res != NULL) */
+    const float *res;      /* optional [N, D] residual added into x before RMSNorm */
+    const float *w;        /* [D] */
+    float       *out;      /* [N, D] (may equal x when res == NULL) */
+    int          N, D;
+    float        eps;
+    atomic_int   next_t;
+} n5v_rmsnorm_job_t;
+
+static void n5v_rmsnorm_worker(int tid, int nt, void *ctx) {
+    (void)tid; (void)nt;
+    n5v_rmsnorm_job_t *j = (n5v_rmsnorm_job_t *)ctx;
+    int N = j->N, D = j->D;
+    float inv_d = 1.0f / (float)D;
+    for (;;) {
+        int t0 = atomic_fetch_add_explicit(&j->next_t, 8, memory_order_relaxed);
+        if (t0 >= N) break;
+        int t1 = t0 + 8; if (t1 > N) t1 = N;
+        for (int t = t0; t < t1; t++) {
+            float *xt = j->x + (size_t)t * (size_t)D;
+            float *yt = j->out + (size_t)t * (size_t)D;
+            float ss = 0.0f;
+            int i = 0;
+#if defined(__aarch64__)
+            float32x4_t vss0 = vdupq_n_f32(0.0f), vss1 = vdupq_n_f32(0.0f);
+            if (j->res) {
+                const float *rt = j->res + (size_t)t * (size_t)D;
+                for (; i + 8 <= D; i += 8) {
+                    float32x4_t v0 = vaddq_f32(vld1q_f32(xt + i),     vld1q_f32(rt + i));
+                    float32x4_t v1 = vaddq_f32(vld1q_f32(xt + i + 4), vld1q_f32(rt + i + 4));
+                    vst1q_f32(xt + i,     v0);
+                    vst1q_f32(xt + i + 4, v1);
+                    vss0 = vfmaq_f32(vss0, v0, v0);
+                    vss1 = vfmaq_f32(vss1, v1, v1);
+                }
+                for (; i < D; i++) { float v = xt[i] + rt[i]; xt[i] = v; ss += v * v; }
+            } else {
+                for (; i + 8 <= D; i += 8) {
+                    float32x4_t v0 = vld1q_f32(xt + i);
+                    float32x4_t v1 = vld1q_f32(xt + i + 4);
+                    vss0 = vfmaq_f32(vss0, v0, v0);
+                    vss1 = vfmaq_f32(vss1, v1, v1);
+                }
+                for (; i < D; i++) ss += xt[i] * xt[i];
+            }
+            ss += vaddvq_f32(vaddq_f32(vss0, vss1));
+            float32x4_t vinv = vdupq_n_f32(1.0f / sqrtf(ss * inv_d + j->eps));
+            i = 0;
+            for (; i + 8 <= D; i += 8) {
+                vst1q_f32(yt + i,     vmulq_f32(vmulq_f32(vld1q_f32(xt + i),     vinv), vld1q_f32(j->w + i)));
+                vst1q_f32(yt + i + 4, vmulq_f32(vmulq_f32(vld1q_f32(xt + i + 4), vinv), vld1q_f32(j->w + i + 4)));
+            }
+            float inv = 1.0f / sqrtf(ss * inv_d + j->eps);
+            for (; i < D; i++) yt[i] = xt[i] * inv * j->w[i];
+#else
+            if (j->res) {
+                const float *rt = j->res + (size_t)t * (size_t)D;
+                for (; i < D; i++) { float v = xt[i] + rt[i]; xt[i] = v; ss += v * v; }
+            } else {
+                for (; i < D; i++) ss += xt[i] * xt[i];
+            }
+            float inv = 1.0f / sqrtf(ss * inv_d + j->eps);
+            for (i = 0; i < D; i++) yt[i] = xt[i] * inv * j->w[i];
+#endif
+        }
+    }
+}
+
+typedef struct {
+    float       *x;
+    const float *add;
+    size_t       total;
+    atomic_int   next_blk;
+} n5v_add_job_t;
+
+static void n5v_add_worker(int tid, int nt, void *ctx) {
+    (void)tid; (void)nt;
+    n5v_add_job_t *j = (n5v_add_job_t *)ctx;
+    const size_t blk = 16384u;
+    int n_blks = (int)((j->total + blk - 1u) / blk);
+    for (;;) {
+        int b = atomic_fetch_add_explicit(&j->next_blk, 1, memory_order_relaxed);
+        if (b >= n_blks) break;
+        size_t i0 = (size_t)b * blk;
+        size_t i1 = i0 + blk; if (i1 > j->total) i1 = j->total;
+        size_t i = i0;
+#if defined(__aarch64__)
+        for (; i + 8 <= i1; i += 8) {
+            vst1q_f32(j->x + i,     vaddq_f32(vld1q_f32(j->x + i),     vld1q_f32(j->add + i)));
+            vst1q_f32(j->x + i + 4, vaddq_f32(vld1q_f32(j->x + i + 4), vld1q_f32(j->add + i + 4)));
+        }
+#endif
+        for (; i < i1; i++) j->x[i] += j->add[i];
+    }
+}
+
+typedef struct {
+    float       *qkv;
+    const float *rope_cos;
+    const float *rope_sin;
+    int          Np;
+    atomic_int   next_t;
+} n5v_rope_job_t;
+
+static void n5v_rope_worker(int tid, int nt, void *ctx) {
+    (void)tid; (void)nt;
+    n5v_rope_job_t *j = (n5v_rope_job_t *)ctx;
+    int Np = j->Np;
+    for (;;) {
+        int t0 = atomic_fetch_add_explicit(&j->next_t, 8, memory_order_relaxed);
+        if (t0 >= Np) break;
+        int t1 = t0 + 8; if (t1 > Np) t1 = Np;
+        for (int t = t0; t < t1; t++) {
+            float *qt = j->qkv + (size_t)t * (3u * N5V_DIM);
+            float *kt = qt + N5V_DIM;
+            const float *cs = j->rope_cos + (size_t)t * 64u;
+            const float *sn = j->rope_sin + (size_t)t * 64u;
+            for (int h = 0; h < N5V_HEADS; h++) {
+                float *qh = qt + h * N5V_HD;
+                float *kh = kt + h * N5V_HD;
+#if defined(__aarch64__)
+                for (int d = 0; d < 64; d += 4) {
+                    float32x4_t vc = vld1q_f32(cs + d);
+                    float32x4_t vs = vld1q_f32(sn + d);
+                    float32x4x2_t qv = vld2q_f32(qh + 2 * d);
+                    float32x4x2_t qo;
+                    qo.val[0] = vfmsq_f32(vmulq_f32(qv.val[0], vc), qv.val[1], vs);
+                    qo.val[1] = vfmaq_f32(vmulq_f32(qv.val[0], vs), qv.val[1], vc);
+                    vst2q_f32(qh + 2 * d, qo);
+                    float32x4x2_t kv = vld2q_f32(kh + 2 * d);
+                    float32x4x2_t ko;
+                    ko.val[0] = vfmsq_f32(vmulq_f32(kv.val[0], vc), kv.val[1], vs);
+                    ko.val[1] = vfmaq_f32(vmulq_f32(kv.val[0], vs), kv.val[1], vc);
+                    vst2q_f32(kh + 2 * d, ko);
+                }
+#else
+                for (int d = 0; d < 64; d++) {
+                    float c = cs[d], s = sn[d];
+                    float q0 = qh[2 * d], q1 = qh[2 * d + 1];
+                    qh[2 * d]     = q0 * c - q1 * s;
+                    qh[2 * d + 1] = q0 * s + q1 * c;
+                    float k0 = kh[2 * d], k1 = kh[2 * d + 1];
+                    kh[2 * d]     = k0 * c - k1 * s;
+                    kh[2 * d + 1] = k0 * s + k1 * c;
+                }
+#endif
+            }
+        }
+    }
+}
+
+typedef struct {
+    const float *x;
+    float       *merged_in;
+    int          hm, wm, wp;
+    atomic_int   next_m;
+} n5v_merge_job_t;
+
+static void n5v_merge_worker(int tid, int nt, void *ctx) {
+    (void)tid; (void)nt;
+    n5v_merge_job_t *j = (n5v_merge_job_t *)ctx;
+    int Nm = j->hm * j->wm;
+    for (;;) {
+        int m = atomic_fetch_add_explicit(&j->next_m, 4, memory_order_relaxed);
+        if (m >= Nm) break;
+        int m1 = m + 4; if (m1 > Nm) m1 = Nm;
+        for (int mi = m; mi < m1; mi++) {
+            int my = mi / j->wm, mx = mi % j->wm;
+            float *dst = j->merged_in + (size_t)mi * (4u * N5V_DIM);
+            const float *p00 = j->x + (size_t)((my * 2 + 0) * j->wp + (mx * 2 + 0)) * N5V_DIM;
+            const float *p01 = j->x + (size_t)((my * 2 + 0) * j->wp + (mx * 2 + 1)) * N5V_DIM;
+            const float *p10 = j->x + (size_t)((my * 2 + 1) * j->wp + (mx * 2 + 0)) * N5V_DIM;
+            const float *p11 = j->x + (size_t)((my * 2 + 1) * j->wp + (mx * 2 + 1)) * N5V_DIM;
+#if defined(__aarch64__)
+            for (int c = 0; c < N5V_DIM; c += 4) {
+                float32x4x4_t v;
+                v.val[0] = vld1q_f32(p00 + c);
+                v.val[1] = vld1q_f32(p01 + c);
+                v.val[2] = vld1q_f32(p10 + c);
+                v.val[3] = vld1q_f32(p11 + c);
+                vst4q_f32(dst + c * 4, v);
+            }
+#else
+            for (int c = 0; c < N5V_DIM; c++) {
+                dst[c * 4 + 0] = p00[c];
+                dst[c * 4 + 1] = p01[c];
+                dst[c * 4 + 2] = p10[c];
+                dst[c * 4 + 3] = p11[c];
+            }
+#endif
+        }
+    }
+}
+
+typedef struct {
+    float      *buf;
+    size_t      total;
+    atomic_int  next_blk;
+} n5v_gelu_job_t;
+
+static void n5v_gelu_worker(int tid, int nt, void *ctx) {
+    (void)tid; (void)nt;
+    n5v_gelu_job_t *j = (n5v_gelu_job_t *)ctx;
+    const size_t blk = 8192u;
+    int n_blks = (int)((j->total + blk - 1u) / blk);
+    for (;;) {
+        int b = atomic_fetch_add_explicit(&j->next_blk, 1, memory_order_relaxed);
+        if (b >= n_blks) break;
+        size_t i0 = (size_t)b * blk;
+        size_t i1 = i0 + blk; if (i1 > j->total) i1 = j->total;
+        size_t i = i0;
+#if defined(__aarch64__)
+        /* 0.5*x*(1 + tanh(u)) == x / (1 + exp(-2*u)), u = sqrt(2/pi)*(x + 0.044715*x^3) */
+        const float32x4_t vc  = vdupq_n_f32(-2.0f * 0.7978845608028654f);
+        const float32x4_t vk  = vdupq_n_f32(0.044715f);
+        const float32x4_t von = vdupq_n_f32(1.0f);
+        for (; i + 4 <= i1; i += 4) {
+            float32x4_t vx = vld1q_f32(j->buf + i);
+            float32x4_t vx2 = vmulq_f32(vx, vx);
+            float32x4_t varg = vmulq_f32(vc, vfmaq_f32(vx, vmulq_f32(vk, vx2), vx));
+            float32x4_t ve = n5_vfast_exp_f32(varg);
+            vst1q_f32(j->buf + i, vdivq_f32(vx, vaddq_f32(von, ve)));
+        }
+#endif
+        for (; i < i1; i++) j->buf[i] = n5v_gelu_tanh(j->buf[i]);
+    }
+}
+
 /* Main entry point: encodes an arbitrary RGB24 image into [H_m * W_m, 3072] FP32 embeddings.
  * Optional hmx_fn accelerates all 123 Q4_g64 projections on Hexagon v79 HMX FP16 (~8-12x faster, 0 SDK!).
  * Caller owns *out_embs (free() after prefill). Returns 0 on success! */
@@ -685,7 +915,10 @@ static int n5_vision_encode_rgb_ex(n5_pool_t *pool, const char *vis_path,
         if (err) goto vis_fail;
 
         double ta = n5_now_s();
-        for (int t = 0; t < Np; t++) n5_rmsnorm(x + (size_t)t * N5V_DIM, an, xn + (size_t)t * N5V_DIM, N5V_DIM, 1e-5f);
+        {
+            n5v_rmsnorm_job_t rj = { x, NULL, an, xn, Np, N5V_DIM, 1e-5f, 0 };
+            n5_pool_run(pool, n5v_rmsnorm_worker, &rj);
+        }
         t_vis_aux += n5_now_s() - ta;
 
         double tg = n5_now_s();
@@ -694,23 +927,9 @@ static int n5_vision_encode_rgb_ex(n5_pool_t *pool, const char *vis_path,
 
         /* Apply exact native mistral-inference 2D Axial Complex RoPE (interleaved pairs 2*d, 2*d+1) to Q and K! */
         ta = n5_now_s();
-        for (int t = 0; t < Np; t++) {
-            float *qt = qkv + (size_t)t * (3u * N5V_DIM);
-            float *kt = qt + N5V_DIM;
-            const float *cs = rope_cos + (size_t)t * 64u, *sn = rope_sin + (size_t)t * 64u;
-            for (int h = 0; h < N5V_HEADS; h++) {
-                float *qh = qt + h * N5V_HD;
-                float *kh = kt + h * N5V_HD;
-                for (int d = 0; d < 64; d++) {
-                    float c = cs[d], s = sn[d];
-                    float q0 = qh[2 * d], q1 = qh[2 * d + 1];
-                    qh[2 * d]     = q0 * c - q1 * s;
-                    qh[2 * d + 1] = q0 * s + q1 * c;
-                    float k0 = kh[2 * d], k1 = kh[2 * d + 1];
-                    kh[2 * d]     = k0 * c - k1 * s;
-                    kh[2 * d + 1] = k0 * s + k1 * c;
-                }
-            }
+        {
+            n5v_rope_job_t pj = { qkv, rope_cos, rope_sin, Np, 0 };
+            n5_pool_run(pool, n5v_rope_worker, &pj);
         }
         t_vis_aux += n5_now_s() - ta;
 
@@ -724,8 +943,10 @@ static int n5_vision_encode_rgb_ex(n5_pool_t *pool, const char *vis_path,
         t_vis_gemm += n5_now_s() - tg;
 
         ta = n5_now_s();
-        for (size_t i = 0; i < (size_t)Np * N5V_DIM; i++) x[i] += xn[i];
-        for (int t = 0; t < Np; t++) n5_rmsnorm(x + (size_t)t * N5V_DIM, fn, xn + (size_t)t * N5V_DIM, N5V_DIM, 1e-5f);
+        {
+            n5v_rmsnorm_job_t rj = { x, xn, fn, xn, Np, N5V_DIM, 1e-5f, 0 };
+            n5_pool_run(pool, n5v_rmsnorm_worker, &rj);
+        }
         t_vis_aux += n5_now_s() - ta;
 
         tg = n5_now_s();
@@ -745,7 +966,10 @@ static int n5_vision_encode_rgb_ex(n5_pool_t *pool, const char *vis_path,
         t_vis_gemm += n5_now_s() - tg;
 
         ta = n5_now_s();
-        for (size_t i = 0; i < (size_t)Np * N5V_DIM; i++) x[i] += xn[i];
+        {
+            n5v_add_job_t addj = { x, xn, (size_t)Np * N5V_DIM, 0 };
+            n5_pool_run(pool, n5v_add_worker, &addj);
+        }
         t_vis_aux += n5_now_s() - ta;
 
         /* Stream-evict finished layer's pages immediately so peak RSS stays tiny (~50 MiB!) */
@@ -763,24 +987,16 @@ static int n5_vision_encode_rgb_ex(n5_pool_t *pool, const char *vis_path,
     n5v_load_q4(&vmap, dents, n_dents, &w_aout,  "adp_out", N5_DIM,  N5_DIM, &err);
     if (err) goto vis_fail;
 
-    for (int t = 0; t < Np; t++) n5_rmsnorm(x + (size_t)t * N5V_DIM, pre_mm, x + (size_t)t * N5V_DIM, N5V_DIM, 1e-5f);
+    {
+        n5v_rmsnorm_job_t rj = { x, NULL, pre_mm, x, Np, N5V_DIM, 1e-5f, 0 };
+        n5_pool_run(pool, n5v_rmsnorm_worker, &rj);
+    }
 
     /* Pack 2x2 patches in exact PyTorch unfold([C, H_p, W_p]) order: dst[c*4 + dy*2 + dx] */
     float *merged_in = mid; /* mid has size Np * 12288 >= Nm * 8192! */
-    for (int my = 0; my < hm; my++) {
-        for (int mx = 0; mx < wm; mx++) {
-            float *dst = merged_in + (size_t)(my * wm + mx) * (4u * N5V_DIM);
-            const float *p00 = x + (size_t)((my * 2 + 0) * wp + (mx * 2 + 0)) * N5V_DIM;
-            const float *p01 = x + (size_t)((my * 2 + 0) * wp + (mx * 2 + 1)) * N5V_DIM;
-            const float *p10 = x + (size_t)((my * 2 + 1) * wp + (mx * 2 + 0)) * N5V_DIM;
-            const float *p11 = x + (size_t)((my * 2 + 1) * wp + (mx * 2 + 1)) * N5V_DIM;
-            for (int c = 0; c < N5V_DIM; c++) {
-                dst[c * 4 + 0] = p00[c];
-                dst[c * 4 + 1] = p01[c];
-                dst[c * 4 + 2] = p10[c];
-                dst[c * 4 + 3] = p11[c];
-            }
-        }
+    {
+        n5v_merge_job_t mj = { x, merged_in, hm, wm, wp, 0 };
+        n5_pool_run(pool, n5v_merge_worker, &mj);
     }
 
     float *embs = (float *)malloc((size_t)Nm * N5_DIM * sizeof(float));
@@ -788,7 +1004,10 @@ static int n5_vision_encode_rgb_ex(n5_pool_t *pool, const char *vis_path,
 
     n5v_q4_gemm(pool, &w_merge, Nm, merged_in, xn, &qx, hmx_fn, hmx_ctx, &hmx_hits);        /* [Nm, 2048] */
     n5v_q4_gemm(pool, &w_ain,   Nm, xn,        qkv, &qx, hmx_fn, hmx_ctx, &hmx_hits);       /* [Nm, 3072] (qkv has Np*6144 >= Nm*3072) */
-    for (size_t i = 0; i < (size_t)Nm * N5_DIM; i++) qkv[i] = n5v_gelu_tanh(qkv[i]);
+    {
+        n5v_gelu_job_t gj = { qkv, (size_t)Nm * N5_DIM, 0 };
+        n5_pool_run(pool, n5v_gelu_worker, &gj);
+    }
     n5v_q4_gemm(pool, &w_aout,  Nm, qkv,       embs, &qx, hmx_fn, hmx_ctx, &hmx_hits);      /* [Nm, 3072] */
 
     free(x); free(xn); free(qkv); free(mid); free(ao);

@@ -7,20 +7,26 @@
  *                              la_out (4096->2048), fa_o (4096->2048)
  *   - Q4_OP_MOE_Q4_MACRO:      gate+up (2048->512 x 2, single X-pack) + down (512->2048)
  *   - Q4_OP_HC_COLLAPSE_LARGE: hc_down (8192->256, 1-bt x[128] reuse) + fused hc_up (256->8192) */
-enum { HMX_WORKERS = (N_HVX_THREADS > 4) ? 3 : (N_HVX_THREADS - 1), HMX_SLOTS = 2 * HMX_WORKERS, HMX_MAX_G = 72 };
+enum {
+    HMX_BB7_WORKERS = (N_HVX_THREADS > 4) ? 3 : (N_HVX_THREADS - 1),
+    HMX_BB7_SLOTS   = 2 * HMX_BB7_WORKERS,
+    HMX_WORKERS     = (N_HVX_THREADS - 1),
+    HMX_SLOTS       = 2 * HMX_WORKERS,
+    HMX_MAX_G       = 72
+};
 typedef struct {
     uint16_t w[32][2048];
     uint16_t y[2][32][3][1024];
 } hmx_slot_t;
 
 typedef struct {
-    hmx_slot_t slot[HMX_SLOTS];
+    hmx_slot_t slot[HMX_BB7_SLOTS];
     uint16_t x[2][HMX_MAX_G][3][2048];
     uint16_t bias[128];
     int32_t correction[2][HMX_MAX_G][32];
     float scale[2][HMX_MAX_G][32], sum[2][HMX_MAX_G][32];
-    HVX_Vector terms[HMX_WORKERS][2][32][32];
-    HVX_Vector hc_acc[HMX_WORKERS][2][32];
+    HVX_Vector terms[HMX_BB7_WORKERS][2][32][32];
+    HVX_Vector hc_acc[HMX_BB7_WORKERS][2][32];
     uint16_t digits[256][3];
 } hmx_scratch_t;
 
@@ -46,7 +52,7 @@ static hmx_scratch_t *g_hmx;
 static hmx_job_t g_hmx_job;
 static uint32_t g_hmx_mode, g_hmx_io_size;
 static atomic_uint hmx_ready[HMX_SLOTS], hmx_done[HMX_SLOTS];
-static unsigned hmx_bad[HMX_WORKERS];
+static unsigned hmx_bad[HMX_BB7_WORKERS];
 
 static inline uint16_t *hmx_x_ptr(int bt, int g, int p) {
     return g_hmx->x[0][0][0] + (((size_t)bt * (size_t)g_hmx_job.x_stride_g + (size_t)g) * 3u + (size_t)p) * 2048u;
@@ -482,50 +488,50 @@ static void hmx_pipeline(int tid) {
     const int nchunks = g_hmx_job.nchunks;
     const int B       = g_hmx_job.B;
     const int hc_fuse = g_hmx_job.hc_fuse;
-    if (tid > HMX_WORKERS) return;
+    if (tid > HMX_BB7_WORKERS) return;
     if (tid) {
         int w = tid - 1;
         unsigned bad = 0;
         int k = 0;
-        for (int tile = w; tile < ntiles; tile += HMX_WORKERS) {
+        for (int tile = w; tile < ntiles; tile += HMX_BB7_WORKERS) {
             for (int c = 0; c < nchunks; c++, k++) {
-                int idx = (k & 1) * HMX_WORKERS + w;
+                int idx = (k & 1) * HMX_BB7_WORKERS + w;
                 hmx_pack_w(tile, c, &g_hmx->slot[idx]);
                 atomic_store_explicit(&hmx_ready[idx], (unsigned)(k + 1), memory_order_release);
                 if (k > 0) {
                     int pk = k - 1;
-                    int ptile = w + (pk / nchunks) * HMX_WORKERS;
+                    int ptile = w + (pk / nchunks) * HMX_BB7_WORKERS;
                     int pc    = pk % nchunks;
-                    int pidx  = (pk & 1) * HMX_WORKERS + w;
+                    int pidx  = (pk & 1) * HMX_BB7_WORKERS + w;
                     bad += hmx_consume_chunk(w, ptile, pc, pidx, (unsigned)(pk + 1));
                 }
             }
         }
         if (k > 0) {
             int lk = k - 1;
-            int ltile = w + (lk / nchunks) * HMX_WORKERS;
+            int ltile = w + (lk / nchunks) * HMX_BB7_WORKERS;
             int lc    = lk % nchunks;
-            int lidx  = (lk & 1) * HMX_WORKERS + w;
+            int lidx  = (lk & 1) * HMX_BB7_WORKERS + w;
             bad += hmx_consume_chunk(w, ltile, lc, lidx, (unsigned)(lk + 1));
         }
         hmx_bad[w] = bad;
         return;
     }
     __asm__ volatile("bias = mxmem2(%0)" :: "r"(g_hmx->bias) : "memory");
-    int max_k[HMX_WORKERS], cur_k[HMX_WORKERS];
-    for (int w = 0; w < HMX_WORKERS; w++) {
-        int wt = (ntiles > w) ? ((ntiles - 1 - w) / HMX_WORKERS + 1) : 0;
+    int max_k[HMX_BB7_WORKERS], cur_k[HMX_BB7_WORKERS];
+    for (int w = 0; w < HMX_BB7_WORKERS; w++) {
+        int wt = (ntiles > w) ? ((ntiles - 1 - w) / HMX_BB7_WORKERS + 1) : 0;
         max_k[w] = wt * nchunks;
         cur_k[w] = 0;
     }
     for (int active = 1; active; ) {
         active = 0;
-        for (int w = 0; w < HMX_WORKERS; w++) {
+        for (int w = 0; w < HMX_BB7_WORKERS; w++) {
             if (cur_k[w] >= max_k[w]) continue;
             active = 1;
             int k = cur_k[w]++;
             int c = k % nchunks;
-            int idx = (k & 1) * HMX_WORKERS + w;
+            int idx = (k & 1) * HMX_BB7_WORKERS + w;
             unsigned tag = (unsigned)(k + 1);
             hmx_slot_t *slot = &g_hmx->slot[idx];
             while (atomic_load_explicit(&hmx_ready[idx], memory_order_acquire) != tag)
@@ -547,14 +553,14 @@ static void hmx_pipeline(int tid) {
 }
 
 static unsigned hmx_run_pass(int pack_x) {
-    for (int i = 0; i < HMX_SLOTS; i++) {
+    for (int i = 0; i < HMX_BB7_SLOTS; i++) {
         atomic_store_explicit(&hmx_ready[i], 0, memory_order_relaxed);
         atomic_store_explicit(&hmx_done[i], 0, memory_order_relaxed);
     }
     if (pack_x) dispatch_hvx(JOB_HMX_PACK);
     dispatch_hvx(JOB_HMX_PIPE);
     unsigned bad = 0;
-    for (int i = 0; i < HMX_WORKERS; i++) bad += hmx_bad[i];
+    for (int i = 0; i < HMX_BB7_WORKERS; i++) bad += hmx_bad[i];
     return bad;
 }
 

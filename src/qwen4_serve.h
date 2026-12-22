@@ -1092,11 +1092,12 @@ static int srv_ensure_loaded_locked(void) {
         g_srv.loaded = 1;
         g_srv.last_active_s = now_s();
         srv_n5_cdsp_power(&g_srv.n5_model, 0);
-        HEXA_LOG("[HEXA-SRV] Mistral 5 Nano ready: fmt=%s slots=%d (t1_ion=%d t2_ram=%d) max_seq=%d mtp=%d MemAvail=%ld MB",
+        HEXA_LOG("[HEXA-SRV] Mistral 5 Nano ready: fmt=%s slots=%d (t1_ion=%d t2_ram=%d) max_seq=%d mtp=%d cold_ion=%d fused_gdp=%d MemAvail=%ld MB",
                  g_srv.n5_model.exp_fmt == N5_EXP_FMT_Q233_5L ? "Q2.33_5L" : "MXFP4",
                  g_srv.n5_model.ecache.n_slots, g_srv.n5_model.ecache.n_t1,
                  g_srv.n5_model.ecache.n_slots - g_srv.n5_model.ecache.n_t1,
-                 g_srv.n5_model.max_seq, g_srv.n5_mtp.loaded, get_mem_avail_mb());
+                 g_srv.n5_model.max_seq, g_srv.n5_mtp.loaded,
+                 g_srv.n5_model.cold_la_ion, g_srv.n5_model.use_fused_gdp, get_mem_avail_mb());
         return 0;
     }
     if (srv_is_inkling2_dir(g_srv.dir)) {
@@ -4236,11 +4237,13 @@ static void *client_thread(void *arg) {
         else if (!is_alt && loaded && g_srv.mtp.total_drafts > 0)
             mtp_acc = 100.0 * (double)g_srv.mtp.total_accepted / (double)g_srv.mtp.total_drafts;
         int npu_ready = 0;
+        int fused_gdp = 0;
 #ifdef Q4_HAS_HEXAGON_NPU
         if (loaded) {
             if (g_srv.is_nemo5) {
 #ifdef N5_HAS_NPU
                 npu_ready = g_srv.n5_model.npu.enabled;
+                fused_gdp = g_srv.n5_model.use_fused_gdp ? 1 : 0;
 #endif
             } else if (g_srv.is_inkling2) {
 #ifdef IK_HAS_NPU
@@ -4334,7 +4337,7 @@ static void *client_thread(void *arg) {
             "\"loop_available\":%s,\"loop_mode\":\"%s\","
             "\"model_dir\":\"%s\",\"model_fp\":\"%08x\","
             "\"state_id\":\"%s\",\"tok_s\":%.2f,\"pos\":%d,\"max_seq\":%d,\"cache_hit\":%.1f,\"mem_avail_mb\":%ld,"
-            "\"t1_slots\":%d,\"t2_slots\":%d,\"npu_exp_cnt\":%llu,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\"}",
+            "\"t1_slots\":%d,\"t2_slots\":%d,\"npu_exp_cnt\":%llu,\"kvswap_pages\":%d,\"spec_hit_rate\":%.1f,\"adp\":\"%s\",\"fused_gdp\":%s}",
             loaded ? "true" : "false", loading ? "true" : "false", busy ? "true" : "false",
             arch_str, eff_str, expert_mb, relu2_zero,
             is_q4 ? "4bit" : "8bit", mtp_on ? "true" : "false",
@@ -4344,7 +4347,8 @@ static void *client_thread(void *arg) {
             loop_available ? "true" : "false", q4_loop_mode_str(loop_mode),
             dir_esc, cur_fp,
             st_id, lts, pos, eff_max_seq, hit_pct, get_mem_avail_mb(),
-            t1_slots, t2_slots, (unsigned long long)npu_exp_cnt, kvswap_pages, spec_hit_rate, adp_str);
+            t1_slots, t2_slots, (unsigned long long)npu_exp_cnt, kvswap_pages, spec_hit_rate, adp_str,
+            fused_gdp ? "true" : "false");
         send_json_resp(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/effort", 15) == 0) {
         char eff[16] = {0};

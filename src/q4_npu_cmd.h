@@ -42,7 +42,8 @@ enum q4_npu_op {
     Q4_OP_PRELOAD_VTCM     = 27, /* Async non-blocking DMA preload of a contiguous tile32 matrix into VTCM scratch */
     Q4_OP_Q6_TILE32_DMA    = 28, /* Exact 6-bit g64 32-row lane-parallel VTCM DMA + Top-K (lm_head & 65K shortlist) */
     Q4_OP_PWR_VOTE         = 29, /* Dynamic CDSP DCVS/MIPS/BW power vote (mode: 0=idle/sleep, 1=Turbo+) */
-    Q4_OP_N5_Q233_EXPERT   = 30, /* Native Hexagon v79 HVX + User DMA Q2.33_5L MoE (B=1 multi-exp OR B=2..16 single-exp) */
+    Q4_OP_N5_Q233_EXPERT   = 30, /* Native Hexagon v79 HVX + W1-only User DMA Q2.33_5L MoE (B=1..16, n_exp=1..10) */
+    Q4_OP_N5_GDP_BLOCK     = 31, /* Fused CDSP Nemo5 GDP Block: qkvg(Tile32)->Conv1D+WY(FP32 S)+RMSNorm->wo(Tile32) */
     Q4_OP_STOP             = 99
 };
 
@@ -276,17 +277,69 @@ typedef struct {
 } q4_cmd_pwr_t;
 
 #define Q4_N5_Q233_MAX_EXP 10u
+#define Q4_N5_Q233_MAX_B   16u
+
+/* Flags for Q4_OP_N5_Q233_EXPERT (q4_cmd_n5_q233_t.flags) */
+#define Q4_N5Q_F_ACCUM_Y     0x01u /* accumulate onto existing float z_out[B][768] at y_off instead of zeroing */
+#define Q4_N5Q_F_DIRTY_SHIFT 8u    /* bits [17:8]: host wrote exp_va[e] -> CDSP invalidates W2 slice1 L2 lines */
+#define Q4_N5Q_F_DIRTY_BIT(e) (1u << (Q4_N5Q_F_DIRTY_SHIFT + (uint32_t)(e)))
 
 typedef struct {
-    uint32_t op;                          /* Q4_OP_N5_Q233_EXPERT */
+    uint32_t op;                          /* Q4_OP_N5_Q233_EXPERT = 30 */
     uint32_t seq;
     uint32_t x_off;                       /* g_io_base offset: float z_in[B][768] */
-    uint32_t y_off;                       /* g_io_base offset: float z_out[B][768] (or [768] if B==1) */
-    uint32_t n_exp;                       /* 1..10 experts (B==1) OR 1 expert (B>1) */
-    uint32_t batch;                       /* 1..16 tokens */
-    uint32_t exp_va[Q4_N5_Q233_MAX_EXP];  /* 32-bit DSP VA of each Q2.33_5L expert (1,982,464 B) */
-    float    route_w[Q4_N5_Q233_MAX_EXP]; /* routing weights (used when B==1) */
+    uint32_t y_off;                       /* g_io_base offset: float z_out[B][768] */
+    uint32_t n_exp;                       /* 1..10 experts (supported for BOTH B==1 and B=2..16!) */
+    uint32_t batch;                       /* B = 1..16 tokens */
+    uint32_t exp_va[Q4_N5_Q233_MAX_EXP];  /* 32-bit DSP VA of each Q2.33_5L expert (1,982,464 B; W1 DMA + W2 L2) */
+    float    route_w[Q4_N5_Q233_MAX_EXP]; /* routing weights when B==1 (or legacy B>1 && n_exp==1 && rw_off==0) */
+    uint32_t rw_off;                      /* when B>1 && rw_off!=0: g_io_base offset of float rw_mat[n_exp][B]
+                                           * (rw_mat[e*B + b] == 0.0f skips token b for expert e) */
+    uint32_t flags;                       /* 0 or Q4_N5Q_F_ACCUM_Y */
 } q4_cmd_n5_q233_t;
+
+/* Flags for Q4_OP_N5_GDP_BLOCK (q4_cmd_n5_gdp_t.flags) */
+#define Q4_N5_GDP_F_FLUSH_STATE 0x01u /* flush state_fd [state_fd_off..+state_fd_sz] DSP->Host via tx_bufs */
+#define Q4_N5_GDP_F_SYNC_ONLY   0x02u /* skip compute (batch==0); only flush state_fd DSP->Host via tx_bufs */
+#define Q4_N5_GDP_F_SNAP_B0     0x04u /* after token b==0, copy updated gdp_S->snap_s_va & conv_s->snap_conv_va */
+#define Q4_N5_GDP_F_INVAL_STATE 0x08u /* host mutated gdp_S/conv_state -> CDSP invalidates L2 before HVX read */
+
+/* Nemo5 GDP dimensions (24 heads, K_dim=128, V_dim=64, Rank-3 WY -> gdp_S is 768 KiB/layer FP32) */
+#define Q4_N5_GDP_DIM       3072u
+#define Q4_N5_GDP_HEADS     24u
+#define Q4_N5_GDP_K_DIM     128u
+#define Q4_N5_GDP_V_DIM     64u
+#define Q4_N5_GDP_Q_DIM     3072u   /* 24 * 128 */
+#define Q4_N5_GDP_K_TOT     9216u   /* 24 * 3 * 128 */
+#define Q4_N5_GDP_V_TOT     4608u   /* 24 * 3 * 64 */
+#define Q4_N5_GDP_QKV_DIM   16896u  /* 3072 + 9216 + 4608 */
+#define Q4_N5_GDP_OUT_DIM   1536u   /* 24 * 64 */
+#define Q4_N5_GDP_QKVG_DIM  18432u  /* 16896 + 1536 */
+#define Q4_N5_GDP_DB_DIM    96u     /* decay[24] + beta[72] */
+
+typedef struct {
+    uint32_t op;            /* Q4_OP_N5_GDP_BLOCK = 31 */
+    uint32_t seq;
+    uint32_t batch;         /* B = 1..16 tokens (or 0 when Q4_N5_GDP_F_SYNC_ONLY) */
+    uint32_t flags;         /* Q4_N5_GDP_F_* */
+    uint32_t x_off;         /* g_io_base offset: float x_att[B][3072] */
+    uint32_t db_off;        /* g_io_base offset: float db[B][96] (decay[24] + beta[72] per token) */
+    uint32_t y_off;         /* g_io_base offset: float mix_out[B][3072] (final output of gdp_wo) */
+    uint32_t scratch_off;   /* g_io_base scratch offset for qkvg[B][18432] + gdp_y[B][1536] (0 = auto after y_off) */
+    uint32_t qkvg_va;       /* 32-bit DSP VA: Tile32 Q4_g64 gdp_qkvg [18432 x 3072] */
+    uint32_t wo_va;         /* 32-bit DSP VA: Tile32 Q4_g64 gdp_wo   [3072  x 1536] */
+    uint32_t gdp_s_va;      /* 32-bit DSP VA: float gdp_S[24][64][128] (786,432 B, updated in-place, L2-coherent!) */
+    uint32_t conv_s_va;     /* 32-bit DSP VA: float conv_state[3][16896] (202,752 B, updated in-place, L2-coherent!) */
+    uint32_t conv_w_va;     /* 32-bit DSP VA: float gdp_conv[16896][4] (270,336 B, [ch][4] tap-interleaved) */
+    uint32_t alog_va;       /* 32-bit DSP VA: float gdp_alog[24] (96 B) */
+    uint32_t dtbias_va;     /* 32-bit DSP VA: float gdp_dtbias[24] (96 B) */
+    uint32_t norm_w_va;     /* 32-bit DSP VA: float gdp_onorm[1536] (6,144 B) */
+    uint32_t snap_s_va;     /* optional 32-bit DSP VA: float snap_S[24][64][128] when Q4_N5_GDP_F_SNAP_B0 */
+    uint32_t snap_conv_va;  /* optional 32-bit DSP VA: float snap_conv[3][16896] when Q4_N5_GDP_F_SNAP_B0 */
+    uint32_t state_fd;      /* ION fd of state buffer when Q4_N5_GDP_F_FLUSH_STATE | Q4_N5_GDP_F_SYNC_ONLY */
+    uint32_t state_fd_off;  /* byte offset in state_fd to flush DSP->Host */
+    uint32_t state_fd_sz;   /* byte length in state_fd to flush DSP->Host */
+} q4_cmd_n5_gdp_t;
 
 typedef union {
     struct { uint32_t op; uint32_t seq; } hdr;
@@ -303,6 +356,7 @@ typedef union {
     q4_cmd_preload_t   preload;
     q4_cmd_pwr_t       pwr;
     q4_cmd_n5_q233_t   n5_q233;
+    q4_cmd_n5_gdp_t    n5_gdp;
     uint8_t            raw[128];
 } q4_npu_cmd_t;
 _Static_assert(sizeof(q4_npu_cmd_t) == 128, "FastRPC command packet size");

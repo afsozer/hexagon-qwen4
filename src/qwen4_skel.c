@@ -70,6 +70,41 @@ extern int dspqueue_read(dspqueue_t q, uint32_t *flags, uint32_t max_b, uint32_t
 extern int dspqueue_read_noblock(dspqueue_t q, uint32_t *flags, uint32_t max_b, uint32_t *num_b, struct q4_dq_buffer *bufs, uint32_t max_m, uint32_t *len_m, uint8_t *msg) __attribute__((weak));
 extern int dspqueue_write(dspqueue_t q, uint32_t flags, uint32_t num_b, struct q4_dq_buffer *bufs, uint32_t len_m, const uint8_t *msg, uint32_t timeout_us) __attribute__((weak));
 extern int qurt_user_dma_dmsyncht(void) __attribute__((weak));
+extern int qurt_mem_cache_clean(uint32_t addr, uint32_t size, int opcode, int type) __attribute__((weak));
+
+/* QuRT computev79 cache opcodes & type (verified against qurt_types.h + libqurt.a disassembly) */
+#define Q4_QURT_CACHE_FLUSH      0
+#define Q4_QURT_CACHE_INVALIDATE 1
+#define Q4_QURT_DCACHE           1
+
+static inline void q4_dcache_inval(uint32_t va, uint32_t sz) {
+    if (!va || !sz) return;
+    if (qurt_mem_cache_clean) {
+        (void)qurt_mem_cache_clean(va, sz, Q4_QURT_CACHE_INVALIDATE, Q4_QURT_DCACHE);
+    } else {
+        uint32_t p = va & ~63u;
+        uint32_t n = ((va + sz - p) + 63u) >> 6;
+        for (uint32_t i = 0; i < n; i++, p += 64u) {
+            __asm__ volatile("dcinva(%0)" :: "r"(p) : "memory");
+        }
+    }
+    /* Ensure all dcinva transactions complete in L2 BEFORE waking 6 HVX worker threads! */
+    __asm__ volatile("syncht" ::: "memory");
+}
+
+static inline void q4_dcache_flush(uint32_t va, uint32_t sz) {
+    if (!va || !sz) return;
+    if (qurt_mem_cache_clean) {
+        (void)qurt_mem_cache_clean(va, sz, Q4_QURT_CACHE_FLUSH, Q4_QURT_DCACHE);
+    } else {
+        uint32_t p = va & ~63u;
+        uint32_t n = ((va + sz - p) + 63u) >> 6;
+        for (uint32_t i = 0; i < n; i++, p += 64u) {
+            __asm__ volatile("dccleana(%0)" :: "r"(p) : "memory");
+        }
+    }
+    __asm__ volatile("syncht" ::: "memory");
+}
 
 typedef int32_t hvx_u32i __attribute__((__vector_size__(128), __aligned__(1)));
 
@@ -469,10 +504,12 @@ enum {
     JOB_Q4_TILE32    = 40,
     JOB_QUANT_T32    = 41,
     JOB_HC_INJ_T32   = 42,
-    JOB_Q6_TILE32    = 43,
-    JOB_N5_Q233_W1   = 44,
-    JOB_N5_Q233_W2   = 45,
-    JOB_PARK         = 46,
+    JOB_Q6_TILE32     = 43,
+    JOB_N5_Q233_W1    = 44,
+    JOB_N5_Q233_W2    = 45,
+    JOB_PARK          = 46,
+    JOB_N5_Q233_W2_B4 = 47,
+    JOB_N5_GDP        = 48,
 #ifdef Q4_EXPERIMENTAL_HMX
     JOB_HMX_PACK, JOB_HMX_PIPE,
     JOB_HMX_F16_XSCALE, JOB_HMX_F16_PACKX, JOB_HMX_F16_PIPE,
@@ -5087,13 +5124,13 @@ static void dispatch_hvx(int job_type);
 #endif
 
 static uint8_t *vtcm_dma_scratch(size_t *out_sz) {
-    if (!g_vtcm_rctx || !g_sc) { if (out_sz) *out_sz = 0; return 0; }
-    uintptr_t base = ((uintptr_t)(g_sc + 1) + 4095u) & ~4095u;
+    if (!g_vtcm_rctx || !g_sc || g_vtcm_sz < sizeof(vtcm_scratch_t)) { if (out_sz) *out_sz = 0; return 0; }
+    /* Union DMA scratch over the unused large-batch tail of vtcm_scratch_t (xev_l..end) up to g_hmx->bias (~5.65 MiB) */
+    uintptr_t base = ((uintptr_t)g_sc + offsetof(vtcm_scratch_t, xev_l) + 4095u) & ~4095u;
     uintptr_t end  = (uintptr_t)g_sc + (uintptr_t)g_vtcm_sz;
 #ifdef Q4_EXPERIMENTAL_HMX
     if (g_hmx) {
-        base = (uintptr_t)g_hmx->slot;
-        end  = (uintptr_t)g_hmx->bias; /* 4,915,200 B (4.6875 MiB), preserves bias & digits */
+        end = (uintptr_t)g_hmx->bias; /* preserves bias & digits */
     }
 #endif
     if (end <= base) { if (out_sz) *out_sz = 0; return 0; }
@@ -5362,6 +5399,8 @@ static void exec_hc_inj_t32(int tid);
 static void exec_q6_tile32(int tid);
 static void exec_n5_q233_w1(int tid);
 static void exec_n5_q233_w2(int tid);
+static void exec_n5_q233_w2_b4(int tid);
+static void exec_n5_gdp(int tid);
 
 static void run_job_slice(int tid) {
     switch (g_job_type) {
@@ -5406,8 +5445,10 @@ static void run_job_slice(int tid) {
         case JOB_QUANT_T32:    exec_quant_t32(tid);        break;
         case JOB_HC_INJ_T32:   exec_hc_inj_t32(tid);       break;
         case JOB_Q6_TILE32:    exec_q6_tile32(tid);        break;
-        case JOB_N5_Q233_W1:   exec_n5_q233_w1(tid);       break;
-        case JOB_N5_Q233_W2:   exec_n5_q233_w2(tid);       break;
+        case JOB_N5_Q233_W1:    exec_n5_q233_w1(tid);       break;
+        case JOB_N5_Q233_W2:    exec_n5_q233_w2(tid);       break;
+        case JOB_N5_Q233_W2_B4: exec_n5_q233_w2_b4(tid);    break;
+        case JOB_N5_GDP:        exec_n5_gdp(tid);           break;
 #ifdef Q4_EXPERIMENTAL_HMX
         case JOB_HMX_PACK:        hmx_pack_x(tid);            break;
         case JOB_HMX_PIPE:        hmx_pipeline(tid);          break;
@@ -6445,6 +6486,7 @@ static int run_q6_tile32_dma(const q4_cmd_gemv_t *cmd, uint32_t *out_flush_bytes
 }
 
 #include "qwen4_n5_q233.h"
+#include "qwen4_n5_gdp.h"
 
 /* ---------------- Main dspqueue Command Dispatch Loop ---------------- */
 static int set_turbo_power(void);
@@ -6493,7 +6535,8 @@ static void dsp_queue_loop(void *arg) {
         int      post_sh_B  = 0;
 
         if (cmd.hdr.op != Q4_OP_MOE_Q4_BATCH) g_sh_pre_valid = 0;
-        if (g_vtcm_pre_va && cmd.hdr.op != Q4_OP_Q4_TILE32_DMA && cmd.hdr.op != Q4_OP_PRELOAD_VTCM) {
+        if (g_vtcm_pre_va && cmd.hdr.op != Q4_OP_Q4_TILE32_DMA &&
+            cmd.hdr.op != Q4_OP_PRELOAD_VTCM && cmd.hdr.op != Q4_OP_N5_GDP_BLOCK) {
             vtcm_preload_drain();
         }
 
@@ -7114,6 +7157,55 @@ static void dsp_queue_loop(void *arg) {
                 tx_bufs[0].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
                 tx_bufs[0].address = 0;
                 n_tx_bufs = 1;
+            }
+        } else if (cmd.hdr.op == Q4_OP_N5_GDP_BLOCK && g_io_base) {
+            uint32_t y_bytes = 0u;
+            int ok = run_n5_gdp_block(&cmd.n5_gdp, &y_bytes);
+            if (g_vtcm_pre_va) vtcm_preload_drain();
+            resp.reserved = ok ? cmd.n5_gdp.batch : 0u;
+            resp.status   = ok ? 0 : -1;
+            if (ok) {
+                if (y_bytes > 0u) {
+                    tx_bufs[n_tx_bufs].fd      = g_io_fd;
+                    tx_bufs[n_tx_bufs].offset  = cmd.n5_gdp.y_off;
+                    tx_bufs[n_tx_bufs].size    = (y_bytes + 63u) & ~63u;
+                    tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[n_tx_bufs].address = 0;
+                    n_tx_bufs++;
+                }
+                if ((cmd.n5_gdp.flags & (Q4_N5_GDP_F_FLUSH_STATE | Q4_N5_GDP_F_SYNC_ONLY)) &&
+                    cmd.n5_gdp.state_fd != 0u && cmd.n5_gdp.state_fd_sz > 0u) {
+                    tx_bufs[n_tx_bufs].fd      = cmd.n5_gdp.state_fd;
+                    tx_bufs[n_tx_bufs].offset  = cmd.n5_gdp.state_fd_off;
+                    tx_bufs[n_tx_bufs].size    = cmd.n5_gdp.state_fd_sz;
+                    tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                    tx_bufs[n_tx_bufs].address = 0;
+                    n_tx_bufs++;
+                }
+                if ((cmd.n5_gdp.flags & Q4_N5_GDP_F_SNAP_B0) && cmd.n5_gdp.snap_s_va) {
+                    uintptr_t io0 = (uintptr_t)g_io_base;
+                    uintptr_t sv  = (uintptr_t)cmd.n5_gdp.snap_s_va;
+                    if (sv >= io0 && sv + 786432u <= io0 + Q4_NPU_IO_TOTAL && n_tx_bufs < 4u) {
+                        tx_bufs[n_tx_bufs].fd      = g_io_fd;
+                        tx_bufs[n_tx_bufs].offset  = (uint32_t)(sv - io0);
+                        tx_bufs[n_tx_bufs].size    = 786432u;
+                        tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                        tx_bufs[n_tx_bufs].address = 0;
+                        n_tx_bufs++;
+                    }
+                }
+                if ((cmd.n5_gdp.flags & Q4_N5_GDP_F_SNAP_B0) && cmd.n5_gdp.snap_conv_va) {
+                    uintptr_t io0 = (uintptr_t)g_io_base;
+                    uintptr_t cv  = (uintptr_t)cmd.n5_gdp.snap_conv_va;
+                    if (cv >= io0 && cv + 202752u <= io0 + Q4_NPU_IO_TOTAL && n_tx_bufs < 4u) {
+                        tx_bufs[n_tx_bufs].fd      = g_io_fd;
+                        tx_bufs[n_tx_bufs].offset  = (uint32_t)(cv - io0);
+                        tx_bufs[n_tx_bufs].size    = 202752u;
+                        tx_bufs[n_tx_bufs].flags   = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+                        tx_bufs[n_tx_bufs].address = 0;
+                        n_tx_bufs++;
+                    }
+                }
             }
         } else if (cmd.hdr.op == Q4_OP_DMA_PROBE && g_io_base) {
             g_cur_dma_probe = cmd.dma_probe;

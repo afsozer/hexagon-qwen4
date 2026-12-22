@@ -32,8 +32,11 @@ typedef struct {
     uint16_t       x_inv_hf[Q4_HMX_FP16_MAX_B];           /* 256 B (fp16 2^-e) */
 } hmx_f16_scratch_t;
 
-_Static_assert(sizeof(hmx_f16_scratch_t) + 65536u <= offsetof(hmx_scratch_t, bias),
-               "64KB-aligned hmx_f16_scratch_t must fit inside g_hmx before bias/digits");
+#define Q4_HMX_BIAS_VTCM_OFF ((((sizeof(vtcm_scratch_t) + 4095u) & ~4095u)) + offsetof(hmx_scratch_t, bias))
+_Static_assert(sizeof(hmx_f16_scratch_t) + 65536u <= Q4_HMX_BIAS_VTCM_OFF,
+               "64KB-aligned VTCM-union hmx_f16_scratch_t must fit strictly before g_hmx->bias");
+_Static_assert(((sizeof(vtcm_scratch_t) + 4095u) & ~4095u) + sizeof(hmx_scratch_t) <= 8u * 1024u * 1024u,
+               "vtcm_scratch_t + legacy hmx_scratch_t must fit inside 8 MiB VTCM");
 _Static_assert(offsetof(hmx_f16_scratch_t, moe_u) ==
                offsetof(hmx_f16_scratch_t, moe_g) + sizeof(((hmx_f16_scratch_t *)0)->moe_g),
                "moe_g and moe_u must be contiguous 512 KB for VTCM HC Y_fp16 staging");
@@ -75,7 +78,8 @@ static const int32_t g_hmx_scat_off[32] __attribute__((aligned(128))) = {
 };
 
 static inline hmx_f16_scratch_t *hmx_f16_sc(void) {
-    return (hmx_f16_scratch_t *)(((uintptr_t)g_hmx + 65535u) & ~65535u);
+    /* VTCM union over unused g_sc + g_hmx scratch strictly below g_hmx->bias (64 KiB aligned, 5 HMX_WORKERS on v79!) */
+    return (hmx_f16_scratch_t *)(((uintptr_t)g_sc + 65535u) & ~65535u);
 }
 
 static inline uint16_t *hmx_f16_x_ptr(int bt, int g) {
