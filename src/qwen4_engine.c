@@ -465,6 +465,8 @@ typedef struct {
     /* All persistent mapped rpcmem chunks (dense + expert cache + miss buf) */
     npu_chunk_t chunks[NPU_MAX_CHUNKS];
     int n_chunks;
+    npu_chunk_t stage_chunk;    /* On-demand 16 MiB HMX staging chunk (Whisper / dense HMX reuse) */
+    const void *stage_last_w;
     int last_pwr_mode;
     int io_error;
 } npu_ctx_t;
@@ -7103,6 +7105,49 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--verify-q6s") == 0) verify_q6s = 1;
         else if (strcmp(argv[i], "--npu") == 0) use_npu = 1;
         else if (strcmp(argv[i], "--npu-moe-only") == 0) { use_npu = 1; npu_moe_only = 1; }
+        else if (strcmp(argv[i], "--whisper") == 0 && i + 2 < argc) {
+            const char *w_model = argv[++i];
+            const char *w_wav   = argv[++i];
+            const char *w_lang  = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[++i] : "tr";
+            const char *w_prompt = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[++i] : "";
+            FILE *wf = fopen(w_wav, "rb");
+            if (!wf) { fprintf(stderr, "Cannot open WAV/PCM: %s\n", w_wav); return 1; }
+            fseek(wf, 0, SEEK_END);
+            long fsz = ftell(wf);
+            fseek(wf, 0, SEEK_SET);
+            if (fsz < 44) { fclose(wf); fprintf(stderr, "File too small\n"); return 1; }
+            uint8_t *raw = (uint8_t *)malloc((size_t)fsz);
+            if (!raw || fread(raw, 1, (size_t)fsz, wf) != (size_t)fsz) { free(raw); fclose(wf); return 1; }
+            fclose(wf);
+            const int16_t *pcm = (const int16_t *)raw;
+            int n_samp = (int)(fsz / 2);
+            if (memcmp(raw, "RIFF", 4) == 0 && memcmp(raw + 8, "WAVE", 4) == 0) {
+                /* Scan RIFF chunks to find 'data' */
+                size_t off = 12;
+                while (off + 8 <= (size_t)fsz) {
+                    uint32_t csz = 0;
+                    memcpy(&csz, raw + off + 4, 4);
+                    if (memcmp(raw + off, "data", 4) == 0) {
+                        pcm = (const int16_t *)(raw + off + 8);
+                        size_t avail = (size_t)fsz - (off + 8);
+                        if (csz < avail) avail = csz;
+                        n_samp = (int)(avail / 2);
+                        break;
+                    }
+                    off += 8 + ((csz + 1u) & ~1u);
+                }
+            }
+            char out_txt[4096] = {0};
+            int hmx_hits = 0;
+            double ms = 0.0;
+            int rc = srv_run_whisper_pcm(w_model, g_npu_skel_dir, pcm, n_samp, w_lang, w_prompt,
+                                         out_txt, sizeof(out_txt), &hmx_hits, &ms);
+            fprintf(stderr, "[WHISPER-CLI] rc=%d samples=%d (%.2fs) hmx_hits=%d ms=%.1f\n",
+                    rc, n_samp, n_samp / 16000.0, hmx_hits, ms);
+            printf("%s\n", out_txt);
+            free(raw);
+            return rc == 0 ? 0 : 1;
+        }
         else if (strcmp(argv[i], "--chat") == 0) chat_mode = 1;
         else if (strcmp(argv[i], "--think") == 0) think_mode = 1;
         else if (strcmp(argv[i], "--loop") == 0 && i + 1 < argc) loop_path = argv[++i];

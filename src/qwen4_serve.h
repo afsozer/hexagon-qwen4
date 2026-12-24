@@ -27,6 +27,100 @@
 #include "inkling2_engine.c"
 #define N5_EMBEDDED 1
 #include "nemo5_engine.c"
+#include "n5_whisper.h"
+
+static _Atomic int g_srv_initialized = 0;
+static pthread_mutex_t g_whisper_mu = PTHREAD_MUTEX_INITIALIZER;
+
+#if defined(Q4_HAS_HEXAGON_NPU) && defined(Q4_EXPERIMENTAL_HMX)
+/* Share q4_model_t's live Hexagon v79 HMX session with Whisper when Swift/Qwen4 is loaded */
+static int q4_npu_q4_linear_hmx(void *ctx, const n5_q4_t *mat, int B, const float *X, float *Y) {
+    npu_ctx_t *npu = (npu_ctx_t *)ctx;
+    if (!npu || !npu->enabled || npu->hmx_mode != Q4_HMX_FP16 || !mat || !mat->w || !mat->s || !mat->b) return -1;
+    int M = mat->M, K = mat->K;
+    if (B < 16 || K < 256 || K > 8192 || (K & 255) != 0 || (M & 31) != 0) return -1;
+
+    size_t w_sz  = (size_t)M * (size_t)(K >> 1);
+    size_t s_sz  = (size_t)M * (size_t)(K >> 6) * 2u;
+    size_t s_off = (w_sz + 127u) & ~127u;
+    size_t b_off = (s_off + s_sz + 127u) & ~127u;
+    size_t tot   = (b_off + s_sz + 127u) & ~127u;
+    const size_t STAGE_CAP = 16u * 1024u * 1024u;
+    if (tot > STAGE_CAP) return -1;
+
+    if (!npu->stage_chunk.host) {
+        if (npu_map_chunk(npu, STAGE_CAP, &npu->stage_chunk) != 0) return -2;
+        npu->stage_last_w = NULL;
+    }
+    int need_w_flush = (npu->stage_last_w != (const void *)mat->w);
+    if (need_w_flush) {
+        memcpy(npu->stage_chunk.host,         mat->w, w_sz);
+        memcpy(npu->stage_chunk.host + s_off, mat->s, s_sz);
+        memcpy(npu->stage_chunk.host + b_off, mat->b, s_sz);
+        npu->stage_last_w = NULL;
+    }
+
+    size_t per_tok = 2u * (size_t)(K + M);
+    int max_b = (int)((Q4_NPU_IO_TOTAL - 256u) / (per_tok > 0 ? per_tok : 1u));
+    if (max_b > Q4_HMX_FP16_MAX_B) max_b = Q4_HMX_FP16_MAX_B;
+    if (max_b >= 32) max_b &= ~31;
+    if (max_b < 16) return -3;
+
+    uint32_t w_va = npu->stage_chunk.dsp_va;
+    uint32_t s_va = npu->stage_chunk.dsp_va + (uint32_t)s_off;
+    uint32_t b_va = npu->stage_chunk.dsp_va + (uint32_t)b_off;
+
+    for (int b0 = 0; b0 < B; b0 += max_b) {
+        int nb = (B - b0 < max_b) ? (B - b0) : max_b;
+        uint32_t x_bytes = (uint32_t)((size_t)nb * (size_t)K * 2u);
+        uint32_t y_off   = (x_bytes + 127u) & ~127u;
+        uint32_t y_bytes = (uint32_t)((size_t)nb * (size_t)M * 2u);
+        if (y_off + y_bytes > Q4_NPU_IO_TOTAL) return -4;
+        n5_f32_to_fp16_buf(X + (size_t)b0 * K, (uint16_t *)npu->io_buf, (size_t)nb * (size_t)K);
+
+        q4_npu_cmd_t cmd; memset(&cmd, 0, sizeof(cmd));
+        cmd.gemv.op = Q4_OP_HMX_FP16_GEMM;
+        cmd.gemv.in_dim = (uint32_t)K;
+        cmd.gemv.group_size = Q4_HMX_GS_PACK(64, 4, Q4_HMX_F_X_FP16 | Q4_HMX_F_Y_FP16 | Q4_HMX_F_USE_DMA);
+        cmd.gemv.n_mats = 1u;
+        cmd.gemv.x_off = 0u;
+        cmd.gemv.batch = (uint32_t)nb;
+        cmd.gemv.mats[0].w_va = w_va;
+        cmd.gemv.mats[0].s_va = s_va;
+        cmd.gemv.mats[0].b_va = b_va;
+        cmd.gemv.mats[0].out_dim = (uint32_t)M;
+        cmd.gemv.mats[0].y_off = y_off;
+
+        struct q4_dq_buffer txb[2];
+        memset(txb, 0, sizeof(txb));
+        txb[0].fd     = (uint32_t)npu->io_fd;
+        txb[0].size   = (x_bytes + 127u) & ~127u;
+        txb[0].offset = 0u;
+        txb[0].flags  = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+        uint32_t n_txb = 1u;
+        int did_w_flush = 0;
+        if (need_w_flush) {
+            txb[1].fd     = (uint32_t)npu->stage_chunk.fd;
+            txb[1].size   = (uint32_t)tot;
+            txb[1].offset = 0u;
+            txb[1].flags  = Q4_DQ_BUF_FLUSH_SENDER | Q4_DQ_BUF_INVAL_RECIP;
+            n_txb = 2u;
+            did_w_flush = 1;
+        }
+        q4_npu_resp_t resp = npu_dq_call(npu, &cmd, txb, n_txb);
+        if (resp.status != 0) {
+            npu->stage_last_w = NULL;
+            return -5;
+        }
+        if (did_w_flush) {
+            need_w_flush = 0;
+            npu->stage_last_w = (const void *)mat->w;
+        }
+        n5_fp16_to_f32_buf((const uint16_t *)(npu->io_buf + y_off), Y + (size_t)b0 * M, (size_t)nb * (size_t)M);
+    }
+    return 0;
+}
+#endif
 
 typedef struct {
     uint64_t hash;
@@ -157,6 +251,122 @@ static inline void srv_q4_cdsp_power(q4_model_t *m, int turbo) {
 #else
     (void)m; (void)turbo;
 #endif
+}
+
+/*
+ * Thread-safe, zero-VTCM-conflict Whisper-Large-v3-Turbo runner:
+ *   1. Nemo5 loaded & idle   -> reuses g_srv.n5_model.npu (n5_npu_q4_linear_hmx)
+ *   2. Qwen4/Swift loaded & idle -> reuses g_srv.model.npu (q4_npu_q4_linear_hmx)
+ *   3. No LLM loaded (e.g. Gemini mode or idle v79) -> opens ephemeral HMX-only n5_npu_t,
+ *      runs Whisper on Hexagon v79 HMX, immediately shuts down (0 B persistent RAM, 0 VTCM lock!)
+ *   4. LLM busy generating   -> falls back to 8-thread Oryon CPU so dictation never stalls behind a turn
+ */
+static int srv_run_whisper_pcm(const char *model_path, const char *skel_dir,
+                               const int16_t *pcm16, int n_samples,
+                               const char *lang, const char *prompt,
+                               char *out_text, size_t out_cap,
+                               int *out_hmx_hits, double *out_ms) {
+    pthread_mutex_lock(&g_whisper_mu);
+    int rc = -1;
+    int srv_init = atomic_load(&g_srv_initialized);
+    int mode = 0; /* 0=ephemeral HMX, 1=reuse nemo5 NPU, 2=reuse q4 NPU, 3=CPU-only fallback */
+    int locked_srv_busy = 0;
+
+    if (srv_init) {
+        pthread_mutex_lock(&g_srv.mu);
+        if (g_srv.loaded && !g_srv.busy) {
+            if (g_srv.is_nemo5) {
+                g_srv.busy = 1;
+                locked_srv_busy = 1;
+                mode = 1;
+            } else if (!g_srv.is_inkling2) {
+                g_srv.busy = 1;
+                locked_srv_busy = 1;
+                mode = 2;
+            } else {
+                mode = 3;
+            }
+        } else if (!g_srv.loaded && !g_srv.loading && !g_srv.busy) {
+            g_srv.busy = 1;
+            locked_srv_busy = 1;
+            mode = 0;
+        } else {
+            mode = 3;
+        }
+        pthread_mutex_unlock(&g_srv.mu);
+    } else {
+        mode = 0;
+    }
+
+    if (mode == 1) {
+        srv_n5_cdsp_power(&g_srv.n5_model, 1);
+#ifdef N5_HAS_NPU
+        n5v_hmx_fn_t fn = (g_srv.n5_model.npu.enabled && g_srv.n5_model.npu.hmx_enabled) ? n5_npu_q4_linear_hmx : NULL;
+        void *ctx = fn ? (void *)&g_srv.n5_model.npu : NULL;
+#else
+        n5v_hmx_fn_t fn = NULL;
+        void *ctx = NULL;
+#endif
+        rc = n5_whisper_transcribe_pcm(&g_srv.n5_model.pool, model_path, pcm16, n_samples,
+                                       lang, prompt, fn, ctx, out_text, out_cap, out_hmx_hits, out_ms);
+        srv_n5_cdsp_power(&g_srv.n5_model, 0);
+    } else if (mode == 2) {
+        n5_pool_t tmp_pool;
+        n5_pool_init(&tmp_pool, 8);
+        srv_q4_cdsp_power(&g_srv.model, 1);
+#if defined(Q4_HAS_HEXAGON_NPU) && defined(Q4_EXPERIMENTAL_HMX)
+        n5v_hmx_fn_t fn = (g_srv.model.npu.enabled && g_srv.model.npu.hmx_mode == Q4_HMX_FP16) ? q4_npu_q4_linear_hmx : NULL;
+        void *ctx = fn ? (void *)&g_srv.model.npu : NULL;
+#else
+        n5v_hmx_fn_t fn = NULL;
+        void *ctx = NULL;
+#endif
+        rc = n5_whisper_transcribe_pcm(&tmp_pool, model_path, pcm16, n_samples,
+                                       lang, prompt, fn, ctx, out_text, out_cap, out_hmx_hits, out_ms);
+        srv_q4_cdsp_power(&g_srv.model, 0);
+        n5_pool_destroy(&tmp_pool);
+    } else if (mode == 0) {
+        n5_pool_t tmp_pool;
+        n5_pool_init(&tmp_pool, 8);
+#ifdef N5_HAS_NPU
+        n5_npu_t tmp_npu;
+        memset(&tmp_npu, 0, sizeof(tmp_npu));
+        int npu_ok = (n5_npu_init(&tmp_npu, (skel_dir && skel_dir[0]) ? skel_dir : g_npu_skel_dir) == 0);
+        if (npu_ok) n5_npu_set_power(&tmp_npu, 1);
+        n5v_hmx_fn_t fn = (npu_ok && tmp_npu.enabled && tmp_npu.hmx_enabled) ? n5_npu_q4_linear_hmx : NULL;
+        void *ctx = fn ? (void *)&tmp_npu : NULL;
+        rc = n5_whisper_transcribe_pcm(&tmp_pool, model_path, pcm16, n_samples,
+                                       lang, prompt, fn, ctx, out_text, out_cap, out_hmx_hits, out_ms);
+        if (npu_ok) {
+            n5_npu_set_power(&tmp_npu, 0);
+            n5_npu_shutdown(&tmp_npu);
+        }
+#else
+        (void)skel_dir;
+        rc = n5_whisper_transcribe_pcm(&tmp_pool, model_path, pcm16, n_samples,
+                                       lang, prompt, NULL, NULL, out_text, out_cap, out_hmx_hits, out_ms);
+#endif
+        n5_pool_destroy(&tmp_pool);
+    } else {
+        n5_pool_t tmp_pool;
+        n5_pool_init(&tmp_pool, 8);
+        rc = n5_whisper_transcribe_pcm(&tmp_pool, model_path, pcm16, n_samples,
+                                       lang, prompt, NULL, NULL, out_text, out_cap, out_hmx_hits, out_ms);
+        n5_pool_destroy(&tmp_pool);
+    }
+
+    if (locked_srv_busy) {
+        pthread_mutex_lock(&g_srv.mu);
+        g_srv.busy = 0;
+        g_srv.last_active_s = now_s();
+        pthread_mutex_unlock(&g_srv.mu);
+    }
+
+    HEXA_LOG("[WHISPER] mode=%d rc=%d samples=%d (%.2fs) hmx=%d ms=%.1f text_len=%zu",
+             mode, rc, n_samples, n_samples / 16000.0,
+             out_hmx_hits ? *out_hmx_hits : 0, out_ms ? *out_ms : 0.0, strlen(out_text));
+    pthread_mutex_unlock(&g_whisper_mu);
+    return rc;
 }
 
 static void srv_q4_apply_profile_tunables_locked(void) {
@@ -5395,6 +5605,44 @@ static void *client_thread(void *arg) {
                      mounted > 0 ? "true" : "false", mounted > 0 ? mounted : 0, cur_pos, (now_s() - t0) * 1000.0);
             send_json_resp(cfd, mounted > 0 ? 200 : 409, js);
         }
+    } else if (strncmp(req, "POST /v1/audio/transcribe", 25) == 0) {
+        char model_path[512] = {0}, lang[24] = "tr", prompt[512] = {0};
+        json_get_string(body, "model_path", model_path, sizeof(model_path));
+        if (!model_path[0]) snprintf(model_path, sizeof(model_path), "/data/local/tmp/qwen4-models/whisper/whisper_v3_turbo_q4.bin");
+        json_get_string(body, "language", lang, sizeof(lang));
+        if (!lang[0]) snprintf(lang, sizeof(lang), "tr");
+        json_get_string(body, "prompt", prompt, sizeof(prompt));
+        const char *b64 = srv_json_find_str_start(body, "pcm16_b64");
+        if (!b64) {
+            send_json_resp(cfd, 400, "{\"ok\":false,\"error\":\"missing_pcm16_b64\"}");
+        } else {
+            size_t max_pcm = 480000u * 2u; /* up to 30s 16kHz PCM16 */
+            uint8_t *pcm_buf = (uint8_t *)malloc(max_pcm);
+            if (!pcm_buf) {
+                send_json_resp(cfd, 500, "{\"ok\":false,\"error\":\"oom\"}");
+            } else {
+                size_t got = srv_b64_decode(b64, pcm_buf, max_pcm);
+                char txt[4096] = {0};
+                int hmx_hits = 0;
+                double ms = 0.0;
+                int rc = srv_run_whisper_pcm(model_path, g_npu_skel_dir,
+                                             (const int16_t *)pcm_buf, (int)(got / 2u),
+                                             lang, prompt, txt, sizeof(txt), &hmx_hits, &ms);
+                free(pcm_buf);
+                char esc[8192];
+                json_escape_str(txt, esc, sizeof(esc));
+                char *js = (char *)malloc(sizeof(esc) + 256);
+                if (js) {
+                    snprintf(js, sizeof(esc) + 256,
+                             "{\"ok\":%s,\"text\":\"%s\",\"hmx_hits\":%d,\"ms\":%.1f,\"rc\":%d}",
+                             rc == 0 ? "true" : "false", esc, hmx_hits, ms, rc);
+                    send_json_resp(cfd, rc == 0 ? 200 : 500, js);
+                    free(js);
+                } else {
+                    send_json_resp(cfd, 500, "{\"ok\":false,\"error\":\"oom\"}");
+                }
+            }
+        }
     } else if (strncmp(req, "POST /v1/chat/completions", 25) == 0) {
         handle_oai_chat_completions(cfd, body, body_len);
     } else if (strncmp(req, "POST /v1/chat", 13) == 0) {
@@ -5479,6 +5727,7 @@ static int run_http_server_ex(int port, const char *dir, const char *dense_name,
     g_srv.mtp_wanted = 1;
     g_srv.sfd = -1;
     pthread_mutex_init(&g_srv.mu, NULL);
+    atomic_store(&g_srv_initialized, 1);
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) { perror("socket"); return 1; }
@@ -5571,6 +5820,45 @@ HEXA_JNI_FN(stopServerNative)(JNIEnv *env, jclass cls) {
         close(g_srv.sfd);
         g_srv.sfd = -1;
     }
+}
+
+JNIEXPORT jstring JNICALL
+HEXA_JNI_FN(transcribeWhisperNative)(JNIEnv *env, jclass cls,
+                                     jstring jModelPath, jstring jSkelDir,
+                                     jshortArray jPcm16, jstring jLang, jstring jPrompt) {
+    (void)cls;
+    const char *m_path = jModelPath ? (*env)->GetStringUTFChars(env, jModelPath, NULL)
+                                    : "/data/local/tmp/qwen4-models/whisper/whisper_v3_turbo_q4.bin";
+    const char *s_dir  = jSkelDir   ? (*env)->GetStringUTFChars(env, jSkelDir, NULL) : "";
+    const char *lang   = jLang      ? (*env)->GetStringUTFChars(env, jLang, NULL) : "tr";
+    const char *prompt = jPrompt    ? (*env)->GetStringUTFChars(env, jPrompt, NULL) : "";
+
+    jsize n_samp = jPcm16 ? (*env)->GetArrayLength(env, jPcm16) : 0;
+    jshort *pcm = (jPcm16 && n_samp > 0) ? (*env)->GetShortArrayElements(env, jPcm16, NULL) : NULL;
+
+    char txt[4096] = {0};
+    int hmx_hits = 0;
+    double ms = 0.0;
+    int rc = -1;
+    if (pcm && n_samp > 0) {
+        rc = srv_run_whisper_pcm(m_path, (s_dir && s_dir[0]) ? s_dir : g_npu_skel_dir,
+                                 (const int16_t *)pcm, (int)n_samp,
+                                 lang, prompt, txt, sizeof(txt), &hmx_hits, &ms);
+    }
+
+    if (pcm) (*env)->ReleaseShortArrayElements(env, jPcm16, pcm, JNI_ABORT);
+    if (jModelPath) (*env)->ReleaseStringUTFChars(env, jModelPath, m_path);
+    if (jSkelDir)   (*env)->ReleaseStringUTFChars(env, jSkelDir, s_dir);
+    if (jLang)      (*env)->ReleaseStringUTFChars(env, jLang, lang);
+    if (jPrompt)    (*env)->ReleaseStringUTFChars(env, jPrompt, prompt);
+
+    char esc[8192];
+    json_escape_str(txt, esc, sizeof(esc));
+    char js[8448];
+    snprintf(js, sizeof(js),
+             "{\"ok\":%s,\"text\":\"%s\",\"hmx_hits\":%d,\"ms\":%.1f,\"rc\":%d}",
+             rc == 0 ? "true" : "false", esc, hmx_hits, ms, rc);
+    return (*env)->NewStringUTF(env, js);
 }
 #endif
 
