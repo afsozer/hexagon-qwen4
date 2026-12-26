@@ -31,6 +31,36 @@
 
 static _Atomic int g_srv_initialized = 0;
 static pthread_mutex_t g_whisper_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_whisper_abort_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_whisper_in_flight = 0;
+static _Atomic int g_whisper_in_flight_abort = 0;
+static int64_t g_whisper_active_req_id = 0;
+static int64_t g_whisper_aborted_ids[8] = {0};
+static uint32_t g_whisper_aborted_cursor = 0;
+
+static int srv_whisper_req_is_aborted(int64_t req_id) {
+    if (req_id <= 0) return 0;
+    int hit = 0;
+    pthread_mutex_lock(&g_whisper_abort_mu);
+    for (int i = 0; i < 8; i++) {
+        if (g_whisper_aborted_ids[i] == req_id) { hit = 1; break; }
+    }
+    pthread_mutex_unlock(&g_whisper_abort_mu);
+    return hit;
+}
+
+static void srv_cancel_whisper_id(int64_t req_id) {
+    pthread_mutex_lock(&g_whisper_abort_mu);
+    if (req_id > 0) {
+        g_whisper_aborted_ids[g_whisper_aborted_cursor++ & 7u] = req_id;
+        if (g_whisper_active_req_id == req_id && atomic_load_explicit(&g_whisper_in_flight, memory_order_relaxed)) {
+            atomic_store_explicit(&g_whisper_in_flight_abort, 1, memory_order_release);
+        }
+    } else if (atomic_load_explicit(&g_whisper_in_flight, memory_order_relaxed)) {
+        atomic_store_explicit(&g_whisper_in_flight_abort, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_whisper_abort_mu);
+}
 
 #if defined(Q4_HAS_HEXAGON_NPU) && defined(Q4_EXPERIMENTAL_HMX)
 /* Share q4_model_t's live Hexagon v79 HMX session with Whisper when Swift/Qwen4 is loaded */
@@ -152,7 +182,6 @@ typedef struct {
     int  loading;
     int  busy;
     int  busy_kind; /* 0=idle, 1=chat, 2=title */
-    int  mtp_wanted;
     int  loop_mode; /* Q4_LOOP_OFF/AUTO/T2/T3 (persisted across idle unload/reload) */
     q4_model_t model;
     q4_mtp_t   mtp;
@@ -162,7 +191,6 @@ typedef struct {
     int        is_inkling2;
     ik_model_t ik_model;
     int        is_nemo5;
-    int        n5_mtp_wanted; /* opt-in on Nemo5: SAM+Lookahead is 2.2x faster than MTP on 512-expert MoE! */
     n5_model_t n5_model;
     n5_sam_t   n5_sam;
     n5_mtp_t   n5_mtp;
@@ -261,12 +289,31 @@ static inline void srv_q4_cdsp_power(q4_model_t *m, int turbo) {
  *      runs Whisper on Hexagon v79 HMX, immediately shuts down (0 B persistent RAM, 0 VTCM lock!)
  *   4. LLM busy generating   -> falls back to 8-thread Oryon CPU so dictation never stalls behind a turn
  */
-static int srv_run_whisper_pcm(const char *model_path, const char *skel_dir,
-                               const int16_t *pcm16, int n_samples,
-                               const char *lang, const char *prompt,
-                               char *out_text, size_t out_cap,
-                               int *out_hmx_hits, double *out_ms) {
+static int srv_run_whisper_pcm_ex(int64_t req_id, const char *model_path, const char *skel_dir,
+                                  const int16_t *pcm16, int n_samples,
+                                  const char *lang, const char *prompt,
+                                  char *out_text, size_t out_cap,
+                                  n5w_stats_t *out_st) {
+    if (out_st) memset(out_st, 0, sizeof(*out_st));
+    if (out_text && out_cap > 0) out_text[0] = '\0';
+    if (srv_whisper_req_is_aborted(req_id)) {
+        if (out_st) out_st->rc = N5W_ERR_ABORTED;
+        return N5W_ERR_ABORTED;
+    }
+
     pthread_mutex_lock(&g_whisper_mu);
+    if (srv_whisper_req_is_aborted(req_id)) {
+        pthread_mutex_unlock(&g_whisper_mu);
+        if (out_st) out_st->rc = N5W_ERR_ABORTED;
+        return N5W_ERR_ABORTED;
+    }
+
+    pthread_mutex_lock(&g_whisper_abort_mu);
+    g_whisper_active_req_id = req_id;
+    atomic_store_explicit(&g_whisper_in_flight_abort, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_whisper_in_flight, 1, memory_order_release);
+    pthread_mutex_unlock(&g_whisper_abort_mu);
+
     int rc = -1;
     int srv_init = atomic_load(&g_srv_initialized);
     int mode = 0; /* 0=ephemeral HMX, 1=reuse nemo5 NPU, 2=reuse q4 NPU, 3=CPU-only fallback */
@@ -298,6 +345,9 @@ static int srv_run_whisper_pcm(const char *model_path, const char *skel_dir,
         mode = 0;
     }
 
+    n5w_stats_t st;
+    memset(&st, 0, sizeof(st));
+
     if (mode == 1) {
         srv_n5_cdsp_power(&g_srv.n5_model, 1);
 #ifdef N5_HAS_NPU
@@ -307,12 +357,13 @@ static int srv_run_whisper_pcm(const char *model_path, const char *skel_dir,
         n5v_hmx_fn_t fn = NULL;
         void *ctx = NULL;
 #endif
-        rc = n5_whisper_transcribe_pcm(&g_srv.n5_model.pool, model_path, pcm16, n_samples,
-                                       lang, prompt, fn, ctx, out_text, out_cap, out_hmx_hits, out_ms);
+        rc = n5_whisper_transcribe_pcm_ex(&g_srv.n5_model.pool, model_path, pcm16, n_samples,
+                                          lang, prompt, fn, ctx, &g_whisper_in_flight_abort,
+                                          out_text, out_cap, &st);
         srv_n5_cdsp_power(&g_srv.n5_model, 0);
     } else if (mode == 2) {
         n5_pool_t tmp_pool;
-        n5_pool_init(&tmp_pool, 8);
+        n5_pool_init(&tmp_pool, 6);
         srv_q4_cdsp_power(&g_srv.model, 1);
 #if defined(Q4_HAS_HEXAGON_NPU) && defined(Q4_EXPERIMENTAL_HMX)
         n5v_hmx_fn_t fn = (g_srv.model.npu.enabled && g_srv.model.npu.hmx_mode == Q4_HMX_FP16) ? q4_npu_q4_linear_hmx : NULL;
@@ -321,13 +372,14 @@ static int srv_run_whisper_pcm(const char *model_path, const char *skel_dir,
         n5v_hmx_fn_t fn = NULL;
         void *ctx = NULL;
 #endif
-        rc = n5_whisper_transcribe_pcm(&tmp_pool, model_path, pcm16, n_samples,
-                                       lang, prompt, fn, ctx, out_text, out_cap, out_hmx_hits, out_ms);
+        rc = n5_whisper_transcribe_pcm_ex(&tmp_pool, model_path, pcm16, n_samples,
+                                          lang, prompt, fn, ctx, &g_whisper_in_flight_abort,
+                                          out_text, out_cap, &st);
         srv_q4_cdsp_power(&g_srv.model, 0);
         n5_pool_destroy(&tmp_pool);
     } else if (mode == 0) {
         n5_pool_t tmp_pool;
-        n5_pool_init(&tmp_pool, 8);
+        n5_pool_init(&tmp_pool, 6);
 #ifdef N5_HAS_NPU
         n5_npu_t tmp_npu;
         memset(&tmp_npu, 0, sizeof(tmp_npu));
@@ -335,25 +387,34 @@ static int srv_run_whisper_pcm(const char *model_path, const char *skel_dir,
         if (npu_ok) n5_npu_set_power(&tmp_npu, 1);
         n5v_hmx_fn_t fn = (npu_ok && tmp_npu.enabled && tmp_npu.hmx_enabled) ? n5_npu_q4_linear_hmx : NULL;
         void *ctx = fn ? (void *)&tmp_npu : NULL;
-        rc = n5_whisper_transcribe_pcm(&tmp_pool, model_path, pcm16, n_samples,
-                                       lang, prompt, fn, ctx, out_text, out_cap, out_hmx_hits, out_ms);
+        rc = n5_whisper_transcribe_pcm_ex(&tmp_pool, model_path, pcm16, n_samples,
+                                          lang, prompt, fn, ctx, &g_whisper_in_flight_abort,
+                                          out_text, out_cap, &st);
         if (npu_ok) {
             n5_npu_set_power(&tmp_npu, 0);
             n5_npu_shutdown(&tmp_npu);
         }
 #else
         (void)skel_dir;
-        rc = n5_whisper_transcribe_pcm(&tmp_pool, model_path, pcm16, n_samples,
-                                       lang, prompt, NULL, NULL, out_text, out_cap, out_hmx_hits, out_ms);
+        rc = n5_whisper_transcribe_pcm_ex(&tmp_pool, model_path, pcm16, n_samples,
+                                          lang, prompt, NULL, NULL, &g_whisper_in_flight_abort,
+                                          out_text, out_cap, &st);
 #endif
         n5_pool_destroy(&tmp_pool);
     } else {
         n5_pool_t tmp_pool;
-        n5_pool_init(&tmp_pool, 8);
-        rc = n5_whisper_transcribe_pcm(&tmp_pool, model_path, pcm16, n_samples,
-                                       lang, prompt, NULL, NULL, out_text, out_cap, out_hmx_hits, out_ms);
+        n5_pool_init(&tmp_pool, 6);
+        rc = n5_whisper_transcribe_pcm_ex(&tmp_pool, model_path, pcm16, n_samples,
+                                          lang, prompt, NULL, NULL, &g_whisper_in_flight_abort,
+                                          out_text, out_cap, &st);
         n5_pool_destroy(&tmp_pool);
     }
+
+    pthread_mutex_lock(&g_whisper_abort_mu);
+    g_whisper_active_req_id = 0;
+    atomic_store_explicit(&g_whisper_in_flight, 0, memory_order_release);
+    atomic_store_explicit(&g_whisper_in_flight_abort, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&g_whisper_abort_mu);
 
     if (locked_srv_busy) {
         pthread_mutex_lock(&g_srv.mu);
@@ -362,10 +423,24 @@ static int srv_run_whisper_pcm(const char *model_path, const char *skel_dir,
         pthread_mutex_unlock(&g_srv.mu);
     }
 
-    HEXA_LOG("[WHISPER] mode=%d rc=%d samples=%d (%.2fs) hmx=%d ms=%.1f text_len=%zu",
-             mode, rc, n_samples, n_samples / 16000.0,
-             out_hmx_hits ? *out_hmx_hits : 0, out_ms ? *out_ms : 0.0, strlen(out_text));
+    if (out_st) *out_st = st;
+    HEXA_LOG("[WHISPER] mode=%d rc=%d samples=%d (%.2fs) hmx=%d enc_T=%d n_gen=%d segs=%d ms=%.1f text_len=%zu",
+             mode, rc, n_samples, n_samples / 16000.0, st.hmx_hits, st.enc_T, st.n_gen, st.n_segments,
+             st.total_ms, strlen(out_text));
     pthread_mutex_unlock(&g_whisper_mu);
+    return rc;
+}
+
+static inline int srv_run_whisper_pcm(const char *model_path, const char *skel_dir,
+                               const int16_t *pcm16, int n_samples,
+                               const char *lang, const char *prompt,
+                               char *out_text, size_t out_cap,
+                               int *out_hmx_hits, double *out_ms) {
+    n5w_stats_t st;
+    int rc = srv_run_whisper_pcm_ex(0, model_path, skel_dir, pcm16, n_samples,
+                                    lang, prompt, out_text, out_cap, &st);
+    if (out_hmx_hits) *out_hmx_hits = st.hmx_hits;
+    if (out_ms) *out_ms = st.total_ms;
     return rc;
 }
 
@@ -1371,10 +1446,8 @@ static int srv_ensure_loaded_locked(void) {
                     HEXA_LOG("[HEXA-SRV] Loaded persistent SAM ring (%lld tok)", (long long)g_srv.n5_sam.ring_total);
                 }
             }
-            if (g_srv.n5_mtp_wanted) {
-                n5_mtp_load(&g_srv.n5_model, &g_srv.n5_mtp,
-                            n5_resolve_asset_dir(g_srv.dir, "nemo5_mtp_dense_q4.bin"), 1);
-            }
+            /* Mistral 5 Nano: SAM (3-gram/2-gram + 32K ring) + Q4 Lookahead is permanently baked in
+             * (5.93 vs 4.14 tok/s measured on Magic7 Pro; Nemo5 MTP stays unloaded -> saves 50 MiB RAM!) */
             if ((g_ec_prewarm || g_srv.standalone_npu) && g_srv.state_dir[0] && g_srv.model_fp != 0u) {
                 char hpath[512];
                 srv_n5_hot_path(hpath, sizeof(hpath));
@@ -1461,8 +1534,9 @@ static int srv_ensure_loaded_locked(void) {
     if (g_srv.use_npu && q4_threads > 6) q4_threads = 6;
 #endif
     long avail_pre = get_mem_avail_mb();
-    int want_mtp_load = (g_srv.mtp_wanted &&
-                         avail_pre >= 2700L &&
+    /* Swift (Qwen4 35B MoE): MTP + 65K shortlist + SAM is permanently baked in,
+     * with automatic graceful downgrade to SAM-only under tight RAM or Cool/high-thermal state. */
+    int want_mtp_load = (avail_pre >= 2700L &&
                          g_q4_thermal_status < 3 &&
                          g_q4_perf_profile != 0);
     g_q4_init_extra_reserve_mb = 220u + (want_mtp_load ? 470u : 0u);
@@ -1484,8 +1558,8 @@ static int srv_ensure_loaded_locked(void) {
         if (want_mtp_load) {
             mtp_rc = q4_mtp_load(&g_srv.mtp, &g_srv.model, g_srv.dir, 434, 3);
         } else {
-            HEXA_LOG("[HEXA-SRV] Skipping 434 MiB CPU-MTP (wanted=%d avail_pre=%ldMB avail_post=%ldMB thermal=%d profile=%s)",
-                     g_srv.mtp_wanted, avail_pre, avail_post, g_q4_thermal_status, srv_q4_profile_str(g_q4_perf_profile));
+            HEXA_LOG("[HEXA-SRV] Skipping 434 MiB CPU-MTP (avail_pre=%ldMB avail_post=%ldMB thermal=%d profile=%s)",
+                     avail_pre, avail_post, g_q4_thermal_status, srv_q4_profile_str(g_q4_perf_profile));
         }
         if (mtp_rc != 0 && get_mem_avail_mb() >= 1200L) {
             if (q4_mtp_load_sam_only(&g_srv.mtp, &g_srv.model, 3) == 0) {
@@ -1964,17 +2038,31 @@ static double json_get_num(const char *json, const char *key, double def_val) {
 
 static size_t json_escape_str(const char *src, char *dst, size_t cap) {
     size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)src; *p && o + 8 < cap; p++) {
+    for (const unsigned char *p = (const unsigned char *)(src ? src : ""); *p && o + 14 < cap; ) {
         unsigned char c = *p;
-        if (c == '"')       { dst[o++] = '\\'; dst[o++] = '"'; }
-        else if (c == '\\') { dst[o++] = '\\'; dst[o++] = '\\'; }
-        else if (c == '\n') { dst[o++] = '\\'; dst[o++] = 'n'; }
-        else if (c == '\r') { dst[o++] = '\\'; dst[o++] = 'r'; }
-        else if (c == '\t') { dst[o++] = '\\'; dst[o++] = 't'; }
-        else if (c < 0x20)  { o += (size_t)snprintf(dst + o, cap - o, "\\u%04x", c); }
-        else                { dst[o++] = (char)c; }
+        if (c == '"')       { dst[o++] = '\\'; dst[o++] = '"'; p++; }
+        else if (c == '\\') { dst[o++] = '\\'; dst[o++] = '\\'; p++; }
+        else if (c == '\n') { dst[o++] = '\\'; dst[o++] = 'n'; p++; }
+        else if (c == '\r') { dst[o++] = '\\'; dst[o++] = 'r'; p++; }
+        else if (c == '\t') { dst[o++] = '\\'; dst[o++] = 't'; p++; }
+        else if (c < 0x20)  { o += (size_t)snprintf(dst + o, cap - o, "\\u%04x", c); p++; }
+        else if (c >= 0xF0u && c <= 0xF4u && p[1] && p[2] && p[3]) {
+            /* Encode 4-byte UTF-8 (>= U+10000) as ASCII UTF-16 surrogate pair \uD8xx\uDCxx (CheckJNI NewStringUTF safe) */
+            uint32_t cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(p[1] & 0x3Fu) << 12) |
+                          ((uint32_t)(p[2] & 0x3Fu) << 6) | (uint32_t)(p[3] & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                uint32_t u = cp - 0x10000u;
+                unsigned hi = 0xD800u | ((u >> 10) & 0x3FFu);
+                unsigned lo = 0xDC00u | (u & 0x3FFu);
+                o += (size_t)snprintf(dst + o, cap - o, "\\u%04x\\u%04x", hi, lo);
+                p += 4;
+            } else {
+                p++;
+            }
+        }
+        else { dst[o++] = (char)c; p++; }
     }
-    dst[o] = 0;
+    if (cap > 0) dst[o] = 0;
     return o;
 }
 
@@ -2507,7 +2595,7 @@ static void srv_handle_chat_sse_nemo5(int cfd, const char *body, char *msg, char
     }
 
     int had_prev_turn = (!is_tool_role && !reset && m->pos > 0);
-    int use_mtp = g_srv.n5_mtp_wanted && g_srv.n5_mtp.loaded;
+    int use_mtp = g_srv.n5_mtp.loaded;
     atomic_store(&g_srv.force_answer, 0);
     pthread_mutex_unlock(&g_srv.mu);
 
@@ -3718,7 +3806,7 @@ static void handle_chat_sse(int cfd, const char *body, size_t body_len) {
     }
     /* MTP works at ANY prompt length (up to 32K) using <= 16 MB tail-512 seeding + 4K ring-buffer! */
     int prefill_start_pos = m->state.pos;
-    int use_mtp = (g_srv.mtp_wanted && g_srv.mtp.enabled);
+    int use_mtp = g_srv.mtp.enabled;
     int mtp_contiguous = (use_mtp && !g_srv.mtp.sam_only && g_srv.mtp.pos == prefill_start_pos && n_ids <= Q4_MTP_TAIL_SEED);
     int n_tail = (n_ids < Q4_MTP_TAIL_SEED) ? n_ids : Q4_MTP_TAIL_SEED;
     int tail_start = n_ids - n_tail;
@@ -4753,19 +4841,7 @@ static void *client_thread(void *arg) {
                                                                       : (g_srv.model.experts.hits + g_srv.model.experts.misses))) : 0;
         double hit_pct = tot ? (100.0 * hits / tot) : 0.0;
         int is_q4 = is_alt ? 1 : (strstr(g_srv.dense_name, "_q4") != NULL);
-        int mtp_on = 0;
-        if (is_ik) {
-            mtp_on = 0;
-        } else if (is_n5) {
-            if (loaded) mtp_on = g_srv.n5_mtp_wanted && g_srv.n5_mtp.loaded;
-            else {
-                char mp[384];
-                n5_resolve_asset(g_srv.dir, "nemo5_mtp_dense_q4.bin", mp, sizeof(mp));
-                mtp_on = g_srv.n5_mtp_wanted && (access(mp, R_OK) == 0);
-            }
-        } else {
-            mtp_on = g_srv.mtp_wanted && (!loaded || g_srv.mtp.enabled);
-        }
+        int mtp_on = (!is_ik && !is_n5) ? (!loaded || g_srv.mtp.enabled) : 0;
         double mtp_acc = 0.0;
         double self_spec_acc = 0.0;
         uint64_t self_spec_rounds = 0ULL;
@@ -4842,7 +4918,7 @@ static void *client_thread(void *arg) {
         }
         int t1_mb = (loaded && t1_slots > 0) ? (int)(t1_slots * expert_mb + 0.5) : 0;
         int t2_mb = (loaded && t2_slots > 0) ? (int)(t2_slots * expert_mb + 0.5) : 0;
-        int mtp_active = loaded ? (is_n5 ? (g_srv.n5_mtp_wanted && g_srv.n5_mtp.loaded) : (is_ik ? 0 : (g_srv.mtp.enabled && !g_srv.mtp.sam_only))) : 0;
+        int mtp_active = loaded ? (is_n5 ? g_srv.n5_mtp.loaded : (is_ik ? 0 : (g_srv.mtp.enabled && !g_srv.mtp.sam_only))) : 0;
         int therm_st = g_q4_thermal_status;
         float bat_c = g_q4_battery_c;
         int hr_pct = g_q4_thermal_headroom_pct;
@@ -5281,31 +5357,6 @@ static void *client_thread(void *arg) {
         }
     } else if (strncmp(req, "POST /v1/title", 14) == 0) {
         handle_title_req(cfd, body);
-    } else if (strncmp(req, "POST /v1/mtp", 12) == 0) {
-        int en = json_get_bool(body, "enabled", 1);
-        pthread_mutex_lock(&g_srv.mu);
-        int is_n5_mtp = g_srv.is_nemo5 || (!g_srv.loaded && srv_is_nemo5_dir(g_srv.dir));
-        if (is_n5_mtp) {
-            g_srv.n5_mtp_wanted = en;
-            if (g_srv.loaded && g_srv.is_nemo5 && en && !g_srv.n5_mtp.loaded && !g_srv.busy) {
-                g_srv.busy = 1;
-                char mdir[256];
-                snprintf(mdir, sizeof(mdir), "%s", g_srv.dir);
-                pthread_mutex_unlock(&g_srv.mu);
-                n5_mtp_load(&g_srv.n5_model, &g_srv.n5_mtp,
-                            n5_resolve_asset_dir(mdir, "nemo5_mtp_dense_q4.bin"), 0); /* streaming on live toggle to avoid OOM */
-                pthread_mutex_lock(&g_srv.mu);
-                g_srv.busy = 0;
-            }
-        } else {
-            g_srv.mtp_wanted = en;
-        }
-        int mtp_on = is_n5_mtp ? (g_srv.n5_mtp_wanted && (!g_srv.loaded || g_srv.n5_mtp.loaded))
-                               : (g_srv.mtp_wanted && (!g_srv.loaded || g_srv.mtp.enabled));
-        pthread_mutex_unlock(&g_srv.mu);
-        char js[64];
-        snprintf(js, sizeof(js), "{\"mtp\":%s}", mtp_on ? "true" : "false");
-        send_json_resp(cfd, 200, js);
     } else if (strncmp(req, "POST /v1/loop", 13) == 0) {
         char lm_str[16] = "off";
         json_get_string(body, "mode", lm_str, sizeof(lm_str));
@@ -5616,26 +5667,30 @@ static void *client_thread(void *arg) {
         if (!b64) {
             send_json_resp(cfd, 400, "{\"ok\":false,\"error\":\"missing_pcm16_b64\"}");
         } else {
-            size_t max_pcm = 480000u * 2u; /* up to 30s 16kHz PCM16 */
+            size_t max_pcm = 1920000u * 2u; /* up to 120s 16kHz PCM16 */
             uint8_t *pcm_buf = (uint8_t *)malloc(max_pcm);
             if (!pcm_buf) {
                 send_json_resp(cfd, 500, "{\"ok\":false,\"error\":\"oom\"}");
             } else {
                 size_t got = srv_b64_decode(b64, pcm_buf, max_pcm);
-                char txt[4096] = {0};
-                int hmx_hits = 0;
-                double ms = 0.0;
-                int rc = srv_run_whisper_pcm(model_path, g_npu_skel_dir,
-                                             (const int16_t *)pcm_buf, (int)(got / 2u),
-                                             lang, prompt, txt, sizeof(txt), &hmx_hits, &ms);
+                char txt[8192] = {0};
+                n5w_stats_t wst;
+                int rc = srv_run_whisper_pcm_ex(0, model_path, g_npu_skel_dir,
+                                                (const int16_t *)pcm_buf, (int)(got / 2u),
+                                                lang, prompt, txt, sizeof(txt), &wst);
                 free(pcm_buf);
-                char esc[8192];
+                char esc[12288];
                 json_escape_str(txt, esc, sizeof(esc));
-                char *js = (char *)malloc(sizeof(esc) + 256);
+                char *js = (char *)malloc(sizeof(esc) + 512);
                 if (js) {
-                    snprintf(js, sizeof(esc) + 256,
-                             "{\"ok\":%s,\"text\":\"%s\",\"hmx_hits\":%d,\"ms\":%.1f,\"rc\":%d}",
-                             rc == 0 ? "true" : "false", esc, hmx_hits, ms, rc);
+                    const char *err_f = (rc == N5W_ERR_ABORTED) ? ",\"error\":\"aborted\"" : "";
+                    snprintf(js, sizeof(esc) + 512,
+                             "{\"ok\":%s,\"text\":\"%s\",\"hmx_hits\":%d,\"ms\":%.1f,\"rc\":%d,"
+                             "\"enc_T\":%d,\"n_gen\":%d,\"segments\":%d,\"no_speech_prob\":%.3f,"
+                             "\"retried\":%d,\"mel_ms\":%.1f,\"hmx_ms\":%.1f,\"attn_ms\":%.1f,\"dec_ms\":%.1f%s}",
+                             rc == 0 ? "true" : "false", esc, wst.hmx_hits, wst.total_ms, rc,
+                             wst.enc_T, wst.n_gen, wst.n_segments, wst.no_speech_prob,
+                             wst.retried_no_prompt, wst.mel_conv_ms, wst.enc_hmx_ms, wst.enc_attn_ms, wst.dec_ms, err_f);
                     send_json_resp(cfd, rc == 0 ? 200 : 500, js);
                     free(js);
                 } else {
@@ -5724,7 +5779,6 @@ static int run_http_server_ex(int port, const char *dir, const char *dense_name,
     if (g_srv.max_seq > Q4_KV_PAGE_TOKENS * Q4_KV_MAX_PAGES) g_srv.max_seq = Q4_KV_PAGE_TOKENS * Q4_KV_MAX_PAGES;
     g_srv.use_npu  = use_npu;
     g_srv.npu_moe_only = npu_moe_only;
-    g_srv.mtp_wanted = 1;
     g_srv.sfd = -1;
     pthread_mutex_init(&g_srv.mu, NULL);
     atomic_store(&g_srv_initialized, 1);
@@ -5822,11 +5876,10 @@ HEXA_JNI_FN(stopServerNative)(JNIEnv *env, jclass cls) {
     }
 }
 
-JNIEXPORT jstring JNICALL
-HEXA_JNI_FN(transcribeWhisperNative)(JNIEnv *env, jclass cls,
-                                     jstring jModelPath, jstring jSkelDir,
-                                     jshortArray jPcm16, jstring jLang, jstring jPrompt) {
-    (void)cls;
+static int srv_whisper_jni_format(JNIEnv *env, jlong jReqId,
+                                  jstring jModelPath, jstring jSkelDir,
+                                  jshortArray jPcm16, jstring jLang, jstring jPrompt,
+                                  char *js_out, size_t js_cap) {
     const char *m_path = jModelPath ? (*env)->GetStringUTFChars(env, jModelPath, NULL)
                                     : "/data/local/tmp/qwen4-models/whisper/whisper_v3_turbo_q4.bin";
     const char *s_dir  = jSkelDir   ? (*env)->GetStringUTFChars(env, jSkelDir, NULL) : "";
@@ -5836,14 +5889,14 @@ HEXA_JNI_FN(transcribeWhisperNative)(JNIEnv *env, jclass cls,
     jsize n_samp = jPcm16 ? (*env)->GetArrayLength(env, jPcm16) : 0;
     jshort *pcm = (jPcm16 && n_samp > 0) ? (*env)->GetShortArrayElements(env, jPcm16, NULL) : NULL;
 
-    char txt[4096] = {0};
-    int hmx_hits = 0;
-    double ms = 0.0;
+    char txt[8192] = {0};
+    n5w_stats_t wst;
+    memset(&wst, 0, sizeof(wst));
     int rc = -1;
     if (pcm && n_samp > 0) {
-        rc = srv_run_whisper_pcm(m_path, (s_dir && s_dir[0]) ? s_dir : g_npu_skel_dir,
-                                 (const int16_t *)pcm, (int)n_samp,
-                                 lang, prompt, txt, sizeof(txt), &hmx_hits, &ms);
+        rc = srv_run_whisper_pcm_ex((int64_t)jReqId, m_path, (s_dir && s_dir[0]) ? s_dir : g_npu_skel_dir,
+                                    (const int16_t *)pcm, (int)n_samp,
+                                    lang, prompt, txt, sizeof(txt), &wst);
     }
 
     if (pcm) (*env)->ReleaseShortArrayElements(env, jPcm16, pcm, JNI_ABORT);
@@ -5852,13 +5905,59 @@ HEXA_JNI_FN(transcribeWhisperNative)(JNIEnv *env, jclass cls,
     if (jLang)      (*env)->ReleaseStringUTFChars(env, jLang, lang);
     if (jPrompt)    (*env)->ReleaseStringUTFChars(env, jPrompt, prompt);
 
-    char esc[8192];
+    char esc[12288];
     json_escape_str(txt, esc, sizeof(esc));
-    char js[8448];
-    snprintf(js, sizeof(js),
-             "{\"ok\":%s,\"text\":\"%s\",\"hmx_hits\":%d,\"ms\":%.1f,\"rc\":%d}",
-             rc == 0 ? "true" : "false", esc, hmx_hits, ms, rc);
+    const char *err_f = (rc == N5W_ERR_ABORTED) ? ",\"error\":\"aborted\"" : "";
+    return snprintf(js_out, js_cap,
+                    "{\"ok\":%s,\"text\":\"%s\",\"hmx_hits\":%d,\"ms\":%.1f,\"rc\":%d,"
+                    "\"enc_T\":%d,\"n_gen\":%d,\"segments\":%d,\"no_speech_prob\":%.3f,"
+                    "\"retried\":%d,\"mel_ms\":%.1f,\"hmx_ms\":%.1f,\"attn_ms\":%.1f,\"dec_ms\":%.1f%s}",
+                    rc == 0 ? "true" : "false", esc, wst.hmx_hits, wst.total_ms, rc,
+                    wst.enc_T, wst.n_gen, wst.n_segments, wst.no_speech_prob,
+                    wst.retried_no_prompt, wst.mel_conv_ms, wst.enc_hmx_ms, wst.enc_attn_ms, wst.dec_ms, err_f);
+}
+
+JNIEXPORT jstring JNICALL
+HEXA_JNI_FN(transcribeWhisperIdNative)(JNIEnv *env, jclass cls, jlong jReqId,
+                                       jstring jModelPath, jstring jSkelDir,
+                                       jshortArray jPcm16, jstring jLang, jstring jPrompt) {
+    (void)cls;
+    char js[13312];
+    srv_whisper_jni_format(env, jReqId, jModelPath, jSkelDir, jPcm16, jLang, jPrompt, js, sizeof(js));
     return (*env)->NewStringUTF(env, js);
+}
+
+JNIEXPORT jbyteArray JNICALL
+HEXA_JNI_FN(transcribeWhisperBytesNative)(JNIEnv *env, jclass cls, jlong jReqId,
+                                          jstring jModelPath, jstring jSkelDir,
+                                          jshortArray jPcm16, jstring jLang, jstring jPrompt) {
+    (void)cls;
+    char js[13312];
+    int n = srv_whisper_jni_format(env, jReqId, jModelPath, jSkelDir, jPcm16, jLang, jPrompt, js, sizeof(js));
+    if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(js)) n = (int)strlen(js);
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)n);
+    if (arr && n > 0) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)n, (const jbyte *)js);
+    return arr;
+}
+
+JNIEXPORT void JNICALL
+HEXA_JNI_FN(cancelWhisperIdNative)(JNIEnv *env, jclass cls, jlong jReqId) {
+    (void)env; (void)cls;
+    srv_cancel_whisper_id((int64_t)jReqId);
+}
+
+JNIEXPORT void JNICALL
+HEXA_JNI_FN(cancelWhisperNative)(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    srv_cancel_whisper_id(0);
+}
+
+JNIEXPORT jstring JNICALL
+HEXA_JNI_FN(transcribeWhisperNative)(JNIEnv *env, jclass cls,
+                                     jstring jModelPath, jstring jSkelDir,
+                                     jshortArray jPcm16, jstring jLang, jstring jPrompt) {
+    return HEXA_JNI_FN(transcribeWhisperIdNative)(env, cls, 0, jModelPath, jSkelDir, jPcm16, jLang, jPrompt);
 }
 #endif
 

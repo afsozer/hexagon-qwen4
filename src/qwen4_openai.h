@@ -1200,7 +1200,7 @@ static void handle_oai_chat_completions(int cfd, const char *body, size_t body_l
     }
 
     int prefill_start_pos = m->state.pos;
-    int use_mtp = (g_srv.mtp_wanted && g_srv.mtp.enabled);
+    int use_mtp = g_srv.mtp.enabled;
     int mtp_contiguous = (use_mtp && !g_srv.mtp.sam_only && g_srv.mtp.pos == prefill_start_pos && prefill_n <= Q4_MTP_TAIL_SEED);
     int n_tail = (prefill_n < Q4_MTP_TAIL_SEED) ? prefill_n : Q4_MTP_TAIL_SEED;
     int tail_start = prefill_n - n_tail;
