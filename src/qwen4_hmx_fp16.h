@@ -68,7 +68,32 @@ typedef struct {
 
 static hmx_f16_job_t g_hmx_f16_job;
 static int g_hmx_hc_bt;
+static atomic_uint g_hmx_f16_abort;
 static hvx_dma_desc0_t g_hmx_dma_descs[HMX_WORKERS][2][3] __attribute__((aligned(64)));
+
+/* Bounded 200 ms spin-wait (3,840,000 ticks @ 19.2 MHz QTimer) so an HVX/HMX stall can NEVER wedge CDSP in D-state! */
+static inline int hmx_f16_wait_eq(const atomic_uint *slot, unsigned tag) {
+    uint32_t spins = 0;
+    uint64_t t0 = 0;
+    while (atomic_load_explicit(slot, memory_order_acquire) != tag) {
+        if (atomic_load_explicit(&g_hmx_f16_abort, memory_order_acquire)) return -1;
+        if ((++spins & 4095u) == 0u) {
+            if (qurt_sysclock_get_hw_ticks) {
+                uint64_t now = qurt_sysclock_get_hw_ticks();
+                if (t0 == 0) t0 = now;
+                else if (now - t0 > 3840000ULL) {
+                    atomic_store_explicit(&g_hmx_f16_abort, 1u, memory_order_release);
+                    return -1;
+                }
+            } else if (spins > 50000000u) {
+                atomic_store_explicit(&g_hmx_f16_abort, 1u, memory_order_release);
+                return -1;
+            }
+        }
+        __asm__ volatile("pause(#8)" ::: "memory");
+    }
+    return 0;
+}
 
 static const int32_t g_hmx_scat_off[32] __attribute__((aligned(128))) = {
      0*128,  1*128,  2*128,  3*128,  4*128,  5*128,  6*128,  7*128,
@@ -788,8 +813,7 @@ static void hmx_f16_pack_w_tile(int tile, int c, const uint8_t *dma_buf, uint16_
 }
 
 static void hmx_f16_consume_chunk(int worker, int tile, int c, int idx, unsigned tag) {
-    while (atomic_load_explicit(&hmx_done[idx], memory_order_acquire) != tag)
-        __asm__ volatile("pause(#8)" ::: "memory");
+    if (hmx_f16_wait_eq(&hmx_done[idx], tag) != 0) return;
     hmx_f16_scratch_t *sc = hmx_f16_sc();
     const int nchunks = g_hmx_f16_job.nchunks;
     const int ntiles  = g_hmx_f16_job.ntiles;
@@ -969,6 +993,7 @@ static void hmx_f16_pipeline(int tid) {
             hvx_dma_desc0_t *pending = 0;
             if (w < ntiles) pending = hmx_f16_dma_start_tile(w, 0, w);
             for (int tile = w; tile < ntiles; tile += HMX_WORKERS, k++) {
+                if (atomic_load_explicit(&g_hmx_f16_abort, memory_order_acquire)) break;
                 int buf = k & 1;
                 int idx = buf * HMX_WORKERS + w;
                 if (pending) (void)dma_wait_desc(pending);
@@ -993,7 +1018,9 @@ static void hmx_f16_pipeline(int tid) {
             return;
         }
         for (int tile = w; tile < ntiles; tile += HMX_WORKERS) {
+            if (atomic_load_explicit(&g_hmx_f16_abort, memory_order_acquire)) break;
             for (int c = 0; c < nchunks; c++, k++) {
+                if (atomic_load_explicit(&g_hmx_f16_abort, memory_order_acquire)) break;
                 int idx = (k & 1) * HMX_WORKERS + w;
                 hmx_f16_pack_w_tile(tile, c, 0, sc->slot_w[idx]);
                 atomic_store_explicit(&hmx_ready[idx], (unsigned)(k + 1), memory_order_release);
@@ -1033,8 +1060,7 @@ static void hmx_f16_pipeline(int tid) {
             int c = k % nchunks;
             int idx = (k & 1) * HMX_WORKERS + w;
             unsigned tag = (unsigned)(k + 1);
-            while (atomic_load_explicit(&hmx_ready[idx], memory_order_acquire) != tag)
-                __asm__ volatile("pause(#8)" ::: "memory");
+            if (hmx_f16_wait_eq(&hmx_ready[idx], tag) != 0) return;
             const int g0      = hc_fuse ? 0 : (c * 32);
             const int ng_here = hmx_f16_chunk_ng(c);
             for (int bt = 0; bt < nbt; bt++) {
@@ -1099,6 +1125,7 @@ static void hmx_f16_run_mat_ex(const void *x_base, const uint16_t *x_idx,
     g_hmx_f16_job.y_tile_major = 0;
     g_hmx_f16_job.w_tile32   = (w_bits == 4 && !s_base && !z_base) ? 1 : 0;
 
+    atomic_store_explicit(&g_hmx_f16_abort, 0u, memory_order_relaxed);
     for (int i = 0; i < HMX_SLOTS; i++) {
         atomic_store_explicit(&hmx_ready[i], 0, memory_order_relaxed);
         atomic_store_explicit(&hmx_done[i], 0, memory_order_relaxed);
@@ -1172,6 +1199,7 @@ static int hmx_f16_gemm_cmd(q4_npu_resp_t *resp) {
         g_hmx_f16_job.hc_hn_fp16 = 0;
         g_hmx_f16_job.y_tile_major = y_tmaj;
         g_hmx_f16_job.w_tile32   = (w_bits == 4 && m->s_va == 0u && m->b_va == 0u) ? 1 : 0;
+        atomic_store_explicit(&g_hmx_f16_abort, 0u, memory_order_relaxed);
         for (int i = 0; i < HMX_SLOTS; i++) {
             atomic_store_explicit(&hmx_ready[i], 0, memory_order_relaxed);
             atomic_store_explicit(&hmx_done[i], 0, memory_order_relaxed);
@@ -1182,6 +1210,11 @@ static int hmx_f16_gemm_cmd(q4_npu_resp_t *resp) {
             dispatch_hvx(JOB_HMX_F16_PACKX);
         }
         dispatch_hvx(JOB_HMX_F16_PIPE);
+        if (atomic_load_explicit(&g_hmx_f16_abort, memory_order_acquire)) {
+            compute_resource_hmx_unlock(g_vtcm_rctx);
+            resp->status = -7;
+            return 0;
+        }
     }
     compute_resource_hmx_unlock(g_vtcm_rctx);
     resp->reserved = (uint32_t)(((qurt_sysclock_get_hw_ticks() - start) * 1000u) / 19200u);

@@ -75,9 +75,10 @@ enum q4_npu_op {
 
 #ifdef Q4_EXPERIMENTAL_HMX
 /* ctrl_in[4] and ctrl_out[5]. The queue packet layout is unchanged. */
-#define Q4_HMX_RUN   0x484d5801u
-#define Q4_HMX_CHECK 0x484d5802u
-#define Q4_HMX_FP16  0x484d5803u
+#define Q4_HMX_RUN       0x484d5801u
+#define Q4_HMX_CHECK     0x484d5802u
+#define Q4_HMX_FP16      0x484d5803u
+#define Q4_HMX_FP16_LITE 0x484d5804u /* Full 8 MiB VTCM Direct FP16 HMX with fast 8 ms non-stalling acquire */
 /* ctrl_out[6] advertises support for Q4_FA_F_QSA_MASK. */
 #define Q4_HMX_QSA_MASK_CAP 0x51534131u
 /* v75 uses 32 columns per HMX tile. With pure-HVX balanced-base-7 X-packing,

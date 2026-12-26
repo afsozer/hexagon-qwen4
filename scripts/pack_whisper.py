@@ -167,10 +167,33 @@ class SingleSafetensors:
         self.f.close()
 
 
+def quant_q8_affine_chunked(w_f32: np.ndarray, chunk_rows: int = 2048):
+    """Exact affine unsigned Q8_g64 packing matching qwen4_hmx_fp16.h hmx_f16_pack_w_q8 & n5_whisper.h:
+       w_q: uint8 [M, K] (0..255), s: uint16 BF16 [M, K/64], b: uint16 BF16 [M, K/64]."""
+    M, K = w_f32.shape
+    assert K % 64 == 0
+    ng = K // 64
+    wq = np.empty((M, K), dtype=np.uint8)
+    sb = np.empty((M, ng), dtype=np.uint16)
+    bb = np.empty((M, ng), dtype=np.uint16)
+    for r0 in range(0, M, chunk_rows):
+        r1 = min(M, r0 + chunk_rows)
+        x = np.ascontiguousarray(w_f32[r0:r1], dtype=np.float32).reshape(r1 - r0, ng, 64)
+        xmin = x.min(axis=2, keepdims=True)
+        xmax = x.max(axis=2, keepdims=True)
+        sc = (xmax - xmin) / 255.0
+        inv = np.where(sc > 1e-12, 1.0 / np.where(sc > 1e-12, sc, 1.0), 0.0)
+        wq[r0:r1] = np.rint((x - xmin) * inv).clip(0, 255).astype(np.uint8).reshape(r1 - r0, K)
+        sb[r0:r1] = f32_to_bf16_u16(sc[:, :, 0])
+        bb[r0:r1] = f32_to_bf16_u16(xmin[:, :, 0])
+    return wq, sb, bb
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--raw", required=True, help="Directory with model.safetensors + tokenizer.json")
     ap.add_argument("--out", required=True, help="Output Q4DENSE1 path (e.g. whisper_v3_turbo_q4.bin)")
+    ap.add_argument("--dec-q8", action="store_true", help="Pack 4-layer decoder weights in lossless affine Q8_g64 (+55 MiB)")
     args = ap.parse_args()
 
     t0 = time.monotonic()
@@ -186,6 +209,15 @@ def main():
         entries.append((f"{prefix}.w", wq))
         entries.append((f"{prefix}.s", sb))
         entries.append((f"{prefix}.b", bb))
+
+    def add_dec_lin(prefix: str, mat: np.ndarray):
+        if args.dec_q8:
+            wq, sb, bb = quant_q8_affine_chunked(mat, chunk_rows=2048)
+            entries.append((f"{prefix}.w", wq))
+            entries.append((f"{prefix}.s", sb))
+            entries.append((f"{prefix}.b", bb))
+        else:
+            add_q4(prefix, mat)
 
     try:
         # 1. Mel filterbank + embedded tokenizer vocab
@@ -254,37 +286,37 @@ def main():
             sq = st.read_f32(f"{p}.self_attn.q_proj.weight")
             sk = st.read_f32(f"{p}.self_attn.k_proj.weight")
             sv = st.read_f32(f"{p}.self_attn.v_proj.weight")
-            add_q4(f"d{l}.sqkv", np.concatenate([sq, sk, sv], axis=0))
+            add_dec_lin(f"d{l}.sqkv", np.concatenate([sq, sk, sv], axis=0))
             del sq, sk, sv
             sqb = st.read_f32(f"{p}.self_attn.q_proj.bias")
             svb = st.read_f32(f"{p}.self_attn.v_proj.bias")
             add_f32(f"d{l}.sqkv.bias", np.concatenate([sqb, zero_k, svb], axis=0))
 
-            add_q4(f"d{l}.sout", st.read_f32(f"{p}.self_attn.out_proj.weight"))
+            add_dec_lin(f"d{l}.sout", st.read_f32(f"{p}.self_attn.out_proj.weight"))
             add_f32(f"d{l}.sout.bias", st.read_f32(f"{p}.self_attn.out_proj.bias"))
 
             add_f32(f"d{l}.cross_ln.w", st.read_f32(f"{p}.encoder_attn_layer_norm.weight"))
             add_f32(f"d{l}.cross_ln.b", st.read_f32(f"{p}.encoder_attn_layer_norm.bias"))
 
-            add_q4(f"d{l}.cq", st.read_f32(f"{p}.encoder_attn.q_proj.weight"))
+            add_dec_lin(f"d{l}.cq", st.read_f32(f"{p}.encoder_attn.q_proj.weight"))
             add_f32(f"d{l}.cq.bias", st.read_f32(f"{p}.encoder_attn.q_proj.bias"))
 
             ck = st.read_f32(f"{p}.encoder_attn.k_proj.weight")
             cv = st.read_f32(f"{p}.encoder_attn.v_proj.weight")
-            add_q4(f"d{l}.ckv", np.concatenate([ck, cv], axis=0))
+            add_dec_lin(f"d{l}.ckv", np.concatenate([ck, cv], axis=0))
             del ck, cv
             cvb = st.read_f32(f"{p}.encoder_attn.v_proj.bias")
             add_f32(f"d{l}.ckv.bias", np.concatenate([zero_k, cvb], axis=0))
 
-            add_q4(f"d{l}.cout", st.read_f32(f"{p}.encoder_attn.out_proj.weight"))
+            add_dec_lin(f"d{l}.cout", st.read_f32(f"{p}.encoder_attn.out_proj.weight"))
             add_f32(f"d{l}.cout.bias", st.read_f32(f"{p}.encoder_attn.out_proj.bias"))
 
             add_f32(f"d{l}.ffn_ln.w", st.read_f32(f"{p}.final_layer_norm.weight"))
             add_f32(f"d{l}.ffn_ln.b", st.read_f32(f"{p}.final_layer_norm.bias"))
 
-            add_q4(f"d{l}.fc1", st.read_f32(f"{p}.fc1.weight"))
+            add_dec_lin(f"d{l}.fc1", st.read_f32(f"{p}.fc1.weight"))
             add_f32(f"d{l}.fc1.bias", st.read_f32(f"{p}.fc1.bias"))
-            add_q4(f"d{l}.fc2", st.read_f32(f"{p}.fc2.weight"))
+            add_dec_lin(f"d{l}.fc2", st.read_f32(f"{p}.fc2.weight"))
             add_f32(f"d{l}.fc2.bias", st.read_f32(f"{p}.fc2.bias"))
 
         add_f32("dec.ln.w", st.read_f32("model.decoder.layer_norm.weight"))

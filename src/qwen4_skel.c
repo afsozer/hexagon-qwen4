@@ -6534,8 +6534,14 @@ static void dsp_queue_loop(void *arg) {
         }
         if (atomic_load_explicit(&g_q_stop, memory_order_acquire)) break;
         if (rc != 0) {
-            rc = dspqueue_read(g_dq, &fl, 32, &nb, rx_bufs, sizeof(cmd), &ml, cmd.raw, Q4_DQ_TIMEOUT_NONE);
-            if (rc != 0 || atomic_load_explicit(&g_q_stop, memory_order_acquire)) break;
+            /* Bounded 50 ms wait (instead of infinite Q4_DQ_TIMEOUT_NONE) so host SIGKILL teardown never deadlocks! */
+            rc = dspqueue_read(g_dq, &fl, 32, &nb, rx_bufs, sizeof(cmd), &ml, cmd.raw, 50000u);
+            if (atomic_load_explicit(&g_q_stop, memory_order_acquire)) break;
+            if (rc == 12 || rc == (int)0x8000040Cu) { /* AEE_EEXPIRED */
+                active_spins = 0;
+                continue;
+            }
+            if (rc != 0) break;
         }
         active_spins = g_pool_parked ? 0 : ((g_cur_pwr_mode == Q4_PWR_PREFILL_TURBO) ? 40000 : 12000);
         if (__builtin_expect(g_pool_parked, 0) &&
@@ -7508,6 +7514,15 @@ static int do_init(uint32_t sc, remote_arg *pra) {
 
     int pwr_rc = set_turbo_power();
 
+    uint32_t req_hmx = (pra[0].buf.nLen >= 20) ? in[4] : 0u;
+    uint32_t acq_us  = 500000u;
+#ifdef Q4_EXPERIMENTAL_HMX
+    if (req_hmx == Q4_HMX_FP16_LITE) {
+        req_hmx = Q4_HMX_FP16; /* Preserve exact proven 8 MiB VTCM 4 MiB-page TLB layout! */
+        acq_us  = 8000u;       /* Fast 8 ms non-stalling acquire for standalone Whisper IME */
+    }
+#endif
+
     if (!g_vtcm_rctx && compute_resource_attr_init && compute_resource_attr_set_vtcm_param_v2 &&
         compute_resource_acquire && compute_resource_attr_get_vtcm_ptr_v2) {
         uint8_t attr[128] __attribute__((aligned(8)));
@@ -7515,9 +7530,9 @@ static int do_init(uint32_t sc, remote_arg *pra) {
         compute_resource_attr_init(attr);
         compute_resource_attr_set_vtcm_param_v2(attr, 8u * 1024u * 1024u, 256u * 1024u, 0);
 #ifdef Q4_EXPERIMENTAL_HMX
-        hmx_request(attr, pra[0].buf.nLen >= 20 ? in[4] : 0);
+        hmx_request(attr, req_hmx);
 #endif
-        uint32_t rctx = compute_resource_acquire(attr, 500000u);
+        uint32_t rctx = compute_resource_acquire(attr, acq_us);
         if (rctx) {
             void *vp = 0; uint32_t vs = 0;
             if (compute_resource_attr_get_vtcm_ptr_v2(attr, &vp, &vs) == 0 && vp && vs >= sizeof(vtcm_scratch_t)) {
@@ -7617,10 +7632,11 @@ static int do_unmap_chunk(uint32_t sc, remote_arg *pra) {
 }
 
 static void shutdown_all(void) {
-    /* Signal stop & close dspqueue FIRST so dsp_queue_loop wakes up even on host SIGKILL! */
-    atomic_store_explicit(&g_q_stop, 1, memory_order_release);
-    if (g_dq && dspqueue_close) { dspqueue_close(g_dq); g_dq = 0; }
+    /* Signal stop FIRST; dsp_queue_loop wakes within <=50 ms (AEE_EEXPIRED) without calling dspqueue_close
+     * concurrently against an active blocking reader (prevents host SIGKILL teardown deadlock!). */
+    atomic_store_explicit(&g_q_stop, 1, memory_order_seq_cst);
     if (g_qtid && qurt_thread_join) { int st = 0; qurt_thread_join(g_qtid, &st); g_qtid = 0; }
+    if (g_dq && dspqueue_close) { dspqueue_close(g_dq); g_dq = 0; }
     if (g_pool_up) {
         atomic_store_explicit(&g_job_stop, 1, memory_order_seq_cst);
         atomic_store_explicit(&g_futex_park, 0, memory_order_seq_cst);
